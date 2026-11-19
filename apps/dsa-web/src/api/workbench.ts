@@ -2,6 +2,33 @@ import apiClient from './index';
 
 export type WorkbenchSectionStatus = 'ok' | 'pending' | 'limited' | 'missing';
 
+export type WorkbenchTurnCondition = {
+  key: string;
+  label: string;
+  value?: number | null;
+  display: string;
+  state: 'green' | 'yellow' | 'red' | null;
+  state_label: string;
+  target: string;
+  note: string;
+};
+
+export type WorkbenchTurnSignal = {
+  status: WorkbenchSectionStatus;
+  verdict: 'confirmed' | 'emerging' | 'flushing' | null;
+  verdict_label: string;
+  advice: string;
+  score?: number | null;
+  green: number;
+  yellow: number;
+  red: number;
+  missing: number;
+  evidence: string;
+  baseline: string;
+  conditions: WorkbenchTurnCondition[];
+  note?: string;
+};
+
 export type WorkbenchMarket = {
   status: WorkbenchSectionStatus;
   as_of?: string;
@@ -10,6 +37,7 @@ export type WorkbenchMarket = {
   above_ma20_ratio?: number;
   evidence?: string;
   reason?: string;
+  turn_signal?: WorkbenchTurnSignal;
 };
 
 export type WorkbenchMethodSummary = {
@@ -277,6 +305,78 @@ export type WorkbenchBrokenTracking = {
   limitations: string[];
 };
 
+export type WorkbenchNews = {
+  status: string;
+  reason?: string;
+  generated_at?: string;
+  sources?: Record<string, number>;
+  failures?: string[];
+  total?: number;
+  items: Array<{
+    source: string;
+    source_label?: string;
+    title: string;
+    summary?: string;
+    url?: string;
+    published_at?: string;
+    published_date?: string;
+  }>;
+};
+
+export type WorkbenchSourceHealth = {
+  status: string;
+  reason?: string;
+  generated_at?: string;
+  ok?: number;
+  total?: number;
+  degraded?: string[];
+  core_down?: string[];
+  core_groups?: Array<{ key: string; name: string; ok: boolean; available?: string[]; members?: string[] }>;
+  probes?: Array<{
+    key: string;
+    name: string;
+    channel: string;
+    tier: string;
+    status: string;
+    rows?: number | null;
+    elapsed?: number;
+    error?: string | null;
+  }>;
+};
+
+export type WorkbenchLhb = {
+  status: string;
+  reason?: string;
+  generated_at?: string;
+  window?: number;
+  coverage?: { events?: number; seats?: number; buy_seats?: number; label_ready?: number };
+  leaderboard?: Array<{
+    agency: string;
+    samples: number;
+    win_rate: number;
+    mean_premium: number;
+    payoff: number;
+    last_date?: string;
+    institution?: boolean;
+    score: number;
+  }>;
+  today?: Array<{
+    code: string;
+    name?: string | null;
+    reason?: string | null;
+    net_buy?: number | null;
+    change_pct?: number | null;
+    seat: string;
+    seat_buy?: number | null;
+    samples: number;
+    win_rate?: number | null;
+    mean_premium?: number | null;
+    score: number;
+    institution?: boolean;
+  }>;
+  limitations?: string[];
+};
+
 export type WorkbenchHome = {
   as_of: string;
   /** 复盘（涨停/炸板）所用交易日；日线未同步完时与 as_of 不同 */
@@ -290,6 +390,9 @@ export type WorkbenchHome = {
   sections: {
     market_review: WorkbenchMarketReview;
     broken_followup?: WorkbenchBrokenFollowup;
+    news?: WorkbenchNews;
+    source_health?: WorkbenchSourceHealth;
+    lhb?: WorkbenchLhb;
     sector_moves?: Array<{ name: string; hits: number; share: number }>;
     yesterday_strong?: {
       status: string;

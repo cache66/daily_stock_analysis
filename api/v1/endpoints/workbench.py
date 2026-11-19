@@ -99,11 +99,19 @@ def _data_coverage(date_str: str) -> Dict[str, Any]:
         return {"date": None, "bars": 0, "peak": 0, "ratio": 0.0}
     peak = max(counts.values())
     today = counts.get(date_str[:10], 0)
+    min_rows = 4500
+    gaps = [
+        {"date": day, "rows": rows}
+        for day, rows in sorted(counts.items())
+        if rows < min_rows
+    ]
     return {
         "date": date_str[:10],
         "bars": today,
         "peak": peak,
         "ratio": round(today / peak, 4) if peak else 0.0,
+        "min_rows": min_rows,
+        "gaps": gaps[-10:],
     }
 
 
@@ -205,9 +213,15 @@ def _build_home(date_str: Optional[str] = None, *, refresh: bool = False) -> Dic
             return cached
 
     index = _methods_index(as_of)
-    market = _market_snapshot(as_of)
+    review = _market_review(review_date)
+    market = _market_snapshot(as_of, review)
     coverage = _data_coverage(review_date)
     staleness: List[str] = []
+    for gap in (coverage.get("gaps") or []):
+        staleness.append(
+            f"{gap['date']} 日线仅 {gap['rows']} 行（完整阈值 {coverage['min_rows']}），"
+            "相关回填/横截面可能失真，可运行 scripts/check_daily_coverage.py 定位"
+        )
     if as_of != review_date:
         staleness.append(
             f"{review_date} 日线只同步到 {coverage['bars']}/{coverage['peak']} 只，"
@@ -219,8 +233,11 @@ def _build_home(date_str: Optional[str] = None, *, refresh: bool = False) -> Dic
         "data_coverage": coverage,
         "market": market,
         "sections": {
-            "market_review": _market_review(review_date),
+            "market_review": review,
             "broken_followup": _broken_followup(review_date),
+            "news": _market_news(review_date),
+            "source_health": _source_health(review_date),
+            "lhb": _lhb(review_date),
             "shortline": index.get("methods") or [],
             "longterm_changes": _longterm_changes(as_of),
             "todos": _todos(as_of),
@@ -232,15 +249,106 @@ def _build_home(date_str: Optional[str] = None, *, refresh: bool = False) -> Dic
     return {**payload, "cached": False, "cache_ttl_seconds": 0}
 
 
-def _market_snapshot(as_of: str) -> Dict[str, Any]:
-    """市场环境 + 全市场中位数，供首页顶栏使用（不做买卖判断）。"""
+def _market_news(review_date: str, limit: int = 20) -> Dict[str, Any]:
+    """当日财经快讯（``scripts/fetch_market_news.py`` 的产物），缺失时明确标 pending。"""
+    try:
+        from scripts.fetch_market_news import load_news
+    except Exception as exc:  # noqa: BLE001 - 采集脚本缺失不应影响首页
+        return {
+            "status": "pending",
+            "reason": f"快讯模块不可用：{type(exc).__name__}",
+            "items": [],
+        }
+    payload = load_news(review_date)
+    if not payload:
+        return {
+            "status": "pending",
+            "reason": "当日快讯未抓取（运行 scripts/fetch_market_news.py）",
+            "items": [],
+        }
+    items = list(payload.get("items") or [])[:limit]
+    return {
+        "status": payload.get("status") or ("ok" if items else "limited"),
+        "generated_at": payload.get("generated_at"),
+        "sources": payload.get("sources") or {},
+        "failures": payload.get("failures") or [],
+        "total": payload.get("total"),
+        "items": items,
+    }
+
+
+def _source_health(review_date: str) -> Dict[str, Any]:
+    """数据源体检结果（``scripts/probe_akshare_health.py`` 的产物）。"""
+    try:
+        from scripts.probe_akshare_health import load_health
+    except Exception as exc:  # noqa: BLE001 - 探针缺失不影响首页
+        return {"status": "pending", "reason": f"健康探针不可用：{type(exc).__name__}", "probes": []}
+    payload = load_health(review_date)
+    if not payload:
+        return {
+            "status": "pending",
+            "reason": "当日未做数据源体检（运行 scripts/probe_akshare_health.py）",
+            "probes": [],
+        }
+    summary = payload.get("summary") or {}
+    return {
+        "status": payload.get("status") or "ok",
+        "generated_at": payload.get("generated_at"),
+        "ok": summary.get("ok"),
+        "total": summary.get("total"),
+        "degraded": summary.get("degraded") or [],
+        "core_down": summary.get("core_down") or [],
+        "core_groups": summary.get("core_groups") or [],
+        "probes": payload.get("probes") or [],
+    }
+
+
+def _lhb(review_date: str) -> Dict[str, Any]:
+    """龙虎榜席位质量（观察层，读 ``lhb_seat_stats.py`` 产物）。"""
+    try:
+        from src.services.shortline.adapters.lhb_seat import load_stats
+    except Exception as exc:  # noqa: BLE001 - 模块缺失不影响首页
+        return {"status": "pending", "reason": f"LHB 模块不可用：{type(exc).__name__}", "today": []}
+    payload = load_stats(review_date)
+    if not payload:
+        return {
+            "status": "pending",
+            "reason": "当日未做龙虎榜席位统计（运行 scripts/lhb_seat_stats.py）",
+            "today": [],
+        }
+    return {
+        "status": "ok",
+        "generated_at": payload.get("generated_at"),
+        "window": payload.get("window"),
+        "coverage": payload.get("coverage") or {},
+        "leaderboard": (payload.get("leaderboard") or [])[:10],
+        "today": (payload.get("today") or [])[:20],
+        "limitations": payload.get("limitations") or [],
+    }
+
+
+def _market_snapshot(as_of: str, review: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """市场环境 + 全市场中位数 + 转折确认信号，供首页顶栏使用。
+
+    turn_signal 用宽度与涨跌停结构投票，不把「指数站上 MA20」当触发条件
+    （2026-11-19 曾出现指数涨、跌停 68 家的背离）。
+    """
+    from src.services.market_turn_signal import evaluate as evaluate_turn
     from src.services.shortline import base
 
     table = base.metrics(as_of)
+    summary = (review or {}).get("summary") if isinstance(review, dict) else None
+    prev_summary = _previous_review_summary(as_of) if summary else None
     if table.empty:
-        return {"status": "pending", "reason": "无行情"}
+        turn = evaluate_turn(summary, {}, prev_summary)
+        return {"status": "pending", "reason": "无行情", "as_of": as_of, "turn_signal": turn}
     median_ret20 = float(table["market_median_ret20"].iloc[0])
     above_ma20 = float((table["close"] >= table["ma20"]).mean())
+    turn = evaluate_turn(
+        summary,
+        {"above_ma20_ratio": round(above_ma20, 4), "universe": int(len(table))},
+        prev_summary,
+    )
     return {
         "status": "ok",
         "as_of": as_of,
@@ -248,7 +356,30 @@ def _market_snapshot(as_of: str) -> Dict[str, Any]:
         "median_ret20": round(median_ret20, 4),
         "above_ma20_ratio": round(above_ma20, 4),
         "evidence": f"全市场 20 日收益中位 {median_ret20 * 100:+.1f}%，站上 MA20 占比 {above_ma20 * 100:.0f}%",
+        "turn_signal": turn,
     }
+
+
+def _previous_review_summary(as_of: str) -> Optional[Dict[str, Any]]:
+    """上一交易日的复盘 summary（取缓存目录里早于 as_of 的最近一份）。"""
+    cache_dir = PROJECT_ROOT / "data" / "cache" / "market_review"
+    if not cache_dir.is_dir():
+        return None
+    today_tag = as_of.replace("-", "")
+    candidates = sorted(
+        (path for path in cache_dir.glob("review_*.json") if path.stem.split("_")[-1] < today_tag),
+        key=lambda path: path.stem.split("_")[-1],
+        reverse=True,
+    )
+    for path in candidates:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        summary = payload.get("summary")
+        if isinstance(summary, dict) and summary.get("limit_down") is not None:
+            return summary
+    return None
 
 
 def _longterm_watchlist() -> List[str]:

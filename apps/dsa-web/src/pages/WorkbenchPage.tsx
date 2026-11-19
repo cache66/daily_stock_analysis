@@ -12,6 +12,13 @@ const STATUS_TONE: Record<string, 'default' | 'success' | 'warning' | 'danger'> 
   missing: 'danger',
 };
 
+// 转折信号按三态上色：确认=绿、初现=黄、出清=红
+const TURN_TONE: Record<string, 'success' | 'warning' | 'danger'> = {
+  confirmed: 'success',
+  emerging: 'warning',
+  flushing: 'danger',
+};
+
 function money(value?: number | null): string {
   if (value === null || value === undefined) return '—';
   const yi = value / 1e8;
@@ -97,6 +104,23 @@ export const WorkbenchPage: React.FC = () => {
               ) : null}
               <span>{data.market.evidence ?? data.market.reason ?? '—'}</span>
             </div>
+            {data.market.turn_signal ? (
+              <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                <Badge variant={TURN_TONE[data.market.turn_signal.verdict ?? ''] ?? 'default'}>
+                  转折：{data.market.turn_signal.verdict_label}
+                </Badge>
+                {data.market.turn_signal.conditions
+                  .filter((item) => item.state)
+                  .map((item) => (
+                    <span key={item.key} className="text-muted-foreground">
+                      {item.label} {item.display}（{item.state_label}）
+                    </span>
+                  ))}
+                <span className="text-muted-foreground">
+                  {data.market.turn_signal.baseline}
+                </span>
+              </div>
+            ) : null}
             {data.review_as_of && data.review_as_of !== data.as_of ? (
               <p className="mt-2 text-xs text-amber-600">
                 {data.review_as_of} 日线只同步到 {data.data_coverage?.bars ?? 0}/{data.data_coverage?.peak ?? 0} 只，
@@ -526,6 +550,151 @@ export const WorkbenchPage: React.FC = () => {
                   ))}
                 </ul>
               </div>
+            )}
+          </Card>
+
+          <Card
+            title={
+              data.sections.news?.status === 'ok'
+                ? `快讯：今天发生了什么（${data.sections.news.total ?? 0} 条）`
+                : '快讯：今天发生了什么'
+            }
+          >
+            {data.sections.news?.status !== 'ok' ? (
+              <p className="text-sm text-muted-foreground">
+                {data.sections.news?.reason ?? '当日快讯未抓取'}
+              </p>
+            ) : (
+              <ul className="space-y-2 text-sm">
+                {data.sections.news.items.slice(0, 12).map((item) => (
+                  <li
+                    key={`${item.source}-${item.published_at}-${item.title}`}
+                    className="flex items-start gap-2"
+                  >
+                    <span className="shrink-0 text-xs text-muted-foreground">
+                      {item.published_at ? item.published_at.slice(11, 16) : '—'}
+                    </span>
+                    <Badge variant="default">{item.source_label ?? item.source}</Badge>
+                    {item.url ? (
+                      <a
+                        className="text-primary hover:underline"
+                        href={item.url}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        {item.title}
+                      </a>
+                    ) : (
+                      <span>{item.title}</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </Card>
+
+          <Card
+            title={
+              data.sections.source_health?.status === 'ok'
+                ? '数据源健康'
+                : '数据源健康（有降级）'
+            }
+          >
+            {!data.sections.source_health || data.sections.source_health.status === 'pending' ? (
+              <p className="text-sm text-muted-foreground">
+                {data.sections.source_health?.reason ?? '当日未做数据源体检'}
+              </p>
+            ) : (
+              <>
+                <p className="text-xs text-muted-foreground">
+                  探针 {data.sections.source_health.ok ?? '—'}/
+                  {data.sections.source_health.total ?? '—'} 正常 · 生成{' '}
+                  {data.sections.source_health.generated_at ?? '—'}
+                </p>
+                <div className="mt-2 flex flex-wrap gap-2 text-xs">
+                  {(data.sections.source_health.core_groups ?? []).map((group) => (
+                    <Badge key={group.key} variant={group.ok ? 'success' : 'danger'}>
+                      {group.name}
+                      {group.ok ? '' : ' 不可用'}
+                    </Badge>
+                  ))}
+                </div>
+                {(data.sections.source_health.degraded ?? []).length > 0 ? (
+                  <p className="mt-2 text-xs text-amber-600">
+                    降级接口：{(data.sections.source_health.degraded ?? []).join('、')}
+                  </p>
+                ) : null}
+              </>
+            )}
+          </Card>
+
+          <Card
+            title={
+              data.sections.lhb?.status === 'ok'
+                ? `龙虎榜席位质量（观察，${data.sections.lhb.today?.length ?? 0} 条）`
+                : '龙虎榜席位质量（观察）'
+            }
+          >
+            {data.sections.lhb?.status !== 'ok' ? (
+              <p className="text-sm text-muted-foreground">
+                {data.sections.lhb?.reason ?? '当日未做龙虎榜席位统计'}
+              </p>
+            ) : (
+              <>
+                <p className="text-xs text-muted-foreground">
+                  近 {data.sections.lhb.window ?? '—'} 个交易日 · 事件{' '}
+                  {data.sections.lhb.coverage?.events ?? '—'} · 买入席位{' '}
+                  {data.sections.lhb.coverage?.buy_seats ?? '—'} · 可算标签{' '}
+                  {data.sections.lhb.coverage?.label_ready ?? '—'}
+                </p>
+                <table className="mt-2 w-full text-left text-xs">
+                  <thead>
+                    <tr className="text-muted-foreground">
+                      <th className="py-1">代码</th>
+                      <th>席位</th>
+                      <th className="text-right">样本</th>
+                      <th className="text-right">胜率</th>
+                      <th className="text-right">平均次日溢价</th>
+                      <th className="text-right">席位分</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(data.sections.lhb.today ?? []).slice(0, 8).map((row) => (
+                      <tr key={`${row.code}-${row.seat}`} className="border-t border-border/50">
+                        <td className="py-1">
+                          <Link
+                            className="text-primary hover:underline"
+                            to={`/workbench/stock/${row.code}?as_of=${data.as_of}`}
+                          >
+                            {row.code}
+                          </Link>
+                          <span className="ml-1 text-muted-foreground">{row.name ?? ''}</span>
+                        </td>
+                        <td className="text-muted-foreground">
+                          {row.seat}
+                          {row.institution ? '（机构）' : ''}
+                        </td>
+                        <td className="text-right">{row.samples}</td>
+                        <td className="text-right">
+                          {row.win_rate === null || row.win_rate === undefined
+                            ? '—'
+                            : `${(row.win_rate * 100).toFixed(1)}%`}
+                        </td>
+                        <td className="text-right">
+                          {row.mean_premium === null || row.mean_premium === undefined
+                            ? '—'
+                            : `${(row.mean_premium * 100).toFixed(2)}%`}
+                        </td>
+                        <td className="text-right">{row.score.toFixed(1)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                <p className="mt-2 text-xs text-muted-foreground">
+                  观察层：龙虎榜盘后披露，席位统计是事件池内排序，不是买入信号；席位=营业部，不代表游资身份。
+                  样本 &lt;3 的席位仅展示，不进入方法候选（`lhb_seat`）。
+                </p>
+              </>
             )}
           </Card>
 

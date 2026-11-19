@@ -14,6 +14,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [新功能] 新增转折确认信号 `market_turn_signal`：用「跌停家数 / 封板率 / 站上 MA20 占比 / 最高连板 / 涨跌停比」五项投票判 确认·初现·出清中，任一项红灯即不确认；`/api/v1/workbench/home` 的 `market` 增加 `turn_signal`（含逐项 state/target/环比与 baseline），首页顶栏显示信号徽标。起因是 2026-11-19 指数（科创50 +1.83%）站上 MA20 而同日跌停 68 家、封板率 48.9%、宽度 11.6%——单一指数条件会给出相反结论，故改为宽度与情绪口径，指数均线只作旁证。
+- [新功能] 龙虎榜观察层接入方法区与工作台：新增 `lhb_seat` 方法（adapter 读取席位统计，`min_samples=3`/`min_score=55`，`default_daily=false`，只出观察样本并按 measurement_only 跟踪）；`/api/v1/workbench/home` 新增 `sections.lhb`，首页新增「龙虎榜席位质量（观察）」卡片（窗口/覆盖/当日席位质量表），并明确标注「样本<3 仅展示、不进入候选，不是买入信号」。
+- [新功能] 新增龙虎榜数据层：`scripts/sync_lhb.py` 按日缓存事件与买入席位（东财 `stock_lhb_detail_em` / `stock_lhb_stock_detail_em`，`data/cache/lhb/events_*.json|seats_*.json`，幂等、单日约 2 分钟）；`scripts/lhb_seat_stats.py` 计算席位历史胜率/盈亏比/次日开盘溢价，输出 `data/strategy_review/lhb/seat_stats_<date>.md|json`。仅观察层，不参与入池、不改任何策略开关。
+- [chore] `run_workbench_postprocess.sh` 增加 `lhb` 与 `lhb_stats` 两个非阻断步骤。
+- [修复] 补全 2026-11-16 / 2026-11-18 残缺日：`sync_full_market_daily.py` 分别回填 4,973 / 4,995 行（245→5,218、223→5,218），并清空 rebuild 失败清单（221→0）；残缺日曾让 T+1/T+3/T+5 回填、昨日强股队列与横截面统计失真。
+- [修复] `rebuild_stock_daily_qfq.py` 新增 `--offset` 与失败清单分片重试（`--limit/--offset`、回写保留切片外失败项、退出码按本片判定）；新增 `scripts/rebuild_stock_daily_qfq_sharded.sh`（baostock → 失败清单分片 → akshare），夜间 `matrix_daily.sh` 改用它，修复连续 8 个交易日 `timeout 900` 导致 qfq 尾巴补不完的结构性问题。
+- [新功能] 新增日线覆盖率守卫 `scripts/check_daily_coverage.py`（单日阈值 4,500 行、最近 N 日缺口落 `data/cache/data_coverage/`），夜间链路新增 `coverage` 步骤；`/api/v1/workbench/home` 的 `data_coverage` 增加 `min_rows/gaps`，缺口日写入 `limitations`。
+- [新功能] 新增数据源健康探针 `scripts/probe_akshare_health.py`：按能力分组（涨停池/板块/快讯/日线/户数）逐接口体检并记录 OK/失败/超时与耗时，写 `data/cache/source_health/health_<date>.json`；按「组内任一通道可用即不降级」判定（如东财 push2 被封但新浪/腾讯日线可用，则「个股日线」不算降级）；接入 `run_workbench_postprocess.sh` 与 `/api/v1/workbench/home` 的 `sections.source_health`，工作台首页显示能力徽标与降级接口。
+- [chore] `requirements.txt` 将 akshare 从 `>=1.12.0` 收紧为 `>=1.18.64,<1.19`：akshare 是爬虫集合、接口与字段迭代快，锁小版本避免升级后静默改变取数口径。
+- [改进] 复盘快讯增加相关性分层：按「A 股相关 / 全球宏观 / 其他」标注并按档排序（A 股相关优先、同档内保持最新），新增 `--cn-only` 只留 A 股相关条目；`run_workbench_postprocess.sh` 增加 `holder_crosscheck` 步骤（Tushare 抽查 1 只，实测 1 次/小时，失败不阻断）。
+- [新功能] 复盘快讯：新增 `scripts/fetch_market_news.py`（默认东财快讯 + 同花顺直播，按日写 `data/cache/market_news/news_<date>.json`，单源失败隔离、按标题+日期去重；新浪全球直播默认关闭，显式 `--sources` 才带并做 A 股关键词过滤），`/api/v1/workbench/home` 新增 `sections.news`，工作台首页新增「快讯」区块，并接入 `scripts/run_workbench_postprocess.sh`。
+- [改进] 板块行情双源兜底：`market_review_service` 的板块涨幅/涨跌家数/领涨股改为「东财优先 → 同花顺 `stock_board_industry_summary_ths` 兜底」，只有成功结果才落 `board_quotes_<date>.json`；失败不再随复盘缓存冻结一整天（缓存命中时自动补板块），新增 `config/board_alias_ths.json` 别名表与未匹配提示。
+- [新功能] 股东户数历史补齐：`scripts/fetch_sub_new_holders.py` 新增 `--gdhs-quarters N`（季度末全市场回补）、`--detail-refresh`（关注池逐票 10+ 年历史，写 `gdhs_detail_<code>.csv`）、`--tushare-crosscheck`（Tushare `stk_holdernumber` 抽查交叉校验，接口实测 1 次/小时，默认 1 只、限频即停）；`profile_card_service` 户数分位优先使用逐票历史，600519 由 4 期 `limited` 变为 64 期、分位 96.9%。
+- [修复] Web 回测结果表的表头、数据和组合指标统一居中，修正结果与状态列的视觉对齐。
 - [修复] 交易日判断改为本地日历优先：新增 `scripts/is_trading_day.py`（`exchange-calendars` 离线判定，tushare 仅兜底，取不到数据输出 `unknown` 而不是“休市”），`matrix_daily.sh` 改为只有明确休市才跳过。修复 2026-11-09 事故：tushare `trade_cal` 频率超限返回空表被当成休市，整条夜间链路被静默跳过（done exit=0）而当天实为交易日。
 - [新功能] 新增 `scripts/sync_cache_to_stock_daily.py`：把本地行情缓存回灌 `stock_daily`，支持增量写入、口径校验（与库内重叠日收盘差异 >0.5% 则跳过并告警）、幂等重跑；首次运行把 4,497 只补齐到最新交易日（+97,179 行），并正确跳过 000852/000905 两条口径不一致的缓存。此前 `stock_daily` 全市场自 2026-09 起停更，导致 10 月后横截面统计失真、选股与回填口径分叉。
 - [新功能] 建 track 增加三道闸门：`defensive/risk_off` 环境按 `config/daily_plan_tuning.json` 的 `defensive_demote_single` 不收趋势类信号、同票同来源 10 个交易日内只入池一条、距该批次首个信号涨幅 >30% 视为过热不再入池；提供 `--allow-defensive` 与 `--no-cooldown` 显式放行，输出打印三类跳过计数。
@@ -55,6 +69,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - [文档] 单票卡升级 v0.1（22 槽位）：以四块合成长期状态，补业绩预期差/首日反应，区分个股持股数量与股本变化、基金组合权重；明确业务暴露、行业景气、分类催化复核及 ROE/收益口径，覆盖门槛逐指标登记。新增五只样票数据可行性矩阵：仅本地离线预检，完整卡通过 0 只、在线权限未复核；先数据闸门再 20 只人工校验，不改代码、参数或交易权限。
 - [文档] 个人策略协同总纲补充单票多周期卡 v0（20 指标、计算与时点/覆盖合同）、长短期四象限及事件交易候选，目标漏斗增加驱动一致性；登记机构趋势、催化生命周期、研究周期、维度准入和决策留痕，并规划先人工 20 只校验再做样本外增量/降级验证。仅文档，示例与候选阈值未验证，未改变代码、配置、CSV 或交易权限。
 - [文档] 新增并完善《个人策略协同总纲》：明确市场感知、双周期研究、历史经验、资金协同与量化验证的六层架构，分类现有国家队/基金/ETF/短期能力，补充经验卡、事件示例、四类验证和 A0~A4 验收计划；区分已有实现与规划、直接披露与代理推断，保留配方/漏斗/节奏及外部能力边界；同步个人策略目录、基线导航、文档说明与修改记录。仅文档，未改变代码、参数或策略权限。
+- [新功能] 新增业绩连升 × 股价背离监控（`scripts/watch_earnings_divergence.py` + `tests/test_watch_earnings_divergence.py`）：按最近 3 个季报筛选「净利润同比 Q1<Q2<Q3 连续改善」（叠加净利润≥1亿、同比 0~200%、ROE≥5%、每股经营现金流>0），再按股价位置分为 🔴深度背离（距 250 日高点 ≤-40%）/ 🟠背离中（-40%~-20%）/ ⚪已修复（>-20%，追高区）/ 🟢止跌转好（站上 MA20 且多头排列）；`--compare` 自动与上一份报告对比并列出「🔴/🟠 → 🟢」升级名单；产物 `data/strategy_review/earnings_divergence/div_<日期>[_板块].md|csv|meta.json`。2026-11-14 首跑：全市场命中 218 只（🔴75/🟠57/⚪24/🟢51），科创板 18 只（🔴10/🟠4/⚪2/🟢2）。
+- [修复] `scripts/watch_market_bottom_signals.py`、`scripts/screen_flat_base.py`、`scripts/watch_earnings_divergence.py` 的 `--out-dir` 指向项目外时`relative_to(PROJECT_ROOT)` 抛 ValueError 导致报告已生成却以非零码退出的问题，改为项目内显示相对路径、项目外退回绝对路径。
+- [新功能] 新增低位横盘扫描（`scripts/screen_flat_base.py` + `tests/test_screen_flat_base.py`）：低位（距 250 日高点 -40%~-10%）+ 横盘（窗口可调，默认 60 日：区间≤22%、|涨幅|≤10%、波动≤30%）+ 曾经活跃（过去 250 日波动≥35%），默认排除 ST 与 <10 亿流通市值，阈值全可 CLI 覆盖；产物 `data/strategy_review/flat_base/flat_<日期>_w<窗口>.md|csv`。落地前实测三轮：纯横盘反向（横 150 日后涨20%概率仅 4%）、活跃度是必要过滤（低活跃横盘涨20%概率 13% vs 高活跃 34%）、放量当日买入为负 alpha（60 日中位 -0.7%）——脚本按证伪后的口径实现，仅作观察池。
 - [新功能] 新增市场底部信号周检（`scripts/watch_market_bottom_signals.py` + `tests/test_watch_market_bottom_signals.py`）：估值（沪深300 滚动 PE 及历史分位）、成交额（近 20 日全市场日均）、国家队（证金+汇金资管新进只数）三灯汇总，绿数 3→可加仓 / 2→小额试探 / 0~1→继续等待，阈值可 CLI 覆盖；产物 `data/strategy_review/market_bottom_signals/signals_<日期>.md|json`。首跑 2026-11-14：PE 12.62（52% 分位）、成交额 20,494 亿、国家队新进 0 → 0/3 绿，结论“继续等待”。
 - [新功能] 新增国家队十大流通股东持仓追踪（`scripts/track_national_team_holdings.py` + `tests/test_track_national_team_holdings.py`）：按季度抓取全市场十大流通股东，按社保/汇金投资/汇金资管/证金/国新分主体汇总市值与只数，输出基期对比、退出前十大与新进清单、季度趋势；配套文档 `docs/个人策略文档/国家队持仓追踪-20261114.md`。首轮（2026Q3）实测：证金 217→23 只、汇金资管 454→18 只，撤退集中在 2026Q1-Q2 共约 5,250 亿且新进 0 只，2026Q3 已零动作；汇金投资四大行 5 年持股数未变。
 - [新功能] 新增国家队宽基 ETF 长期跟踪（`scripts/etf_flow_history.py` + `scripts/analyze_etf_national_team.py`）：固定 9 只老牌宽基 ETF 篮子（避免新发污染），周频回溯沪市份额并折算为净申赎金额（份额差 × 收盘价），输出三阶段复盘与信号统计；2025-01~2026-10 实测：2026 上半年净赎回 -10,631 亿元、7 月起回补 +3,092 亿元，份额谷底（7/3）比指数顶（5/29）晚 4 周，仅「周变动 ≤-5%」有大额流出预测力（未来 8 周 -4.57%，胜率 30%）。
@@ -760,6 +777,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - [改进] `trend_leader_unified` 关闭弱市兜底凑数（`trend_fallback_top_n=0`）：严格 0 命中时不再从 tier4/tier5 补凑输出（此前 2026-09-28 曾补凑 20 只低质样本混入信号流）。
 - [改进] 评估分层：`daily_review` 导出新增 `selection_mode` 列；成功度总览与作战计划候选池剔除兜底样本，不再与 strict 信号混淆。
 - [修复] 每日作战计划：AI 审核存在失败项时不再渲染崩溃（内联解读区仅取成功项，缺内容时降级提示）。
+- [修复] 选股 LLM 重排对 DeepSeek 关闭思考模式，并把默认输出上限从 2048 提到 4096：此前每日 18:10 的 screening 任务里 flash 返回无 JSON、回退 pro 又返回空内容（推理 token 吃满预算），排名每天失败且持续产生 pro 消耗；同时把重排调用写入 `llm_usage`（`call_type=screening_rank`），后续可直接核对用量。
+- [修复] 每日复盘的东方财富单源接口补齐超时与重试：概念板块榜（`stock_board_concept_name_em`）和涨停复盘表（`stock_zt_pool_em`/`stock_zt_pool_strong_em`）此前无超时、无重试，接口抖动或连接挂起时整块数据静默缺失。新增 `akshare_call_with_timeout_retry`（进程级超时 + 2 次指数退避），接入市场复盘、Web 复盘服务和信号归因三处入口；取不到时报告新增「数据完整性提示」并在结构化 payload 输出 `data_warnings`，不再静默省略。
 <!-- 新条目格式：- [类型] 描述（类型取值：新功能/改进/修复/文档/测试/chore）-->
 <!-- 每条独立一行追加到本段末尾，无需分类标题，合并时冲突最小 -->
 

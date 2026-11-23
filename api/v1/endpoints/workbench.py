@@ -24,6 +24,21 @@ router = APIRouter()
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 METHODS_DIR = PROJECT_ROOT / "data" / "strategy_review" / "methods"
+OBSERVE_DIR = PROJECT_ROOT / "data" / "strategy_review" / "observe"
+RECEIPTS_DIR = PROJECT_ROOT / "data" / "cache" / "workbench" / "receipts"
+# §5.1 覆盖：这些步骤每轮都该有回执（缺了要显式说缺）
+EXPECTED_STEPS = (
+    "cache_sync",
+    "coverage",
+    "outcomes",
+    "signal_regime",
+    "methods",
+    "observe_tracks",
+    "review_sweep",
+    "stats",
+    "board",
+    "home",
+)
 HOME_CACHE_DIR = PROJECT_ROOT / "data" / "cache" / "workbench"
 HOME_MEMO_TTL = 300  # 进程内缓存秒数：同一 as_of 的首页在 5 分钟内不重算
 HOME_DISK_TTL = 1800  # 磁盘缓存秒数：重启后仍能直接命中上次结果
@@ -165,30 +180,379 @@ def _methods_index(as_of: str) -> Dict[str, Any]:
     }
 
 
-def _todos(as_of: str, limit: int = 20) -> List[Dict[str, Any]]:
+def _overdue_counts() -> Dict[int, int]:
+    """每个案已记的逾期次数（``research_track_events.event_type='overdue'``）。"""
+    from src.storage import DatabaseManager
+    from sqlalchemy import text
+
+    db = DatabaseManager.get_instance()
+    with db.session_scope() as session:
+        rows = session.execute(
+            text(
+                "select track_pk, count(*) from research_track_events "
+                "where event_type = 'overdue' group by track_pk"
+            )
+        ).fetchall()
+    return {int(row[0]): int(row[1]) for row in rows}
+
+
+def _days_between(due: Optional[str], as_of: str) -> Optional[int]:
+    if not due:
+        return None
+    try:
+        return (date.fromisoformat(as_of) - date.fromisoformat(due)).days
+    except ValueError:
+        return None
+
+
+def _todos(as_of: str, limit: int = 20, pinned_limit: int = 5) -> List[Dict[str, Any]]:
+    """到期复核清单：逾期越久越靠前；已降频（quiescent）案只在其周查到期时出现，且限量置顶。"""
     from src.services.research_tracking_service import ResearchTrackingService
 
     service = ResearchTrackingService()
-    items = []
-    for track in service.repo.list_tracks(limit=200):
-        if track.status not in ("tracking", "pending"):
+    overdue_counts = _overdue_counts()
+    pinned: List[Dict[str, Any]] = []
+    normal: List[Dict[str, Any]] = []
+    for track in service.repo.list_tracks(limit=2000):
+        if track.status not in ("tracking", "pending", "quiescent"):
             continue
         due = track.next_review_at.date().isoformat() if track.next_review_at else None
+        is_pinned = track.status == "quiescent"
         if due and due > as_of:
             continue
-        items.append(
+        item = {
+            "type": "review_due",
+            "track_id": track.track_id,
+            "code": track.code,
+            "hypothesis_key": track.hypothesis_key,
+            "due": due,
+            "status": track.status,
+            "invalidation": track.invalidation,
+            "overdue_days": _days_between(due, as_of),
+            "overdue_count": overdue_counts.get(track.id, 0),
+            "pinned": is_pinned,
+        }
+        (pinned if is_pinned else normal).append(item)
+
+    pinned.sort(key=lambda item: (-(item["overdue_days"] or 0), item["code"]))
+    normal.sort(key=lambda item: (-(item["overdue_days"] or 0), item["code"]))
+    items = pinned[:pinned_limit] + normal
+    return items[:limit]
+
+
+def _receipt_summary(review_date: str) -> Dict[str, Any]:
+    """§5.1 完成回执：本复盘日各步骤的状态、耗时与产物是否存在。"""
+    day_dir = RECEIPTS_DIR / review_date.replace("-", "")
+    rows: List[Dict[str, Any]] = []
+    if day_dir.is_dir():
+        for path in sorted(day_dir.glob("*.json")):
+            payload = _load_json(path) or {}
+            artifacts = payload.get("artifacts") or []
+            rows.append(
+                {
+                    "step": payload.get("step") or path.stem,
+                    "status": payload.get("status") or "unknown",
+                    "exit_code": payload.get("exit_code"),
+                    "duration_ms": payload.get("duration_ms"),
+                    "finished_at": payload.get("finished_at"),
+                    "artifacts_missing": [
+                        ref.get("path") for ref in artifacts if not ref.get("exists", True)
+                    ],
+                    "artifacts_declared": payload.get("artifacts_declared"),
+                    "blocked_by": payload.get("blocked_by") or [],
+                }
+            )
+    present = {row["step"] for row in rows}
+    return {
+        "date": review_date,
+        "steps": rows,
+        "failed": [row for row in rows if row["status"] != "success"],
+        "missing_steps": [step for step in EXPECTED_STEPS if step not in present],
+        "has_receipts": bool(rows),
+    }
+
+
+def _method_reviews(as_of: str) -> Dict[str, Any]:
+    """方法级复核（§6.2）：按方法注册表里预登记的 `review_due` 计到期数。
+
+    没有 `review_due` 的方法单独列进 `unregistered`，不混进「0 个到期」。
+    """
+    try:
+        from src.services.shortline import registry
+
+        config = registry.load_config() or {}
+    except Exception as exc:  # noqa: BLE001 - 配置不可读不应拖垮首页
+        return {"total": 0, "overdue": 0, "oldest_due": None, "items": [], "unregistered": [], "reason": str(exc)[:120]}
+    methods = [item for item in (config.get("methods") or []) if item.get("enabled", True)]
+    due_items = []
+    unregistered = []
+    for item in methods:
+        due = str(item.get("review_due") or "")[:10]
+        if not due:
+            unregistered.append(item.get("id"))
+            continue
+        if due <= as_of:
+            due_items.append(
+                {
+                    "id": item.get("id"),
+                    "name": item.get("name"),
+                    "due": due,
+                    "owner": item.get("owner"),
+                    "min_mature_samples": item.get("min_mature_samples"),
+                }
+            )
+    return {
+        "total": len(methods),
+        "overdue": len(due_items),
+        "oldest_due": min((item["due"] for item in due_items), default=None),
+        "items": due_items,
+        "unregistered": unregistered,
+    }
+
+
+def _overdue_summary(as_of: str) -> Dict[str, Any]:
+    """到期未复核的聚合口径（§6.2 要求：报逾期案数与最老到期日）。
+
+    方法级复核日目前没有登记入口，所以 `methods` 固定为 None 并在 note 里说明，
+    不把「没登记」伪装成「0 个方法逾期」。
+    """
+    from src.storage import DatabaseManager
+    from sqlalchemy import text
+
+    db = DatabaseManager.get_instance()
+    with db.session_scope() as session:
+        row = session.execute(
+            text(
+                "select count(*), min(date(next_review_at)) from research_tracks "
+                "where status in ('tracking', 'pending', 'quiescent') "
+                "  and next_review_at is not null and date(next_review_at) <= :as_of"
+            ),
+            {"as_of": as_of},
+        ).fetchone()
+    cases = int(row[0] or 0) if row else 0
+    oldest = str(row[1])[:10] if row and row[1] else None
+    method_reviews = _method_reviews(as_of)
+    return {
+        "cases": cases,
+        "oldest_due": oldest,
+        "methods": method_reviews["overdue"],
+        "method_detail": method_reviews,
+        "note": (
+            "方法级按 config/shortline_methods.json 的 review_due 计；未登记的方法单列 unregistered"
+        )
+        if method_reviews["unregistered"]
+        else "方法级按 config/shortline_methods.json 的 review_due 计",
+    }
+
+
+def _external_comment_enabled() -> bool:
+    import os
+
+    return str(os.getenv("EXTERNAL_COMMENT_ENABLED", "false")).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _external_comment(as_of: str, codes: List[str]) -> Dict[str, Any]:
+    """千股千评关注度（只读缓存；开关关闭或没有快照时明确降级，不影响主流程）。"""
+    if not _external_comment_enabled():
+        return {
+            "status": "disabled",
+            "reason": "EXTERNAL_COMMENT_ENABLED=false（B3 外部能力默认关闭）",
+            "by_code": {},
+        }
+    try:
+        from data_provider.external_comment_adapter import attention_for
+
+        return attention_for(codes, as_of)
+    except Exception as exc:  # noqa: BLE001 - 外部能力失败不得影响首页
+        return {
+            "status": "unavailable",
+            "reason": f"{type(exc).__name__}: {exc}"[:200],
+            "by_code": {},
+        }
+
+
+def _quiescent_total() -> int:
+    """已降频（周查）的案总数：不进待办，但在卡片上要能看见规模。"""
+    from src.storage import DatabaseManager
+    from sqlalchemy import text
+
+    db = DatabaseManager.get_instance()
+    with db.session_scope() as session:
+        value = session.execute(
+            text("select count(*) from research_tracks where status = 'quiescent'")
+        ).scalar()
+    return int(value or 0)
+
+
+def _obs_metric(obs: Dict[str, Any], key: str) -> Optional[float]:
+    """取观察指标：优先扁平键，兼容早期只写 ``returns_pct`` 嵌套的产物。"""
+    value = obs.get(key)
+    if value is not None:
+        return value
+    returns = obs.get("returns_pct") or {}
+    return returns.get(key)
+
+
+def _is_changed(row: Dict[str, Any]) -> bool:
+    """本轮相对上一轮是否真的动了（差值 0 视为没变，不算变化）。"""
+    for key in ("delta_ret5_pct", "delta_ret20_pct"):
+        value = row.get(key)
+        if value is None:
+            continue
+        try:
+            if abs(float(value)) > 1e-9:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def _pct_delta(current: Any, previous: Any) -> Optional[float]:
+    if current is None or previous is None:
+        return None
+    try:
+        return round(float(current) - float(previous), 4)
+    except (TypeError, ValueError):
+        return None
+
+
+def _observe_dates(upto: str) -> List[str]:
+    """已产出 observe.json 的日期（升序，且不晚于当前复盘日）。"""
+    if not OBSERVE_DIR.is_dir():
+        return []
+    dates = [
+        child.name
+        for child in OBSERVE_DIR.iterdir()
+        if child.is_dir() and (child / "observe.json").is_file() and child.name <= upto
+    ]
+    return sorted(dates)
+
+
+def _waiting_tracks(as_of: str, limit: int = 10) -> List[Dict[str, Any]]:
+    """等待条件：还没到复核日的研究案（附失效条件，方便判断在等什么）。
+
+    直接按 ``next_review_at`` 查询，避免 ``list_tracks(limit=...)`` 截断把最新建的案漏掉。
+    """
+    from src.storage import DatabaseManager
+    from sqlalchemy import text
+
+    db = DatabaseManager.get_instance()
+    with db.session_scope() as session:
+        rows = session.execute(
+            text(
+                "select track_id, code, hypothesis_key, date(next_review_at), event_ref, invalidation "
+                "from research_tracks "
+                "where status in ('tracking', 'pending') and next_review_at is not null "
+                "  and date(next_review_at) > :as_of "
+                "order by next_review_at asc limit :limit"
+            ),
+            {"as_of": as_of, "limit": max(1, limit)},
+        ).fetchall()
+    return [
+        {
+            "track_id": row[0],
+            "code": row[1],
+            "hypothesis_key": row[2],
+            "due": str(row[3])[:10] if row[3] else None,
+            "event_ref": row[4],
+            "invalidation": row[5],
+        }
+        for row in rows
+    ]
+
+
+def _research_observe(as_of: str, limit: int = 20) -> Dict[str, Any]:
+    """研究案跨日观察（``scripts/observe_research_tracks.py`` 的产物）。
+
+    回答三件事：旧案这一轮变成什么样（ret/drawdown 及与上一轮的差）、
+    哪些案已跑满 T+20（结果）、哪些案还在等条件（下次复核日 + 失效条件）。
+    观察只覆盖带 ``event_ref`` 的案；行情缺口样本不出收益但保留记录。
+    """
+    dates = _observe_dates(as_of)
+    if not dates:
+        return {
+            "status": "pending",
+            "reason": "尚无跨日观察产物（运行 scripts/observe_research_tracks.py）",
+            "as_of": None,
+            "total": 0,
+            "matured": 0,
+            "changed": 0,
+            "rows": [],
+            "waiting": _waiting_tracks(as_of),
+            "quiescent_total": _quiescent_total(),
+            "overdue_summary": _overdue_summary(as_of),
+            "external_comment": _external_comment(as_of, []),
+            "limitation": "观察只覆盖带 event_ref 的研究案",
+        }
+    current = _load_json(OBSERVE_DIR / dates[-1] / "observe.json") or {}
+    previous = (
+        _load_json(OBSERVE_DIR / dates[-2] / "observe.json") if len(dates) > 1 else None
+    )
+    prev_index = {
+        (obs.get("track_pk"), obs.get("event_ref")): obs
+        for obs in ((previous or {}).get("observations") or [])
+    }
+    rows: List[Dict[str, Any]] = []
+    for obs in current.get("observations") or []:
+        prev = prev_index.get((obs.get("track_pk"), obs.get("event_ref"))) or {}
+        rows.append(
             {
-                "type": "review_due",
-                "track_id": track.track_id,
-                "code": track.code,
-                "hypothesis_key": track.hypothesis_key,
-                "due": due,
-                "status": track.status,
+                "track_pk": obs.get("track_pk"),
+                "code": obs.get("code"),
+                "status": obs.get("status"),
+                "event_date": obs.get("event_date"),
+                "entry_date": obs.get("entry_date"),
+                "quality": obs.get("quality"),
+                "limitation": obs.get("limitation") or None,
+                "pinned": obs.get("status") == "quiescent",
+                "ret1_pct": _obs_metric(obs, "ret1_pct"),
+                "ret5_pct": _obs_metric(obs, "ret5_pct"),
+                "ret20_pct": _obs_metric(obs, "ret20_pct"),
+                "max_drawdown_pct": obs.get("max_drawdown_pct"),
+                "days_since_event": obs.get("days_since_event"),
+                "last_date": obs.get("last_date"),
+                "prev_as_of": (previous or {}).get("as_of") if prev else None,
+                "prev_ret5_pct": _obs_metric(prev, "ret5_pct") if prev else None,
+                "delta_ret5_pct": _pct_delta(
+                    _obs_metric(obs, "ret5_pct"), _obs_metric(prev, "ret5_pct")
+                ),
+                "delta_ret20_pct": _pct_delta(
+                    _obs_metric(obs, "ret20_pct"), _obs_metric(prev, "ret20_pct")
+                ),
             }
         )
-        if len(items) >= limit:
-            break
-    return items
+    # 先按事件日倒序，再把降频案稳定置顶（组内顺序不变）
+    rows.sort(key=lambda row: (row.get("event_date") or "", row.get("code") or ""), reverse=True)
+    rows.sort(key=lambda row: 0 if row.get("pinned") else 1)
+
+    external = _external_comment(as_of, [str(row.get("code") or "") for row in rows])
+    by_code = external.get("by_code") or {}
+    for row in rows:
+        extra = by_code.get(str(row.get("code") or "")) or {}
+        # 只做参照：关注度补在行上，不参与任何判定
+        row["attention"] = extra.get("attention")
+        row["inst_participation"] = extra.get("inst_participation")
+    return {
+        "status": "ok" if rows else "limited",
+        "as_of": current.get("as_of") or dates[-1],
+        "previous_as_of": (previous or {}).get("as_of") if previous else None,
+        "candidates": current.get("candidates"),
+        "observed": current.get("observed"),
+        "skipped_already_observed": current.get("skipped_already_observed"),
+        "by_quality": current.get("by_quality") or {},
+        "matured": sum(1 for row in rows if row.get("ret20_pct") is not None),
+        "changed": sum(1 for row in rows if _is_changed(row)),
+        "total": len(rows),
+        "rows": rows[:limit],
+        "waiting": _waiting_tracks(as_of),
+        "quiescent_total": _quiescent_total(),
+        "overdue_summary": _overdue_summary(as_of),
+        "external_comment": external,
+        "limitation": (
+            "观察只覆盖带 event_ref 的研究案；event_date 优先公告日，无公告日时用报告期末"
+            "（quality=partial）；缺历史行情不出收益（missing_price）"
+        ),
+    }
 
 
 @router.get("/home")
@@ -227,6 +591,24 @@ def _build_home(date_str: Optional[str] = None, *, refresh: bool = False) -> Dic
             f"{review_date} 日线只同步到 {coverage['bars']}/{coverage['peak']} 只，"
             f"横截面与涨幅按 {as_of} 收盘计算；复盘（涨停/炸板）仍用 {review_date}。"
         )
+    receipts = _receipt_summary(review_date)
+    if not receipts["has_receipts"]:
+        staleness.append(
+            f"{review_date} 没有步骤回执（scripts/workbench_step_runner.py）；"
+            "无法判断各步骤产物属于哪一轮，按未验证处理"
+        )
+    elif receipts["missing_steps"]:
+        staleness.append(
+            f"{review_date} 缺少步骤回执：{','.join(receipts['missing_steps'])}；"
+            "这些步骤的产物无法证明属于本轮"
+        )
+    for row in receipts["failed"]:
+        detail = f"，依赖未就绪：{','.join(row['blocked_by'])}" if row["blocked_by"] else ""
+        missing = f"，缺产物 {row['artifacts_missing']}" if row["artifacts_missing"] else ""
+        staleness.append(
+            f"步骤 {row['step']} 状态={row['status']} exit={row['exit_code']}{detail}{missing}；"
+            "对应产物可能不完整或非本轮结果"
+        )
     payload = {
         "as_of": as_of,
         "review_as_of": review_date,
@@ -238,8 +620,11 @@ def _build_home(date_str: Optional[str] = None, *, refresh: bool = False) -> Dic
             "news": _market_news(review_date),
             "source_health": _source_health(review_date),
             "lhb": _lhb(review_date),
+            "review_ledger": _review_ledger(review_date),
             "shortline": index.get("methods") or [],
             "longterm_changes": _longterm_changes(as_of),
+            "research_observe": _research_observe(as_of),
+            "receipts": receipts,
             "todos": _todos(as_of),
         },
         "intersections": index.get("intersections") or [],
@@ -324,6 +709,51 @@ def _lhb(review_date: str) -> Dict[str, Any]:
         "leaderboard": (payload.get("leaderboard") or [])[:10],
         "today": (payload.get("today") or [])[:20],
         "limitations": payload.get("limitations") or [],
+    }
+
+
+def _review_ledger(review_date: str, limit: int = 12) -> Dict[str, Any]:
+    """复盘验证账本（观察档命中率 + 情绪分层），读 ``build_review_ledger.py`` 产物。"""
+    ledger_dir = PROJECT_ROOT / "data" / "strategy_review" / "ledger"
+    stamp = review_date.replace("-", "")
+    path = ledger_dir / f"review_ledger_{stamp}.json"
+    if not path.is_file():
+        candidates = sorted(ledger_dir.glob("review_ledger_*.json"))
+        if not candidates:
+            return {
+                "status": "pending",
+                "reason": "还没有账本（运行 scripts/build_review_ledger.py）",
+                "rows": [],
+            }
+        path = candidates[-1]
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"status": "pending", "reason": "账本读取失败", "rows": []}
+
+    def _compact(row: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "label": row.get("label"),
+            "bucket": row.get("bucket"),
+            "n": row.get("n"),
+            "matured": row.get("matured"),
+            "ret1": (row.get("ret1") or {}).get("mean"),
+            "ret3": (row.get("ret3") or {}).get("mean"),
+            "ret3_win": (row.get("ret3") or {}).get("win"),
+            "cold_ret3": (row.get("cold_ret3") or {}).get("mean"),
+            "warm_ret3": (row.get("warm_ret3") or {}).get("mean"),
+        }
+
+    rows = payload.get("rows") or []
+    replay = payload.get("replay_rows") or []
+    return {
+        "status": "ok",
+        "as_of": payload.get("as_of"),
+        "window": payload.get("window"),
+        "coverage": payload.get("coverage") or {},
+        "forward": [_compact(row) for row in rows[:limit]],
+        "replay": [_compact(row) for row in replay[:limit]],
+        "generated_from": path.name,
     }
 
 

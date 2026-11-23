@@ -31,6 +31,12 @@ function pct(value?: number | null, digits = 1): string {
   return `${(value * 100).toFixed(digits)}%`;
 }
 
+// observe 产物里的收益已是百分数（11.61 表示 11.61%），不要再乘 100
+function pctRaw(value?: number | null, digits = 2): string {
+  if (value === null || value === undefined) return '—';
+  return `${value.toFixed(digits)}%`;
+}
+
 export const WorkbenchPage: React.FC = () => {
   const [date, setDate] = useState('');
   const [data, setData] = useState<WorkbenchHome | null>(null);
@@ -698,6 +704,71 @@ export const WorkbenchPage: React.FC = () => {
             )}
           </Card>
 
+          <Card title="复盘账本（各档后来赚没赚）">
+            {data.sections.review_ledger?.status !== 'ok' ? (
+              <p className="text-sm text-muted-foreground">
+                {data.sections.review_ledger?.reason ?? '还没有账本，运行 scripts/build_review_ledger.py'}
+              </p>
+            ) : (
+              <>
+                <p className="text-xs text-muted-foreground">
+                  近 {data.sections.review_ledger.window ?? '—'} 个交易日 · 真实前向样本{' '}
+                  {data.sections.review_ledger.coverage?.samples ?? 0} · 补录样本{' '}
+                  {data.sections.review_ledger.coverage?.replay_samples ?? 0} · 退潮日{' '}
+                  {data.sections.review_ledger.coverage?.cold_days ?? 0} 天
+                </p>
+                <table className="mt-2 w-full text-left text-xs">
+                  <thead>
+                    <tr className="text-muted-foreground">
+                      <th className="py-1">分档</th>
+                      <th className="text-right">样本</th>
+                      <th className="text-right">已到期</th>
+                      <th className="text-right">T+3</th>
+                      <th className="text-right">胜率</th>
+                      <th className="text-right">退潮日</th>
+                      <th className="text-right">非退潮</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {[...(data.sections.review_ledger.forward ?? []), ...(data.sections.review_ledger.replay ?? [])]
+                      .slice(0, 8)
+                      .map((row) => (
+                        <tr key={`${row.label}-${row.n}`} className="border-t border-border/50">
+                          <td className="py-1">{row.label}</td>
+                          <td className="text-right">{row.n}</td>
+                          <td className="text-right">{row.matured}</td>
+                          <td className="text-right">
+                            {row.ret3 === null || row.ret3 === undefined
+                              ? '—'
+                              : `${(row.ret3 * 100).toFixed(2)}%`}
+                          </td>
+                          <td className="text-right">
+                            {row.ret3_win === null || row.ret3_win === undefined
+                              ? '—'
+                              : `${(row.ret3_win * 100).toFixed(0)}%`}
+                          </td>
+                          <td className="text-right">
+                            {row.cold_ret3 === null || row.cold_ret3 === undefined
+                              ? '—'
+                              : `${(row.cold_ret3 * 100).toFixed(2)}%`}
+                          </td>
+                          <td className="text-right">
+                            {row.warm_ret3 === null || row.warm_ret3 === undefined
+                              ? '—'
+                              : `${(row.warm_ret3 * 100).toFixed(2)}%`}
+                          </td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+                <p className="mt-2 text-xs text-muted-foreground">
+                  口径：T+1 开盘进场；T+3 未到期不计入均值。「补录」是事后用同一套规则回溯历史名单，
+                  用来判断分档有没有区分度，不是实盘成绩。
+                </p>
+              </>
+            )}
+          </Card>
+
           <Card title="⑥ 我的短线研究（按方法）">
             <div className="grid gap-3 md:grid-cols-2">
               {data.sections.shortline.map((method) => (
@@ -741,21 +812,133 @@ export const WorkbenchPage: React.FC = () => {
           </Card>
 
           <Card title="⑧ 今天待处理什么">
+            {(data.sections.research_observe?.overdue_summary?.cases ?? 0) > 0 ? (
+              <p className="mb-2 text-xs text-rose-600">
+                到期未复核 {data.sections.research_observe?.overdue_summary?.cases} 案，
+                最老到期日 {data.sections.research_observe?.overdue_summary?.oldest_due ?? '—'}
+                {data.sections.research_observe?.overdue_summary?.note
+                  ? `（${data.sections.research_observe.overdue_summary.note}）`
+                  : ''}
+              </p>
+            ) : null}
             {data.sections.todos.length === 0 ? (
               <p className="text-sm text-muted-foreground">没有到期的复核事项。</p>
             ) : (
               <ul className="space-y-1 text-sm">
                 {data.sections.todos.map((todo) => (
                   <li key={`${todo.track_id ?? todo.code}-${todo.hypothesis_key}`} className="flex items-center gap-2">
-                    <AlertTriangle className="h-3.5 w-3.5 text-amber-500" />
+                    <AlertTriangle
+                      className={`h-3.5 w-3.5 ${todo.pinned ? 'text-rose-500' : 'text-amber-500'}`}
+                    />
                     <Link className="text-primary hover:underline" to={`/workbench/stock/${todo.code}?as_of=${data.as_of}`}>
                       {todo.code}
                     </Link>
                     <span className="text-muted-foreground">{todo.hypothesis_key}</span>
                     <span className="text-xs text-muted-foreground">到期 {todo.due ?? '未设置'}</span>
+                    {todo.overdue_days ? (
+                      <span className="text-xs text-rose-600">逾期 {todo.overdue_days} 天</span>
+                    ) : null}
+                    {todo.overdue_count ? (
+                      <span className="text-xs text-muted-foreground">已记 {todo.overdue_count} 次</span>
+                    ) : null}
+                    {todo.pinned ? <Badge variant="warning">已降频</Badge> : null}
                   </li>
                 ))}
               </ul>
+            )}
+          </Card>
+
+          <Card title="⑨ 研究案跨日观察（旧案变化 / 结果 / 在等什么）">
+            {data.sections.research_observe?.status === 'pending' ? (
+              <p className="text-sm text-muted-foreground">
+                {data.sections.research_observe?.reason ?? '还没有观察产物，运行 scripts/observe_research_tracks.py'}
+              </p>
+            ) : (
+              <>
+                <p className="text-xs text-muted-foreground">
+                  观察日 {data.sections.research_observe?.as_of ?? '—'}
+                  {data.sections.research_observe?.previous_as_of
+                    ? ` · 对比 ${data.sections.research_observe.previous_as_of}`
+                    : ' · 首次观察'}
+                  {' · '}观察 {data.sections.research_observe?.observed ?? 0} 案
+                  {' · '}跑满 T+20 {data.sections.research_observe?.matured ?? 0} 案
+                  {' · '}本轮有变化 {data.sections.research_observe?.changed ?? 0} 案
+                  {(data.sections.research_observe?.quiescent_total ?? 0) > 0
+                    ? ` · 已降频 ${data.sections.research_observe?.quiescent_total} 案（周查）`
+                    : ''}
+                </p>
+                {(data.sections.research_observe?.rows ?? []).length === 0 ? (
+                  <p className="mt-2 text-sm text-muted-foreground">
+                    本轮没有可观察的案（新案建好后，下一次后处理才会进观察）。
+                  </p>
+                ) : (
+                  <table className="mt-2 w-full text-left text-xs">
+                    <thead>
+                      <tr className="text-muted-foreground">
+                        <th className="py-1">代码</th>
+                        <th>事件日</th>
+                        <th className="text-right">T+5</th>
+                        <th className="text-right">较上轮</th>
+                        <th className="text-right">T+20</th>
+                        <th className="text-right">回撤</th>
+                        {data.sections.research_observe?.external_comment?.status === 'ok' ? (
+                          <th className="text-right">关注</th>
+                        ) : null}
+                        <th>质量</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(data.sections.research_observe?.rows ?? []).slice(0, 8).map((row) => (
+                        <tr key={`${row.code}-${row.event_date}`} className="border-t border-border/50">
+                          <td className="py-1">
+                            <Link
+                              className="text-primary hover:underline"
+                              to={`/workbench/stock/${row.code}?as_of=${data.as_of}`}
+                            >
+                              {row.code}
+                            </Link>
+                          </td>
+                          <td>{row.event_date ?? '—'}</td>
+                          <td className="text-right">{pctRaw(row.ret5_pct)}</td>
+                          <td className="text-right">
+                            {row.delta_ret5_pct === null || row.delta_ret5_pct === undefined
+                              ? '—'
+                              : pctRaw(row.delta_ret5_pct)}
+                          </td>
+                          <td className="text-right">{pctRaw(row.ret20_pct)}</td>
+                          <td className="text-right">{pctRaw(row.max_drawdown_pct)}</td>
+                          {data.sections.research_observe?.external_comment?.status === 'ok' ? (
+                            <td className="text-right" title={`机构参与度 ${row.inst_participation ?? '—'}`}>
+                              {row.attention === null || row.attention === undefined ? '—' : row.attention.toFixed(0)}
+                            </td>
+                          ) : null}
+                          <td className="text-muted-foreground">{row.quality ?? '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+                {(data.sections.research_observe?.waiting ?? []).length > 0 ? (
+                  <div className="mt-3">
+                    <p className="text-xs font-medium">在等什么（还没到复核日）</p>
+                    <ul className="mt-1 space-y-1 text-xs text-muted-foreground">
+                      {(data.sections.research_observe?.waiting ?? []).slice(0, 5).map((item) => (
+                        <li key={`${item.track_id}-${item.hypothesis_key}`}>
+                          <span className="text-foreground">{item.code}</span> 下次看 {item.due ?? '未设置'}
+                          {item.invalidation ? ` · 失效条件：${item.invalidation}` : ''}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+                <p className="mt-2 text-xs text-muted-foreground">{data.sections.research_observe?.limitation}</p>
+                {data.sections.research_observe?.external_comment?.status === 'ok' ? (
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    关注度来自千股千评 {data.sections.research_observe.external_comment.trade_date ?? ''}，
+                    只作参照，不参与判定（机构参与度见悬停）。
+                  </p>
+                ) : null}
+              </>
             )}
           </Card>
 

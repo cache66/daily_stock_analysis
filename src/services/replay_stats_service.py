@@ -53,6 +53,11 @@ SIGNAL_LABELS = {
     "screening__dual_low": "筛选·双低",
     "screening__momentum_quality": "筛选·趋势质量",
     "screening__shrink_pullback": "筛选·缩量回踩",
+    "holders": "股东户数减少",
+    "deep_recovery": "深跌反弹（旧）",
+    "legacy_signals": "历史信号池（旧）",
+    "hotspot": "题材热点",
+    "lhb_seat": "龙虎榜席位（观察）",
 }
 
 

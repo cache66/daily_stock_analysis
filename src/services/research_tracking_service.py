@@ -14,16 +14,22 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.repositories.research_tracking_repo import ResearchTrackingRepository
 from src.storage import ResearchTrack, to_utc_naive_datetime, utc_naive_now
 
-TRACK_STATUSES = ("pending", "tracking", "invalid", "closed")
+# quiescent：长期没复核被自动降频（仍算未结束，只是周查），不自动关闭
+TRACK_STATUSES = ("pending", "tracking", "quiescent", "invalid", "closed")
+REVIEW_DECISIONS = ("continue", "extend", "close", "quiescent")
 CAPITAL_ROLES = ("guard", "attack", "watch", "shared")
 BUSINESS_LAYERS = ("hotspot", "review", "longterm")
 HORIZONS = ("short", "long")
+
+
+def _days_later(moment: datetime, days: int) -> datetime:
+    return moment + timedelta(days=days)
 
 
 class TrackRevisionConflict(RuntimeError):
@@ -59,6 +65,7 @@ class ResearchTrackingService:
         quality: str = "",
         limitation: str = "",
         payload: Optional[Dict[str, Any]] = None,
+        event_ref: str = "",
     ) -> Tuple[ResearchTrack, bool]:
         """按稳定身份幂等创建；返回 (track, created)。"""
         if not code or not hypothesis_key:
@@ -90,6 +97,8 @@ class ResearchTrackingService:
             "revision": 1,
             "next_review_at": next_review_at,
         }
+        if event_ref:
+            fields["event_ref"] = event_ref
         event = {
             "event_type": "created",
             "source_type": source_type or None,
@@ -100,7 +109,10 @@ class ResearchTrackingService:
             "quality": quality or None,
             "limitation": limitation or None,
             "summary": "首次登记",
-            "payload_json": self.repo.event_payload({**(payload or {}), "hypothesis": hypothesis, "invalidation": invalidation}),
+            "payload_json": self.repo.event_payload(
+                {**(payload or {}), "hypothesis": hypothesis, "invalidation": invalidation,
+                 **(({"event_ref": event_ref}) if event_ref else {})}
+            ),
         }
         try:
             return self.repo.create_track(fields, event=event), True
@@ -196,6 +208,117 @@ class ResearchTrackingService:
         if not ok:
             raise TrackRevisionConflict(f"track {track_id} 已被更新，请重新读取后再写")
         return self._require(track_id)
+
+    # -------------------------------------------------------------- 复核与逾期
+    def record_review(
+        self,
+        track_id: str,
+        *,
+        decision: str,
+        note: str = "",
+        next_review_at: Optional[datetime] = None,
+        expected_revision: Optional[int] = None,
+    ) -> ResearchTrack:
+        """人工复核：只记录决定与下次复核时间，不重算判定。
+
+        ``decision``：``continue``（继续跟）/ ``extend``（延长观察）/
+        ``close``（人工结束，必须给原因）/ ``quiescent``（主动降频）。
+        """
+        if decision not in REVIEW_DECISIONS:
+            raise ValueError(f"decision 必须是 {REVIEW_DECISIONS}")
+        if decision == "close" and not note:
+            raise ValueError("关闭研究案必须给出原因")
+
+        track = self._require(track_id)
+        fields: Dict[str, Any] = {"last_checked_at": utc_naive_now()}
+        if decision == "close":
+            fields.update(status="closed", closed_reason=note[:200], next_review_at=None)
+        elif decision == "quiescent":
+            fields["status"] = "quiescent"
+            if next_review_at is not None:
+                fields["next_review_at"] = next_review_at
+        else:
+            if track.status == "quiescent":
+                fields["status"] = "tracking"
+            if next_review_at is not None:
+                fields["next_review_at"] = next_review_at
+
+        ok = self.repo.update_track(
+            track.id,
+            fields,
+            expected_revision=expected_revision if expected_revision is not None else track.revision,
+            event={
+                "event_type": "review",
+                "source_type": "manual",
+                "source_ref": decision,
+                "observed_at": utc_naive_now(),
+                "summary": f"{decision}：{note}" if note else decision,
+                "payload_json": self.repo.event_payload(
+                    {
+                        "decision": decision,
+                        "note": note,
+                        "next_review_at": next_review_at.isoformat() if next_review_at else None,
+                    }
+                ),
+            },
+        )
+        if not ok:
+            raise TrackRevisionConflict(f"track {track_id} 已被更新，请重新读取后再写")
+        return self._require(track_id)
+
+    def mark_overdue(
+        self,
+        track_id: str,
+        *,
+        as_of: datetime,
+        threshold: int = 3,
+        expected_revision: Optional[int] = None,
+    ) -> Tuple[ResearchTrack, int, bool]:
+        """记一次逾期（调用方保证同一天只调一次）；达到阈值自动降 quiescent。
+
+        返回 ``(track, 累计逾期次数, 是否本次降级)``。
+        """
+        track = self._require(track_id)
+        overdue = [e for e in self.repo.list_events(track.id, limit=500) if e.event_type == "overdue"]
+        count = len(overdue) + 1
+        due = track.next_review_at
+        overdue_days = (as_of.date() - due.date()).days if due else None
+
+        fields: Dict[str, Any] = {}
+        demoted = False
+        if count >= threshold and track.status == "tracking":
+            fields.update(
+                status="quiescent",
+                next_review_at=_days_later(as_of, 7),
+            )
+            demoted = True
+
+        ok = self.repo.update_track(
+            track.id,
+            fields,
+            expected_revision=expected_revision if expected_revision is not None else track.revision,
+            event={
+                "event_type": "overdue",
+                "source_type": "review_sweep",
+                "source_ref": as_of.date().isoformat(),
+                "observed_at": utc_naive_now(),
+                "summary": (
+                    f"第 {count} 次逾期（逾期 {overdue_days} 天）"
+                    + ("，已降为 quiescent" if demoted else "")
+                ),
+                "payload_json": self.repo.event_payload(
+                    {
+                        "as_of": as_of.date().isoformat(),
+                        "overdue_days": overdue_days,
+                        "count": count,
+                        "demoted": demoted,
+                    }
+                ),
+            },
+        )
+        if not ok:
+            raise TrackRevisionConflict(f"track {track_id} 已被更新，请重新读取后再写")
+        return self._require(track_id), count, demoted
 
     # ------------------------------------------------------------------ 查询
     def list_open(self, limit: int = 100) -> List[ResearchTrack]:

@@ -6,7 +6,7 @@
 
 | 我想要 | 先看 | 继续看 |
 | --- | --- | --- |
-| 按长线公司逻辑与多种短线方法持续研究 | [个人策略入口](个人策略文档/README.md) | [个人投研工作台重构方案](个人策略文档/个人投研工作台重构方案.md)（§2 长短线归属与过程，§5 每日页面，§7 扩展合同，§8 已有原型与待实施/验收边界） |
+| 按长线公司逻辑与多种短线方法持续研究 | [个人策略入口](个人策略文档/README.md) | [个人投研工作台重构方案](个人策略文档/个人投研工作台重构方案.md)（待评审：§3 稳定研究案/跨日观察，§5 每日双循环，§7 策略与判断积木，§8 现状与唯一施工建议） |
 | AI 助手快速了解本工程 | [AI_INDEX](../AI_INDEX.md)（一页式：策略/脚本/产物/命令） | [AGENTS.md](../AGENTS.md) |
 | 快速了解项目能做什么 | [README](../README.md) | [完整配置与部署指南](full-guide.md) |
 | 第一次把项目跑起来 | [小白客户端安装与配置](beginner-client-setup.md) | [完整配置与部署指南](full-guide.md) |
@@ -72,6 +72,11 @@
 | 文档 | 内容 |
 | --- | --- |
 | [API 规格](architecture/api_spec.json) | FastAPI OpenAPI 规格产物 |
+| [开源股票工程增量调研（2026-11-22）](architecture/open-source-survey-20261122.md) | 数据获取/存储是否可借鉴、本工程策略与「量化」的真实定位、算法取舍、AI+风控落地路线、star 归因与追加项目清单 |
+| [量化验证子系统](architecture/quant-research-architecture.md) | 按事件、条件计划、长期假设、横截面排序、模拟/真实账户分别评价；不替代持续研究或预设砍策略数量 |
+| [实施路线入口](architecture/implementation-roadmap.md) | 原 M0～M4 路线已收敛，唯一后续施工建议引用个人投研工作台重构方案；先跨日闭环，再扩方法与外部能力（待评审） |
+| [外部能力分层地图](architecture/external-capability-map-for-local-strategies.md) | 外部系统在数据/研究/回测/agent 各层的能力与避坑 |
+| [外部能力集成决策](architecture/external-capability-integration-decision.md) | 接什么、不接什么、接入顺序 |
 | [贡献指南](CONTRIBUTING.md) | Issue、PR、测试、文档同步和协作要求 |
 
 ## 多语言

@@ -9,9 +9,16 @@ from typing import Any, Dict, List, Optional
 
 import pandas as pd
 
+from data_provider.akshare_fetcher import akshare_call_with_timeout_retry
 from data_provider.base import is_bse_code, is_kc_cy_stock, is_st_stock, normalize_stock_code
 
 logger = logging.getLogger(__name__)
+
+# Eastmoney limit-up endpoints are single-source; bound both the wait time and
+# the number of attempts so a hung connection cannot stall the daily review.
+_LIMIT_UP_CALL_TIMEOUT = 30.0
+_LIMIT_UP_CALL_ATTEMPTS = 2
+_LIMIT_UP_REASON_CALL_TIMEOUT = 15.0
 
 DEFAULT_DISPLAY_LIMIT = 20
 DEFAULT_HISTORY_LOOKBACK_DAYS = 250
@@ -52,7 +59,13 @@ class LimitUpReviewService:
         import akshare as ak
 
         trade_date = (date or datetime.now().strftime("%Y-%m-%d")).replace("-", "")
-        limit_up_df = ak.stock_zt_pool_em(date=trade_date)
+        limit_up_df = akshare_call_with_timeout_retry(
+            ak.stock_zt_pool_em,
+            timeout=_LIMIT_UP_CALL_TIMEOUT,
+            call_name="ak.stock_zt_pool_em",
+            attempts=_LIMIT_UP_CALL_ATTEMPTS,
+            date=trade_date,
+        )
         if limit_up_df is None or limit_up_df.empty:
             return []
 
@@ -116,7 +129,13 @@ class LimitUpReviewService:
 
     def _fetch_reason_map(self, ak: Any, trade_date: str) -> Dict[str, str]:
         try:
-            strong_df = ak.stock_zt_pool_strong_em(date=trade_date)
+            strong_df = akshare_call_with_timeout_retry(
+                ak.stock_zt_pool_strong_em,
+                timeout=_LIMIT_UP_REASON_CALL_TIMEOUT,
+                call_name="ak.stock_zt_pool_strong_em",
+                attempts=1,
+                date=trade_date,
+            )
         except Exception as exc:
             logger.warning("[LimitUpReviewService] 获取涨停原因失败，继续输出基础涨停表: %s", exc)
             return {}

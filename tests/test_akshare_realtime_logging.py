@@ -336,6 +336,14 @@ def test_limit_up_pool_zero_pads_first_seal_times_before_sorting(monkeypatch, ak
     fake_akshare = SimpleNamespace(stock_zt_pool_em=lambda date: df)
     monkeypatch.setitem(sys.modules, "akshare", fake_akshare)
 
+    # Vendor calls now go through the timeout+retry wrapper, which runs the
+    # callable in a spawned process. The local fake cannot be pickled, so call
+    # it inline here; retry/timeout behavior has dedicated coverage elsewhere.
+    def _direct_call(func, *args, timeout=None, call_name="akshare", **kwargs):
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr("data_provider.akshare_fetcher._akshare_call_with_timeout", _direct_call)
+
     result = akshare_fetcher.get_limit_up_pool(date="20260511", n=3)
 
     assert [row["code"] for row in result] == ["000001", "000003", "000002"]

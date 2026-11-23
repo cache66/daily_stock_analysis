@@ -543,6 +543,13 @@ def test_real_matrix_wrapper_keeps_exit_contract_and_final_board_order(tmp_path,
         '  -c) echo open;;\n'
         f"  scripts/run_personal_strategy_matrix.py) exit {main_exit};;\n"
         f"  scripts/evaluate_track_outcomes.py) exit {post_exit};;\n"
+        # 回执包装器：跳过 run/--step/--date 参数，把内层命令重新交给本桩执行，
+        # 这样步骤顺序与退出码契约仍然可验（回执本身由 test_workbench_receipts.py 覆盖）
+        '  scripts/workbench_step_runner.py)\n'
+        '    shift\n'
+        '    while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done\n'
+        '    [ "$1" = "--" ] && shift\n'
+        '    exec "$@" ;;\n'
         "esac\nexit 0\n"
     )
     stub.chmod(0o755)

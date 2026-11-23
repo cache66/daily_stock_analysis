@@ -93,6 +93,53 @@ def test_screening_ranker_direct_call_uses_responses_wire_model_for_matching_cha
     assert completion_calls[0]["api_base"] == "https://api.example.com/v1"
 
 
+def test_screening_ranker_disables_thinking_for_deepseek() -> None:
+    clear_litellm_generation_param_recovery_cache()
+    completion_calls: list[dict[str, object]] = []
+
+    def completion(**kwargs):
+        completion_calls.append(dict(kwargs))
+        return _response()
+
+    fake_litellm = SimpleNamespace(completion=completion)
+
+    with patch.dict(sys.modules, {"litellm": fake_litellm}, clear=False):
+        result = _call_llm(
+            "rank candidates",
+            api_key="test-key",
+            model="deepseek/deepseek-v4-flash",
+            base_url="https://api.deepseek.com",
+            json_mode=True,
+            max_tokens=4096,
+        )
+
+    assert result == "ok"
+    assert completion_calls[0]["extra_body"] == {"thinking": {"type": "disabled"}}
+    assert completion_calls[0]["max_tokens"] == 4096
+
+
+def test_screening_ranker_keeps_non_deepseek_request_shape() -> None:
+    clear_litellm_generation_param_recovery_cache()
+    completion_calls: list[dict[str, object]] = []
+
+    def completion(**kwargs):
+        completion_calls.append(dict(kwargs))
+        return _response()
+
+    fake_litellm = SimpleNamespace(completion=completion)
+
+    with patch.dict(sys.modules, {"litellm": fake_litellm}, clear=False):
+        _call_llm(
+            "rank candidates",
+            api_key="test-key",
+            model="openai/gpt-5-mini",
+            base_url="",
+            json_mode=False,
+        )
+
+    assert "extra_body" not in completion_calls[0]
+
+
 def test_screening_ranker_does_not_retry_public_alias_after_responses_attempt_failure() -> None:
     completion_calls: list[dict[str, object]] = []
 

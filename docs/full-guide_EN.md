@@ -1424,6 +1424,8 @@ Regular stock history report details no longer embed the extracted `source_type=
 
 The backtesting module automatically validates historical AI analysis records against actual price movements, evaluating the accuracy of analysis recommendations.
 
+The Web backtest results table centers its headers and cell content, including grouped movement/return and accuracy/direction indicators, to keep each column aligned.
+
 ### How It Works
 
 1. Selects `AnalysisHistory` records past the cooldown period (default 14 days)

@@ -14,6 +14,108 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 观察报告重跑会把自己覆盖成空：同日再跑 `observe_research_tracks.py`（全部案已观察 → 0 条）时，
+  原逻辑会把当天 `observe.json` 覆盖成 0 条，首页 ⑨ 卡片跟着变空。现在空跑保留既有产物并标注
+  `note`，另加 `--rebuild-report` 从 `research_track_events` 重建报告（事件是唯一真源）。
+
+- [改进] 夜间后处理新增步骤回执与依赖拦截（§5.1）：`scripts/workbench_step_runner.py` 给每个步骤写
+  `data/cache/workbench/receipts/<日期>/<步骤>.json`（run_id / 业务日 / 状态 / exit_code / 耗时 / 产物路径与 sha256），
+  `stats` 声明依赖 `outcomes`——依赖本轮未成功则记 `dependency_blocked` 并**不执行**（不再拿旧缓存冒充本轮结果）；
+  首页新增 `sections.receipts`，缺回执、失败、缺产物都会进 `limitations`。
+  查看：`python scripts/workbench_step_runner.py show --date YYYY-MM-DD`。
+
+- [新功能] 方法级复核预登记（§6.2）：`config/shortline_methods.json` 为每个方法登记
+  `owner / review_due / min_mature_samples / observation_days`；首页 `overdue_summary.methods` 改报到期方法数，
+  未登记的单列 `unregistered`；新增 `review_research_tracks.py methods` 查看方法复核日历。
+
+- [新功能] 研究案存量收敛：`review_research_tracks.py bulk-quiescent` 一次性把「已逾期且近 N 天无观察」的
+  tracking 案降为 `quiescent`（写 review 事件、可 `decide --decision continue` 拉回），本次生产库收敛 313 案；
+  首页 ⑨ 卡片显示「已降频 N 案（周查）」，待办只在降频案周查到期时置顶（最多 5 条），不会淹没真正到期的案。
+
+- [新功能] B3 外部能力试接：接入东财「千股千评」市场关注度（关注指数 / 机构参与度 / 综合得分 / 主力成本），
+  新增 `data_provider/external_comment_adapter.py` 与 `scripts/external_signal_snapshot.py`（一次全市场快照按交易日缓存，
+  实测 5,206 行 / 约 6s）；工作台 `sections.research_observe.external_comment` 与行内「关注」列只读展示，
+  **不写研究状态、不参与判定**；开关 `EXTERNAL_COMMENT_ENABLED` 默认 `false`，关闭或无快照时分别返回 `disabled` / `pending`。
+
+- [新功能] 研究案到期复核与逾期降频（D6）：新增 `quiescent` 状态与 `scripts/review_research_tracks.py`
+  （`list` 看到期清单 / `sweep` 记逾期并降频 / `decide` 人工 continue|extend|close|quiescent）；
+  连续 3 次逾期自动降 `quiescent` 且下次复核顺延 7 天，**不自动关闭**；sweep 同日幂等、单次 `--limit` 默认 50；
+  `quiescent` 案在 observe 里改为周查（`last_checked_at` 超过 7 天才看），首页待办置顶并标注「已降频」；夜间后处理新增 `review_sweep` 步骤（`REVIEW_SWEEP_ENABLED` / `REVIEW_SWEEP_LIMIT` 可关可限）。
+
+- [新功能] 研究案支持非财报类事件锚点：方法配置新增 `event_kind`（默认 `earnings`），
+  `lhb_seat` 声明 `lhb` 并用龙虎榜上榜日做锚点（`ev2:<market>:<code>:<date>:lhb:<date>`），
+  不再把财报公告日当事件起点；新增 `src/services/event_identity.build_event_ref/build_market_event_ref`。
+
+- [新功能] 新增 `scripts/compare_research_cases.py`（只读）：按事件类型横向对照多个研究案的前向表现，
+  输出 T+5/T+20 中位与胜率、回撤中位，样本 < 5 只作展示不下结论；`earnings` 别名覆盖 report/forecast/quick_report。
+
+- [新功能] 工作台首页新增「研究案跨日观察」区块：`/api/v1/workbench/home` 增加 `sections.research_observe`，读取 `data/strategy_review/observe/<date>/observe.json`，展示旧案变化（T+5/T+20 及与上一轮的差值）、已跑满 T+20 的结果、以及未到复核日的等待条件（含失效条件）；无产物时返回 `pending` 并给出运行命令，不伪造空数据。前端首页新增 ⑨ 卡片；`sections.todos` 追加 `invalidation` 字段（向后兼容）。观察报告同时输出扁平 `ret*_pct`，读层兼容早期只写 `returns_pct` 嵌套的产物。
+
+- [改进] 业绩数据源默认切到本地事件库：`EARNINGS_CATALOG_SOURCE` 与 `EARNINGS_ADAPTER_SOURCE` 默认值改为 `events_db`（仍可设 `akshare`/`auto` 回退），旧缓存目录 `data/cache/earnings_fundamental_context` 已移至 `data/cache/_archive/earnings_fundamental_context_20261123` 封存（只移动不删除）；`.env.example` 增加 `OBSERVE_TRACKS_ENABLED`、`OBSERVE_TRACKS_LIMIT`。
+
+- [新功能] 研究跟踪支持固定事件身份：`research_tracks` 新增可空列 `event_ref`（带索引、自愈迁移），`ResearchTrackingService.create_or_get` 与短线建案链路写入 `ev2:*` 事件引用（同时双写创建事件 payload），旧案保持 NULL、不回填。
+
+- [新功能] 新增 `scripts/observe_research_tracks.py`（B1-2 跨日观察）：对有 `event_ref` 的活跃案按事件锚点回填 T+1/3/5/10/20 收益、回撤与最新收盘，追加 `research_track_events(observe)`（同日幂等），只更新 `last_checked_at`、不自动关闭研究案，报告写入 `data/strategy_review/observe/<date>/`。口径守卫：报告类事件公告日在 `[报告期, +180 天]` 窗口内才用事件库 `latest_announce_date` 补齐；锚点后首个行情滞后 > 10 自然日判 `missing_price` 且不产出收益；`event_ref` 标的与跟踪标的不一致时降级 `partial` 并记 `limitation`。
+
+- [改进] 夜间后处理 `scripts/run_workbench_postprocess.sh` 在方法层之后新增 `observe_tracks` 步骤，失败不阻断主流程，可用 `OBSERVE_TRACKS_ENABLED=false` 关闭、`OBSERVE_TRACKS_LIMIT` 控制预算（默认 200）。
+
+- [测试] 新增 `tests/test_observe_research_tracks.py`（9 例：锚点解析、收益/回撤、公告日补齐窗口、行情滞后守卫、标的校验、同日幂等），`tests/test_earnings_event_store.py` 补 `resolve_event_ref` 前后事件用例；`test_fundamental_context.py` + `test_fundamental_adapter.py` 59 passed、`test_earnings_surprise_signal_flow.py` 维持 56 passed / 10 failed 的既存基线。
+
+- [文档] 新增主方案 §8.5「进度看板、待决事项与下一步设计（2026-11-23）」：列出 B0 已完成/未完成项、D1~D8 待拍板事项（开关默认值、旧数据封存、B1 首样例、event_ref 落点、观察预算、逾期处置等）与 B1 五步实施设计（字段体检 → 事件引用落库 → observe → 编排 → 日报验收）；`implementation-roadmap.md` 增加阅读入口。
+
+- [新功能] 单股分析链路（`fundamental_bundle`）支持读本地业绩事件库：新增 `build_earnings_projection()` 与 `_apply_earnings_projection()`，开关 `EARNINGS_ADAPTER_SOURCE`（默认 `akshare`，可设 `events_db`/`auto`）。投影可用时跳过 forecast/quick_report 两段失效的联网调用（原路径因参数名不匹配回落到默认报告期，返回 2020 年公告），`financial_report` 只补缺失项、不覆盖已有指标，`source_chain` 追加 `earnings_events_db:*` 便于追溯。`tests/test_earnings_projection.py` 9 例；`test_fundamental_context.py` + `test_fundamental_adapter.py` 59 passed 不变。
+
+- [修复] 修正 `stock_yjbb_em` 报告期公告日语义：其「最新公告日期」是股票当前最新公告日、不是当期公告日（600519 在 2025-09-30 与 2026-09-30 两表均显示 2026-10-31）。重建脚本改为 `report.announce_date=NULL` + `extra_json.latest_announce_date`，身份与排序改用 `(code, report_period)`；`forecast`/`quick_report` 经抽查为当期口径保持不变。**已按新口径全量重跑**：460,305 事件，report 357,176 条 announce 全为 NULL、latest_announce_date 覆盖 100%，重复 0。
+
+- [新功能] 业绩 catalog 支持读本地事件库：新增 `src/services/earnings_event_store.py`（`fetch_catalog_from_events_db` / `latest_event`），`build_recent_earnings_event_catalog` 增加 `catalog_source` 参数（`akshare` 默认 / `events_db` / `auto`）；catalog 字段与 `sources` 标签保持同构，下游零改动。实测 120 天窗口 11,476 个代码、耗时 0.47s。配置项 `.env.example` 新增 `EARNINGS_CATALOG_SOURCE`、`EARNINGS_EVENTS_DB`。测试 `tests/test_earnings_event_store.py`（7 例）；`test_earnings_surprise_signal_flow.py` 保持 56 passed / 10 failed 的既存基线。
+
+- [新功能] 新增 `scripts/rebuild_earnings_events.py` + `tests/test_rebuild_earnings_events.py`（7 例）：按报告期整批重建业绩事件库到独立文件 `data/earnings_events/events.db`（不碰主库），一事件一记录（forecast/quick_report/report 分开），自然键 `market|code|kind|report_period|announce_date|content_hash`，幂等 + 修订留痕；默认 dry-run，`--execute` 才联网。**全量重建已完成**：47 个报告期（2015-03-31~2026-09-30）、**460,305 个事件**，空公告日/空指标/重复自然键均为 0；抽样核对 2024-12-31：forecast 7,448 行→2,903 事件、quick 1,050→1,050、report 11,562→11,562。
+
+- [文档] 记录取数层缺陷并确定重构方向：`fundamental_adapter` 用 `symbol=` 调用签名要求 `date=` 的 `stock_yjyg_em`/`stock_yjkb_em`/`stock_yjbb_em`，回落默认报告期——缓存中预告公告日 1,100 份集中在 2020-04、快报集中在 2022~2023，并非最新事件。决策：不修补历史，按报告期重建事件库（§8.4.10）；`fundamental_adapter` 相关按股票调用应在 B1 逐步下线，旧库只读留档。
+
+- [chore] 新增 `scripts/b0_event_identity_replay.py`（只读）与 `tests/test_b0_event_identity_replay.py`（3 例）：回放业绩缓存与业绩信号表，做**双向验证**（合并风险 / 拆分风险 / 内容冲突）。实测：缓存 808 个多观测组 **0 错误分裂**；2,213 行仅 180 个旧 key；合并风险 1/1,991、拆分风险 7 例、同日重复快照 26 例。**结论：不切 v2**——旧 key 无大范围错误合并；7+26 例暴露的是「一条快照含预告+快报两个事件」的数据建模问题，应在 B1 按「一事件一记录」解决，而非换 key。
+
+- [修复] `data_provider/fundamental_adapter.py` 两处中文关键词乱码（业绩预告 `:843`、业绩快报 `:874`）：关键词含私用区字符导致中文列名匹配恒失败，`forecast_summary`/`quick_report_summary` 实测覆盖仅 1/5,638。改为正常中文关键词（预告：预告/业绩变动/内容/摘要/公告；快报：快报/摘要/公告/说明），公告日期逻辑未受影响。
+
+- [新功能] 新增 `src/services/event_identity.py`（事件身份 v2，纯函数）：`key = ev2:{market}:{code}:{report_date}:{kind}:{announcement_date}`，文本只存 digest 不进 key（同一公告改文字仍同身份）；`compare_events()` 先硬约束后文本相似（中文二元组 Jaccard），返回 `same/different/undecided`，缺字段不猜。`fundamental_adapter` 追加 `forecast_event_identity` / `quick_report_event_identity` 可加字段，**既有 `event_key` 与 `dedupe_by_event_key` 语义不变**。测试 `tests/test_event_identity.py`（23 例）。
+
+- [文档] 更正 §8.4.7 关于 `dedupe_by_event_key` 的误判（首轮 grep 被 `head -8` 截断）：该开关有实现（`select_earnings_surprise_candidates.py:163/786/867/3252`，`build_event_key()` 在 `:2188`），真实问题是 key 不含 `code`/`kind`、粒度太粗；新增 §8.4.8 记录本轮修复、v2 身份设计与验证结果（含 `test_earnings_surprise_signal_flow.py` 10 个既存失败已用 HEAD 适配器基线复现，与本轮无关）。
+
+- [文档] 新增 §8.4.7「事件身份可得性核查」：只读核查确认现有全部事件来源（akshare 业绩预告/快报/报表、`kline_signal_snapshot`、`shortline:*`、`lhb_review:*`）均无原生事件 ID；业绩缓存 ok 5,638 份中 `report_date` 覆盖 99.96%、`announcement_date` 仅 22%~25%；`dedupe_by_event_key` 有实现但 key 粒度不含 `code`/`kind`（同批已更正）；`fundamental_adapter.py:841/861` 中文关键词为乱码导致 `forecast_summary`/`quick_report_summary` 覆盖 1/5,638。仅核查与文档，未改采集或策略行为。
+
+- [chore] 新增 `scripts/b0_inventory.py`（只读）：用 SQLite backup API 从只读连接生成一致性快照，并在快照上盘点 `research_tracks` / `research_track_events` 总量、status×branch×key 前缀、`other` 原值、无事件 track、事件数分布、同日同码多案代理指标与 payload 候选原生 ID 命中；输出 `report.json` / `report.md`。配套 `tests/test_b0_inventory.py`（7 例，含无快照模式与 payload 反例）。首轮实测：tracks 1,108 / events 5,679，候选原生事件 ID 命中 0/1,108。**不修改任何研究状态或生产开关。**
+
+- [文档] 补 B0 取证的六项口径：`other` 前缀原值查询、记录对只作抽样单位（簇级判定 + 传递冲突单列）、precision 优先于 recall 的代价不对称、配额测量避让生产时段、`S` 增加 `observation_window`、新增 §8.4.5 门槛登记表与中止条件、§8.4.6 首轮只读取证结果；均为文档与只读取证，未执行正式 B0 或改变策略权限。
+
+- [文档] 收敛 B0 取证口径：补 WAL 一致性快照/全量 SQL、关联人工标定与 precision/recall 边界、字段双分母和保守预算测量；定义既有产物中的回执合同及不侵占必要风险观察的逾期兜底，以限定范围的合取式条件准入 B1，区分合同与实现验收；仅文档，未执行正式 B0 或改变策略权限。
+
+- [文档] 吸收持续研究方案评审并补 B0 可执行验收清单：核正旧案/自动关闭推断，明确事件身份来源与关联统计、字段可得性/口径体检、观察预算和延期记账、方法到点复核、依赖执行及 AI 引用/数值校验；首工程样例按证据选择，业绩业务仍必验，预算/优先级待评审；仅文档，未执行取数或改变策略权限。
+
+- [文档] 在原《个人投研工作台重构方案》收敛持续研究案、每日发现/旧案观察双循环、策略与判断积木接口、历史/人工复核和外部能力适配边界；删除冲突路线与重复施工表，保留真实实施证据，校正已有工作台盘点并同步目录/基线/修改记录；2026-11-22 稿及业绩回调闭环优先级待评审，仅文档，不改策略启停或资金权限。
+
+- [文档] 收敛 `docs/architecture/implementation-roadmap.md` 为实施路线入口：旧 M0～M4 竞争总路线已替换，后续批次只引用个人投研工作台主方案，先验跨日闭环，再扩方法/外部能力；当前为待评审建议。
+
+- [文档] 将 `docs/architecture/quant-research-architecture.md` 改为量化验证子系统：事件、条件计划、长期假设、横截面排序与模拟/真实账户分别评价，删除固定砍策略、统一因子化、无依据参数及虚构成绩；实验记录复用既有跟踪/账本，不另立整体施工路线。
+
+- [文档] 新增 `docs/architecture/open-source-survey-20261122.md`：按「数据获取/存储是否可借鉴、本工程策略与量化定位、算法取舍、AI+风控落地」四条主线盘点 2026-11 开源股票工程（CNEquity / free-stockdb / stock-sdk / tick-stock-panel / Sequoia-X / MyTT / czsc / chan.py / QuantGPT / skfolio 等），并给出 P0–P3 落地路线与许可证风险清单；另含「上游仓库 star 归因（含 arXiv:2608.26990 边界声明）」与「信息层扩展：证据卡片 / regime / 资金关注度 / 叙事类信号（含炒生肖）归并检验」两节；`docs/INDEX.md` 同步登记。
+
+- [改进] `scripts/run_feishu_bot.py` 新增 `--whoami` 自检（打印 `app_id` / 机器人名 / `bot_open_id` / 直达会话链接）：飞书允许存在多个**同名**机器人，2026-11-21 排查发现本机两个应用都叫「wen」，消息发给了另一个应用导致本仓库 bot `Incoming message` 计数恒为 0；`docs/bot/手机控制电脑-AB方案.md` 补 A3.2 「发了消息却没回复？先确认你发给了哪个机器人」（自检命令、三种收口方式，并说明长连接抢事件只发生在同一 `appId`）。
+
+- [新功能] 机器人支持**自由聊天**（`BOT_FREE_CHAT=true`，默认关）：私聊或群里 @机器人 时，非命令文字直接由轻量单轮 LLM 回答，不用记 `/xxx` 命令；不依赖 `AGENT_MODE`（避免每日分析被动切到更慢更贵的 Agent 管线），超过 500 字忽略，群里不 @ 不响应；LLM 不可用时回明确提示。新增 `src/services/bot_chat_service.py`，`bot/dispatcher.py` 增加兜底路由，`/chat` 在未开 Agent 时退化为轻量回答。
+
+- [新功能] 飞书机器人可常驻：新增 `scripts/run_feishu_bot.py`（只跑 Stream 机器人、不起 Web，缺凭据时以退出码 2 给出明确提示）与 `scripts/install_feishu_bot_service.sh`（用当前仓库路径生成 systemd user unit，`Restart=on-failure` + 失败次数上限，避免无谓重启；支持 `--dry-run` / `--uninstall`）；`requirements.txt` 增加 `lark-oapi`。配套手册 `docs/bot/手机控制电脑-AB方案.md`：A=飞书长连接机器人（简单事务），B=Tailscale + 手机浏览器开工作台（处理问题）。
+
+- [新功能] 周总结新增**板块大单资金多窗口 + 涨跌归因**：`src/services/sector_flow_service.py` 用同花顺 `stock_fund_flow_industry`（即时/3日/5日/10日/20日）拿全 90 个行业的**主力/大单净额（亿元）**，用 `stock_board_industry_summary_ths` 补成交额/涨跌家数/领涨股，用 `stock_board_industry_index_ths` 统一算 5/10/15/20 日涨跌（解决同花顺「阶段涨跌幅」与指数口径不一致、以及误把百分点当小数导致 +255% 的问题），用 `stock_news_em` 抓领涨股近 10 日新闻并**过滤「资金流向日报/主力动向/龙虎榜数据」类模板稿**做归因；结论改为「钱涨人涨 / 钱进价跌 / 价涨价走 / 钱走价跌 + 三窗口持续流向」，替换原先「博弈中」等笼统标签。周总结新增三节：板块资金表（周/两周/一月）、这周涨得好的板块为什么、跌得厉害的板块为什么；没抓到消息就写「不编原因」，板块全跌时标注「涨得好其实是跌得少」。产物仍为 `data/strategy_review/weekly/weekly_<date>.md|html|json`。
+- [改进] 周总结分档名单表加入中文档名、上周对照与环比、以及一列「怎么读」，解决原来只给 `small/big_money_low` 这种英文键看不懂的问题。
+- [新功能] 新增**周总结** `scripts/build_weekly_review.py`（`src/services/weekly_review_service.py` + `weekly_market_structure.py` + `weekly_review_charts.py`）：①逐日转折信号与涨跌停/封板率 + 阶段分布 + 各档名单量；②**市场结构**（110 个细分行业的周涨跌幅中位/成交额占比/占比变化/涨停跌停，风格篮子为红利代理、红利（股息率≥3%）、大盘/小盘、主板/创业板/科创板，并给出**抱团 / 抱团未涨 / 吸金未涨 / 缩量走强 / 失血 / 路边 / 博弈中** 七个标签与成交额 CR20/HHI 集中度）；③账本**本周 vs 上周**环比（标注 前向/补录/混合）；④T+3 前 5 赚 / 前 5 亏；⑤本周常客；⑥未到期样本；⑦过周末观察名单。产物 `data/strategy_review/weekly/weekly_<date>.md|html|json`：**HTML 为内联 SVG 图形版**（风格条形、板块强弱双向条、成交额条形、板块资金条形、重点板块表与归因表），双击即可看；夜间 `weekly` 步骤生成（失败不阻断）。风格维度不用指数（本地 000300 等行与个股同号且口径不一致），一律用个股自建篮子。按披露频率划分：周总结只放日频内容，股东户数/机构持仓/财务等季度披露数据留给月/季总结，口径见 `docs/个人策略文档/周总结-口径.md`。
+- [改进] 每日复盘补三块、并统一情绪口径：①头部改用**转折确认信号**（`market_turn_signal` 五票投票：出清中/初现/确认 + 红灯条件 + 官方建议），废弃自造的「跌停≥60=退潮」，取数封装在 `src/services/turn_signal_context.py`（站上 MA20 占比用本地日线直算，避免全市场 metrics 的 40s 开销）；②新增**板块**两表（东财行业当日涨停/炸板/领涨 + 名单个股 tushare 行业分布，说明两套分类不合并）；③新增**明日验证清单**（观察档逐条列出要确认的事与失效条件，并写入账本次日自动核对）；账本的情绪分层同步改为按转折信号阶段（出清中/其它阶段）。
+- [新功能] 新增**复盘验证账本**（P0）：每日复盘的观察档/对照组名单写入 `research_tracks`（`hypothesis_key=signal:lhb_<bucket>:<date>`，复用既有 outcome 回填链路），由 `scripts/build_review_ledger.py` 汇总各档 T+1/T+3、胜率与**退潮/非退潮分层**，输出 `data/strategy_review/ledger/review_ledger_<date>.md|json`，夜间 `ledger` 步骤生成；首页新增 `sections.review_ledger` 与「复盘账本」卡片。同时把市场宽度/情绪档口径收敛到 `src/services/market_breadth.py` 供复盘与账本共用。首批补录（11-04~11-16、199 条已到期）显示：跌停后有人接 T+3 +17.12%（胜率 94%，但全部落在非退潮期）、有资金玩位置不高 −5.60%、有资金玩高位 −12.21%、高位放量散户买 −8.94%，分档具备区分度。
+- [改进] 龙虎榜每日复盘补两块上下文：①头部打**情绪档**（按当日跌停家数：≥60 退潮 / 30~59 偏弱 / 16~29 中性 / ≤15 或上涨占比≥55% 偏暖），退潮日额外提示「历史统计里同批情形期望为负」；②新增「**零、今日观察档 × 常客**」小节，把今天在观察档、且近 60 个上榜日出现 ≥5 次的票单列，并在每张表加「上榜(10/60)」列。常客计数复用 `lhb_stock_tracker.appearance_counts`，缺失时退化为 10 日缓存计数。
+- [新功能] 新增龙虎榜「常客」历史跟踪 `scripts/lhb_stock_tracker.py`：把同一只票的历次上榜串成时间线，输出常客榜（窗口内上榜 ≥5 次的票：上榜次数/净买·净卖次数/累计净买/最近分档/距前高/净买后次日与 T+3）与逐票时间线（最近 6 次的涨跌、净买、距前高、分档、次日、T+3），剔除 ST 与退市整理；产物 `data/strategy_review/lhb/tracker_<date>.md|json`，夜间 `lhb_tracker` 步骤生成，支持 `--code` 单票查询。首批实测（60 个上榜日）：常客 100 只，最多的是 600127 金健米业 46 次（净买 20/净卖 21、累计净买 −1.03 亿）；同时有买卖记录的 96 只里只有 47% 表现为「净买后次日 > 净卖后次日」，说明常客名单是资金池而不是信号。
+- [改进] 龙虎榜每日复盘补充三类判断：①每行给出**距前高**（近 120 日最高收盘跌幅 + 前高日期，下跌的票能直接看出跌了多少）；②**时机**标记（首日出现 / 昨日已入选待确认 / **已启动·今天难** / 昨日在撤今日转买），解决「昨天能看、今天已经涨停」的追高问题；③**席位结构**（老席位继续 / 老席位+新资金接替 / 全新资金接替），用近 5 个交易日同股大额买席对比判断资金是接力还是接替；并新增自动风险提示（20cm 突涨停需先找逻辑、深跌后首板、高位涨停、昨日在名单今日才涨）。
+- [新功能] 新增龙虎榜每日复盘总结 `scripts/lhb_daily_review.py`：按人工口径出可读结论，剔除科创板/北交所/转债与 ST，席位只认 ≥1000 万、百万级不计；分档为「连续跌停后有人接 / 有资金玩·位置不高 / 有资金玩·高位 / 大资金在撤 / 散户盘 / 高位放量散户买(不看) / 没痕迹」，并标注买席类型（机构/北向/外资/散户/营业部）与「净买占成交」的资金痕迹强弱；产物 `data/strategy_review/lhb/daily_<date>.md|json`，夜间由 `run_workbench_postprocess.sh` 的 `lhb_daily` 步骤生成。同时把 `sync_lhb.py` 改为抓买卖两侧（`--sides buy,sell`，卖出侧用于判断「大资金在撤」），并修复席位缓存不区分买卖方向导致不补抓的问题。
+- [新功能] 龙虎榜情形分类完成历史回测：新增 `scripts/backfill_lhb_history.py`（一次性回补 2024-01 起 52,053 条事件到 `data/cache/lhb/history/`）与 `scripts/backtest_lhb_patterns.py`（T+1 开盘进场的可交易口径、按跌停家数分情绪档、同日/全市场双基准、右尾依赖与按日等权检验），产物 `data/strategy_review/lhb/backtest_patterns_<start>_<end>.md|json`。2.5 年、32,467 条可回测事件结论：全部上榜股 r3 −0.37%（全市场 +0.25%，即上榜本身是负 alpha）；7 类情形里只有「超跌后反抽」r3 +0.82%、超额 +1.10%，但去掉最大 5% 后为 −0.91%（右尾依赖）；按情绪分层后 p3 在「跌停少」+3.45%、「跌停多」−0.90%，同期全市场三档几乎持平，说明情绪退潮是主导变量；「跌中净买后跟进」为 −0.28%，「有前置 p1 的 p3」(+0.31%) 反而差于「无前置 p1 的 p3」(+0.92%)。口径与限制见 `docs/个人策略文档/龙虎榜情形分类-观察口径.md` §4。
+- [新功能] 新增龙虎榜情形分类观察层 `scripts/lhb_patterns.py`：按「位置 + 资金方向 + 席位性质」把上榜事件分成 跌中净买入/跌中净卖出/强趋势反复/超跌反抽/抱团向上/低位首涨/其它 七类，输出 `data/strategy_review/lhb/patterns_<date>.md|json`（含当日分情形名单、分桶前向表现、点名案例轨迹、东方财富系散户占比与通道席位标注）；夜间由 `run_workbench_postprocess.sh` 的 `lhb_patterns` 步骤执行。12 日窗口实测：跌中净买入 −3.28%、超跌反抽 +0.34%（为正 54.0%），说明「跌停有人接」本身不成立，需等反抽确认。口径见 `docs/个人策略文档/龙虎榜情形分类-观察口径.md`。
 - [新功能] 新增转折确认信号 `market_turn_signal`：用「跌停家数 / 封板率 / 站上 MA20 占比 / 最高连板 / 涨跌停比」五项投票判 确认·初现·出清中，任一项红灯即不确认；`/api/v1/workbench/home` 的 `market` 增加 `turn_signal`（含逐项 state/target/环比与 baseline），首页顶栏显示信号徽标。起因是 2026-11-19 指数（科创50 +1.83%）站上 MA20 而同日跌停 68 家、封板率 48.9%、宽度 11.6%——单一指数条件会给出相反结论，故改为宽度与情绪口径，指数均线只作旁证。
 - [新功能] 龙虎榜观察层接入方法区与工作台：新增 `lhb_seat` 方法（adapter 读取席位统计，`min_samples=3`/`min_score=55`，`default_daily=false`，只出观察样本并按 measurement_only 跟踪）；`/api/v1/workbench/home` 新增 `sections.lhb`，首页新增「龙虎榜席位质量（观察）」卡片（窗口/覆盖/当日席位质量表），并明确标注「样本<3 仅展示、不进入候选，不是买入信号」。
 - [新功能] 新增龙虎榜数据层：`scripts/sync_lhb.py` 按日缓存事件与买入席位（东财 `stock_lhb_detail_em` / `stock_lhb_stock_detail_em`，`data/cache/lhb/events_*.json|seats_*.json`，幂等、单日约 2 分钟）；`scripts/lhb_seat_stats.py` 计算席位历史胜率/盈亏比/次日开盘溢价，输出 `data/strategy_review/lhb/seat_stats_<date>.md|json`。仅观察层，不参与入池、不改任何策略开关。

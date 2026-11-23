@@ -11,6 +11,7 @@ from datetime import date, datetime, time as dt_time, timedelta
 import hashlib
 import json
 import logging
+import os
 import sys
 import time
 from pathlib import Path
@@ -1411,6 +1412,51 @@ def should_keep_recent_event_candidate(
     return True
 
 
+def _resolve_catalog_source(explicit: Optional[str] = None) -> str:
+    """解析 catalog 数据源：events_db（默认）/ akshare / auto。"""
+    raw = str(explicit or os.getenv("EARNINGS_CATALOG_SOURCE") or "events_db").strip().lower()
+    if raw == "akshare":
+        return "akshare"
+    if raw == "auto":
+        return "auto"
+    return "events_db"
+
+
+def _fetch_catalog_by_source(
+    *,
+    source: str,
+    ak_module: Any,
+    snapshot_date: date,
+    lookback_start: date,
+    period_list: Sequence[str],
+) -> Dict[str, Dict[str, Any]]:
+    """按来源获取 catalog；事件库不可用时回落到 akshare。"""
+    if source in ("auto", "events_db"):
+        from src.services.earnings_event_store import fetch_catalog_from_events_db
+
+        catalog = fetch_catalog_from_events_db(
+            snapshot_date=snapshot_date,
+            lookback_start=lookback_start,
+            period_list=period_list,
+        )
+        if catalog is not None:
+            return catalog
+        if source == "events_db":
+            logger.warning("events db unavailable, fallback to akshare catalog")
+    if ak_module is None:
+        try:
+            import akshare as ak_module  # type: ignore[no-redef]
+        except Exception as exc:
+            logger.warning("failed to import akshare for recent earnings catalog: %s", exc)
+            return {}
+    return _fetch_recent_earnings_event_catalog(
+        ak_module=ak_module,
+        snapshot_date=snapshot_date,
+        lookback_start=lookback_start,
+        period_list=period_list,
+    )
+
+
 def build_recent_earnings_event_catalog(
     snapshot_date: date,
     *,
@@ -1419,6 +1465,7 @@ def build_recent_earnings_event_catalog(
     force_refresh: bool = False,
     period_list_override: Optional[Sequence[str]] = None,
     max_same_day_cache_age_seconds: Optional[int] = None,
+    catalog_source: Optional[str] = None,
 ) -> Dict[str, Dict[str, Any]]:
     lookback_days_value = max(1, int(lookback_days))
     lookback_start = snapshot_date - timedelta(days=lookback_days_value)
@@ -1479,11 +1526,14 @@ def build_recent_earnings_event_catalog(
                 snapshot_date=snapshot_date,
             )
 
-    try:
-        import akshare as ak
-    except Exception as exc:
-        logger.warning("failed to import akshare for recent earnings catalog: %s", exc)
-        return {}
+    resolved_source = _resolve_catalog_source(catalog_source)
+    ak: Any = None
+    if resolved_source == "akshare":
+        try:
+            import akshare as ak  # type: ignore[no-redef]
+        except Exception as exc:
+            logger.warning("failed to import akshare for recent earnings catalog: %s", exc)
+            return {}
 
     if isinstance(cached_payload, dict):
         cached_snapshot_date = _safe_date_from_iso(cached_payload.get("snapshot_date"))
@@ -1499,7 +1549,8 @@ def build_recent_earnings_event_catalog(
         )
         if can_incremental_refresh:
             incremental_periods = period_list[: max(1, min(len(period_list), DEFAULT_EVENT_CATALOG_INCREMENTAL_PERIODS))]
-            refreshed_catalog = _fetch_recent_earnings_event_catalog(
+            refreshed_catalog = _fetch_catalog_by_source(
+                source=resolved_source,
                 ak_module=ak,
                 snapshot_date=snapshot_date,
                 lookback_start=lookback_start,
@@ -1518,12 +1569,14 @@ def build_recent_earnings_event_catalog(
                     "refreshed_at": datetime.now().isoformat(timespec="seconds"),
                     "lookback_days": lookback_days_value,
                     "period_list": period_list,
+                    "catalog_source": resolved_source,
                     "catalog": pruned_catalog,
                 },
             )
             return pruned_catalog
 
-    catalog = _fetch_recent_earnings_event_catalog(
+    catalog = _fetch_catalog_by_source(
+        source=resolved_source,
         ak_module=ak,
         snapshot_date=snapshot_date,
         lookback_start=lookback_start,
@@ -1541,6 +1594,7 @@ def build_recent_earnings_event_catalog(
             "refreshed_at": datetime.now().isoformat(timespec="seconds"),
             "lookback_days": lookback_days_value,
             "period_list": period_list,
+            "catalog_source": resolved_source,
             "catalog": pruned_catalog,
         },
     )

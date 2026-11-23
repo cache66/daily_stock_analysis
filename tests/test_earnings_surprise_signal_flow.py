@@ -48,6 +48,7 @@ class EarningsSurpriseSignalFlowTestCase(unittest.TestCase):
         self._temp_dir = tempfile.TemporaryDirectory()
         self._db_path = os.path.join(self._temp_dir.name, "test_earnings_surprise_signal_flow.db")
         os.environ["DATABASE_PATH"] = self._db_path
+        os.environ["EARNINGS_CATALOG_SOURCE"] = "akshare"
         Config._instance = None
         DatabaseManager.reset_instance()
         self.db = DatabaseManager.get_instance()

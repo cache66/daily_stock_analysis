@@ -622,7 +622,7 @@ const BacktestPage: React.FC = () => {
               <div className="backtest-table-wrapper">
                 <table className="backtest-table min-w-[900px] w-full text-sm">
                   <thead className="backtest-table-head">
-                    <tr className="text-left">
+                    <tr>
                       <th className="backtest-table-head-cell">{text.stock}</th>
                       <th className="backtest-table-head-cell">{text.analysisDate}</th>
                       <th className="backtest-table-head-cell">{text.phase}</th>
@@ -677,7 +677,7 @@ const BacktestPage: React.FC = () => {
                             )}
                           </td>
                           <td className="backtest-table-cell">
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center justify-center gap-2">
                               {actualMovementBadge(row.actualMovement, language)}
                               <span className={
                                 row.actualReturnPct != null
@@ -689,7 +689,7 @@ const BacktestPage: React.FC = () => {
                             </div>
                           </td>
                           <td className="backtest-table-cell">
-                            <span className="flex items-center gap-2">
+                            <span className="flex items-center justify-center gap-2">
                               {boolIcon(row.directionCorrect, text)}
                               <span className="text-muted-text">
                                 {row.directionExpected ? labelFromMap(row.directionExpected, BACKTEST_DIRECTION_EXPECTED_LABELS[language]) : ''}

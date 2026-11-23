@@ -54,6 +54,11 @@
 | `scripts/screen_active_pool.py` | 活性池（“有资金玩”=均振幅≥3%+3%+日≥10+回撤≤35%+连跌≤6；核心20+跟踪30） | `active_pool_<date>.md/csv` |
 | `scripts/strong_stocks_stats.py` | 当日强势股分类（连板/首板/涨停后再走强/未涨停大涨 + 板块分布 + 连板清单） | `strong_stocks_<date>.md/csv` |
 | `scripts/cap_bucket_stats.py` | 市值分层热度（小盘 vs 机构票资金结构，在线快照） | `cap_buckets_<date>.md` |
+| `scripts/fetch_market_news.py` | 当日快讯（东财+同花顺；新浪可选，按日去重缓存） | `data/cache/market_news/news_<date>.json` |
+| `scripts/probe_akshare_health.py` | 数据源体检（能力分组 OK/失败/耗时，非阻断） | `data/cache/source_health/health_<date>.json` |
+| `scripts/check_daily_coverage.py` | 日线覆盖率守卫（单日 ≥4500 行，近 10 日缺口） | `data/cache/data_coverage/coverage_<date>.json` |
+| `scripts/sync_lhb.py` | 龙虎榜事件+买入席位采集（东财，按日缓存） | `data/cache/lhb/events_<date>.json` / `seats_<date>.json` |
+| `scripts/lhb_seat_stats.py` | 席位胜率/盈亏比/次日开盘溢价 + 当日席位质量排序（观察层） | `data/strategy_review/lhb/seat_stats_<date>.md|json` |
 
 ## 6. 产物地图（`data/strategy_review/`）
 
@@ -71,6 +76,11 @@
 ./.venv-linux/bin/python scripts/analyze_stock_profile.py --codes 600893
 ./.venv-linux/bin/python -m pytest -m "not network"                # 确定性测试
 bash data/runtime/warm_daily.sh && bash data/runtime/matrix_daily.sh  # 手动跑当天复盘
+./.venv-linux/bin/python scripts/fetch_market_news.py          # 当日快讯
+./.venv-linux/bin/python scripts/probe_akshare_health.py     # 数据源体检（--full 含慢接口）
+./.venv-linux/bin/python scripts/check_daily_coverage.py     # 日线覆盖率守卫
+./.venv-linux/bin/python scripts/sync_lhb.py --days 5        # 龙虎榜采集（回补 5 日）
+./.venv-linux/bin/python scripts/lhb_seat_stats.py          # 席位统计报告
 ```
 
 ## 8. 文档导航（按需深入）
@@ -86,4 +96,4 @@ bash data/runtime/warm_daily.sh && bash data/runtime/matrix_daily.sh  # 手动�
 - 产品/部署文档总入口：`docs/INDEX.md`
 - 用户可见变更：`docs/CHANGELOG.md`
 
-*最后更新：2026-11-05。新增/重命名脚本或策略时请同步本文件第 4-6 节。*
+*最后更新：2026-11-19。新增/重命名脚本或策略时请同步本文件第 4-6 节。*

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -107,11 +108,40 @@ BROKEN_FIELDS = {
 def _fetch_pools(as_of: str) -> Dict[str, List[Dict[str, Any]]]:
     import akshare as ak
 
+    from data_provider.akshare_fetcher import akshare_call_with_timeout_retry
+
     stamp = _stamp(as_of)
     return {
-        "limit_up": _to_records(ak.stock_zt_pool_em(date=stamp), LIMIT_FIELDS),
-        "broken": _to_records(ak.stock_zt_pool_zbgc_em(date=stamp), BROKEN_FIELDS),
-        "limit_down": _to_records(ak.stock_zt_pool_dtgc_em(date=stamp), {"code": "代码", "name": "名称"}),
+        "limit_up": _to_records(
+            akshare_call_with_timeout_retry(
+                ak.stock_zt_pool_em,
+                timeout=30.0,
+                call_name="ak.stock_zt_pool_em",
+                attempts=2,
+                date=stamp,
+            ),
+            LIMIT_FIELDS,
+        ),
+        "broken": _to_records(
+            akshare_call_with_timeout_retry(
+                ak.stock_zt_pool_zbgc_em,
+                timeout=30.0,
+                call_name="ak.stock_zt_pool_zbgc_em",
+                attempts=2,
+                date=stamp,
+            ),
+            BROKEN_FIELDS,
+        ),
+        "limit_down": _to_records(
+            akshare_call_with_timeout_retry(
+                ak.stock_zt_pool_dtgc_em,
+                timeout=30.0,
+                call_name="ak.stock_zt_pool_dtgc_em",
+                attempts=2,
+                date=stamp,
+            ),
+            {"code": "代码", "name": "名称"},
+        ),
     }
 
 
@@ -194,54 +224,204 @@ def _latest_trade_date() -> Optional[str]:
         return None
 
 
-def _board_quotes(as_of: str) -> Dict[str, Dict[str, Any]]:
-    """东财行业板块当日行情（涨跌幅/领涨股）。
+BOARD_ALIAS_PATH = PROJECT_ROOT / "config" / "board_alias_ths.json"
+_BOARD_FAIL_COOLDOWN_SECONDS = 600
+_board_fail_until: Dict[str, float] = {}
 
-    只对最新交易日有效：接口返回的是「最近一个交易日」快照，历史回放时若强行套用
-    会把今天的板块涨幅贴到历史日期上，因此非最新交易日直接返回空并记录限制。
-    """
+
+def _board_cache_path(as_of: str) -> Path:
+    return CACHE_DIR / f"board_quotes_{_stamp(as_of)}.json"
+
+
+def _load_board_cache(as_of: str) -> Optional[Dict[str, Any]]:
+    path = _board_cache_path(as_of)
+    if not path.is_file():
+        return None
     try:
-        latest = _latest_trade_date()
-        if not latest or str(latest)[:10] != str(as_of)[:10]:
-            return {}
-        import akshare as ak
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or not payload.get("quotes"):
+        return None
+    return payload
 
-        df = ak.stock_board_industry_name_em()
-        quotes: Dict[str, Dict[str, Any]] = {}
-        for _, row in df.iterrows():
-            name = str(row.get("板块名称") or "").strip()
-            if not name:
-                continue
-            quotes[name] = {
-                "change_pct": round(float(row.get("涨跌幅") or 0), 2),
-                "up": int(row.get("上涨家数") or 0),
-                "down": int(row.get("下跌家数") or 0),
-                "leader": str(row.get("领涨股票") or "").strip(),
-                "leader_change": round(float(row.get("领涨股票-涨跌幅") or 0), 2),
-            }
-        return quotes
-    except Exception:  # noqa: BLE001 - 板块行情失败不影响涨停池展示
+
+def _save_board_cache(as_of: str, payload: Dict[str, Any]) -> None:
+    """只缓存成功结果；失败不落盘，下一轮复盘自动重试。"""
+    if not payload.get("quotes"):
+        return
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    _board_cache_path(as_of).write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+def _load_board_alias() -> Dict[str, List[str]]:
+    """THS 板块名 → 东财/涨停池行业名别名表；缺文件时返回空表（只用前缀匹配）。"""
+    try:
+        payload = json.loads(BOARD_ALIAS_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
         return {}
+    if not isinstance(payload, dict):
+        return {}
+    alias: Dict[str, List[str]] = {}
+    for key, value in payload.items():
+        if str(key).startswith("_"):
+            continue
+        if isinstance(value, str):
+            alias[str(key)] = [value]
+        elif isinstance(value, list):
+            alias[str(key)] = [str(item) for item in value if str(item).strip()]
+    return alias
 
 
-def _match_board(industry: str, quotes: Dict[str, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """涨停池行业名是截断版（如「汽车零部」），用最长前缀匹配回东财板块全名。"""
+def _normalize_board_name(name: str) -> str:
+    text = str(name or "").strip()
+    for suffix in ("行业", "板块"):
+        if text.endswith(suffix) and len(text) > len(suffix) + 1:
+            text = text[: -len(suffix)]
+    for token in ("Ⅱ", "Ⅲ", "Ⅳ", "II", "III"):
+        text = text.replace(token, "")
+    return text.strip()
+
+
+def _fetch_board_quotes_em() -> Dict[str, Dict[str, Any]]:
+    import akshare as ak
+
+    from data_provider.akshare_fetcher import akshare_call_with_timeout_retry
+
+    df = akshare_call_with_timeout_retry(
+        ak.stock_board_industry_name_em,
+        timeout=20.0,
+        call_name="ak.stock_board_industry_name_em",
+        attempts=2,
+    )
+    quotes: Dict[str, Dict[str, Any]] = {}
+    for _, row in df.iterrows():
+        name = str(row.get("板块名称") or "").strip()
+        if not name:
+            continue
+        quotes[name] = {
+            "change_pct": round(float(row.get("涨跌幅") or 0), 2),
+            "up": int(row.get("上涨家数") or 0),
+            "down": int(row.get("下跌家数") or 0),
+            "leader": str(row.get("领涨股票") or "").strip(),
+            "leader_change": round(float(row.get("领涨股票-涨跌幅") or 0), 2),
+        }
+    return quotes
+
+
+def _fetch_board_quotes_ths() -> Dict[str, Dict[str, Any]]:
+    """同花顺行业一览表兜底（东财板块行情不可用时）。"""
+    import akshare as ak
+
+    from data_provider.akshare_fetcher import akshare_call_with_timeout_retry
+
+    df = akshare_call_with_timeout_retry(
+        ak.stock_board_industry_summary_ths,
+        timeout=20.0,
+        call_name="ak.stock_board_industry_summary_ths",
+        attempts=2,
+    )
+    quotes: Dict[str, Dict[str, Any]] = {}
+    for _, row in df.iterrows():
+        name = str(row.get("板块") or "").strip()
+        if not name:
+            continue
+        quotes[name] = {
+            "change_pct": round(float(row.get("涨跌幅") or 0), 2),
+            "up": int(row.get("上涨家数") or 0),
+            "down": int(row.get("下跌家数") or 0),
+            "leader": str(row.get("领涨股") or "").strip(),
+            "leader_change": round(float(row.get("领涨股-涨跌幅") or 0), 2),
+        }
+    return quotes
+
+
+def _board_quotes(as_of: str, *, refresh: bool = False) -> Dict[str, Any]:
+    """板块行情（涨跌幅/涨跌家数/领涨股），东财优先 + 同花顺兜底。
+
+    返回 ``{"source": "eastmoney"|"ths"|None, "quotes": {...}, "reason": str|None}``。
+    只有成功结果才落 ``board_quotes_<date>.json``；失败只做进程内短冷却，
+    下一轮复盘（或缓存补齐）会自动重试，不再把空板块冻结一整天。
+    历史日期不回填（接口只返回最近交易日快照）。
+    """
+    if not refresh:
+        cached = _load_board_cache(as_of)
+        if cached:
+            return {
+                "source": cached.get("source"),
+                "quotes": cached.get("quotes") or {},
+                "reason": None,
+            }
+
+    latest = _latest_trade_date()
+    if not latest or str(latest)[:10] != str(as_of)[:10]:
+        return {"source": None, "quotes": {}, "reason": "历史日期不回填板块行情"}
+
+    now = time.monotonic()
+    if not refresh and now < _board_fail_until.get(as_of, 0.0):
+        return {"source": None, "quotes": {}, "reason": "板块行情失败冷却中"}
+
+    errors: List[str] = []
+    for source, loader in (("eastmoney", _fetch_board_quotes_em), ("ths", _fetch_board_quotes_ths)):
+        try:
+            quotes = loader()
+        except Exception as exc:  # noqa: BLE001 - 单源失败即切下一源
+            errors.append(f"{source}: {type(exc).__name__}")
+            continue
+        if quotes:
+            _board_fail_until.pop(as_of, None)
+            payload = {
+                "source": source,
+                "quotes": quotes,
+                "fetched_at": datetime.now().isoformat(timespec="seconds"),
+            }
+            _save_board_cache(as_of, payload)
+            return {"source": source, "quotes": quotes, "reason": None}
+        errors.append(f"{source}: 空结果")
+    _board_fail_until[as_of] = now + _BOARD_FAIL_COOLDOWN_SECONDS
+    return {"source": None, "quotes": {}, "reason": "；".join(errors)}
+
+
+def _match_board(
+    industry: str,
+    quotes: Dict[str, Dict[str, Any]],
+    alias: Optional[Dict[str, List[str]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """涨停池行业名（东财截断版）匹配板块行情名。
+
+    顺序：精确 → 归一化 → 显式别名 → 最长前缀/包含。匹配不到返回 None，
+    宁可留空也不猜。
+    """
+    if not quotes or not str(industry or "").strip():
+        return None
+    if industry in quotes:
+        return quotes[industry]
+    target = _normalize_board_name(industry)
+    if not target:
+        return None
+    normalized = {_normalize_board_name(name): name for name in quotes}
+    if target in normalized:
+        return quotes[normalized[target]]
+    for board_name, alternatives in (alias or {}).items():
+        if board_name not in quotes:
+            continue
+        if any(_normalize_board_name(item) == target for item in alternatives):
+            return quotes[board_name]
     best_name, best_len = None, 0
     for name in quotes:
-        if len(name) < 2:
+        norm = _normalize_board_name(name)
+        if len(norm) < 2:
             continue
-        if (name.startswith(industry) or industry.startswith(name)) and len(name) > best_len:
-            best_name, best_len = name, len(name)
+        if (norm.startswith(target) or target.startswith(norm)) and len(norm) > best_len:
+            best_name, best_len = name, len(norm)
     return quotes.get(best_name) if best_name else None
 
 
-def _sector_moves(
-    as_of: str,
-    limit_up: List[Dict[str, Any]],
-    broken: List[Dict[str, Any]],
-    quotes: Optional[Dict[str, Dict[str, Any]]] = None,
-) -> List[Dict[str, Any]]:
-    """板块层面：涨停家数 + 炸板家数 + 东财板块涨幅/领涨股。"""
+def _industry_counts(
+    limit_up: List[Dict[str, Any]], broken: List[Dict[str, Any]]
+) -> Dict[str, Dict[str, int]]:
     counts: Dict[str, Dict[str, int]] = {}
     for item in limit_up:
         industry = str(item.get("industry") or "").strip() or "未分类"
@@ -249,11 +429,23 @@ def _sector_moves(
     for item in broken:
         industry = str(item.get("industry") or "").strip() or "未分类"
         counts.setdefault(industry, {"limit_up": 0, "broken": 0})["broken"] += 1
+    return counts
 
+
+def _sector_moves(
+    as_of: str,
+    limit_up: List[Dict[str, Any]],
+    broken: List[Dict[str, Any]],
+    quotes: Optional[Dict[str, Dict[str, Any]]] = None,
+    alias: Optional[Dict[str, List[str]]] = None,
+    counts: Optional[Dict[str, Dict[str, int]]] = None,
+) -> List[Dict[str, Any]]:
+    """板块层面：涨停家数 + 炸板家数 + 板块涨幅/涨跌家数/领涨股。"""
+    counts = counts or _industry_counts(limit_up, broken)
     quotes = quotes or {}
     rows = []
     for industry, stat in counts.items():
-        board = _match_board(industry, quotes) or {}
+        board = _match_board(industry, quotes, alias) or {}
         rows.append(
             {
                 "industry": industry,
@@ -270,10 +462,36 @@ def _sector_moves(
     return rows[:10]
 
 
+def _refresh_cached_board(cached: Dict[str, Any], as_of: str) -> Dict[str, Any]:
+    """缓存命中但板块列为空时，只补板块行情，避免当天永久显示「—」。"""
+    if cached.get("board_source"):
+        return cached
+    counts = cached.get("sector_counts")
+    if not counts:
+        return cached
+    quotes_payload = _board_quotes(as_of)
+    quotes = quotes_payload.get("quotes") or {}
+    if not quotes:
+        return cached
+    sector_rows = _sector_moves(
+        as_of, [], [], quotes, _load_board_alias(), counts=counts
+    )
+    patched = dict(cached)
+    patched["board_source"] = quotes_payload.get("source")
+    patched["sectors"] = sector_rows
+    patched["limitations"] = [
+        item
+        for item in (cached.get("limitations") or [])
+        if "板块涨幅/领涨股" not in item
+    ] + ["板块涨幅/领涨股在复盘缓存补跑时补齐（东财失败会切同花顺）"]
+    _save_cache(as_of, patched)
+    return patched
+
+
 def build_market_review(as_of: str, *, refresh: bool = False) -> Dict[str, Any]:
     cached = None if refresh else _load_cache(as_of)
     if cached:
-        return cached
+        return _refresh_cached_board(cached, as_of)
 
     try:
         pools = _fetch_pools(as_of)
@@ -296,10 +514,25 @@ def build_market_review(as_of: str, *, refresh: bool = False) -> Dict[str, Any]:
     limit_up = pools["limit_up"]
     broken = pools["broken"]
     limit_down = pools["limit_down"]
-    quotes = _board_quotes(as_of)
-    if source == "eastmoney_zt_pool" and not quotes:
-        limitations.append("板块涨幅/领涨股仅最新交易日可取，历史日期不回填（避免拿今天的板块行情贴到历史）")
+    quotes_payload = _board_quotes(as_of)
+    if not isinstance(quotes_payload, dict):
+        quotes_payload = {"source": None, "quotes": {}, "reason": "板块行情返回为空"}
+    quotes = quotes_payload.get("quotes") or {}
+    board_source = quotes_payload.get("source")
+    if not quotes:
+        reason = quotes_payload.get("reason") or "板块行情不可用"
+        limitations.append(f"板块涨幅/领涨股缺失（{reason}），板块列留空")
     seal_total = sum(float(item.get("seal_amount") or 0) for item in limit_up) / 1e8
+    sector_counts = _industry_counts(limit_up, broken)
+    sector_rows = _sector_moves(
+        as_of, limit_up, broken, quotes, _load_board_alias(), counts=sector_counts
+    )
+    if quotes:
+        unmatched = sum(1 for row in sector_rows if row.get("board_change") is None)
+        if unmatched:
+            limitations.append(
+                f"{unmatched} 个板块名未匹配到板块行情（可补充 config/board_alias_ths.json）"
+            )
     ladder = _board_ladder(limit_up)
     highest = ladder[0]["boards"] if ladder else 0
     seal_rate = round(len(limit_up) / (len(limit_up) + len(broken)), 4) if (limit_up or broken) else None
@@ -322,7 +555,9 @@ def build_market_review(as_of: str, *, refresh: bool = False) -> Dict[str, Any]:
         "broken": sorted(broken, key=lambda item: -(float(item.get("break_count") or 0)))[:40],
         "industry_limit_up": _industry_distribution(limit_up, "industry"),
         "industry_broken": _industry_distribution(broken, "industry"),
-        "sectors": _sector_moves(as_of, limit_up, broken, quotes),
+        "board_source": board_source,
+        "sector_counts": sector_counts,
+        "sectors": sector_rows,
         "limitations": limitations
         + [
             "封板率 = 涨停 ÷ (涨停 + 炸板)，不区分首板/连板",

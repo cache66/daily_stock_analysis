@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -17,6 +18,8 @@ from threading import BoundedSemaphore, RLock, Thread
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import pandas as pd
+
+from src.services.event_identity import build_event_identity
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +35,61 @@ _DEFAULT_DF_CANDIDATE_TIMEOUT_SECONDS = 8.0
 _DEFAULT_DF_CANDIDATE_TIMEOUT_WORKERS = 8
 _DEFAULT_MARKET_EXPECTATION_CACHE_MAX_AGE_DAYS = 1
 _DEFAULT_MARKET_EXPECTATION_CACHE_DIR = Path(__file__).resolve().parent.parent / "data" / "cache" / "market_expectation"
+
+
+def _resolve_earnings_adapter_source(explicit: Optional[str] = None) -> str:
+    """解析 earnings 数据源：events_db（默认）/ akshare / auto。"""
+    raw = str(explicit or os.getenv("EARNINGS_ADAPTER_SOURCE") or "events_db").strip().lower()
+    if raw == "akshare":
+        return "akshare"
+    if raw == "auto":
+        return "auto"
+    return "events_db"
+
+
+def _apply_earnings_projection(result: Dict[str, Any], projection: Dict[str, Any]) -> None:
+    """把事件库投影合并进 adapter 结果；不改动已有字段的含义。
+
+    - forecast/quick_report 字段以事件库为准（原联网路径拿的是旧报告期）；
+    - report 只补缺失项，不覆盖 financial 块已算出的指标。
+    """
+    earnings = result.setdefault("earnings", {})
+    projected = projection.get("earnings") or {}
+    for key, value in projected.items():
+        if key.startswith("forecast_") or key.startswith("quick_report_"):
+            earnings[key] = value
+        elif key == "report_announcement_date":
+            earnings[key] = value
+        elif key == "report_summary":
+            earnings.setdefault(key, value)
+        else:
+            earnings.setdefault(key, value)
+
+    report_date = projection.get("report_date")
+    metrics = projection.get("report_metrics") or {}
+    needs_financial = bool(report_date or metrics)
+    if needs_financial:
+        financial_report = earnings.get("financial_report")
+        if not isinstance(financial_report, dict):
+            financial_report = {}
+        if report_date and not financial_report.get("report_date"):
+            financial_report["report_date"] = report_date
+        mapping = (
+            ("revenue", "revenue"),
+            ("net_profit", "net_profit_parent"),
+            ("roe", "roe"),
+        )
+        for source_key, target_key in mapping:
+            value = metrics.get(source_key)
+            if value is not None and financial_report.get(target_key) is None:
+                financial_report[target_key] = value
+        if financial_report:
+            earnings["financial_report"] = financial_report
+
+    sources = result.setdefault("source_chain", [])
+    for item in projection.get("sources") or []:
+        if item and item not in sources:
+            sources.append(item)
 
 _DIVIDEND_KEYWORD_MAP: Dict[str, List[str]] = {
     "per_share": [
@@ -779,6 +837,21 @@ class AkshareFundamentalAdapter:
             "errors": [],
         }
 
+        adapter_source = _resolve_earnings_adapter_source()
+        projection: Optional[Dict[str, Any]] = None
+        if adapter_source in ("events_db", "auto"):
+            try:
+                from src.services.earnings_event_store import build_earnings_projection
+
+                projection = build_earnings_projection(stock_code)
+            except Exception as exc:  # noqa: BLE001 - 投影失败不阻断基本面取数
+                logger.debug("earnings projection failed for %s: %s", stock_code, exc)
+                projection = None
+            if projection is None and adapter_source == "events_db":
+                logger.warning(
+                    "earnings events db unavailable for %s, fallback to akshare", stock_code
+                )
+
         # Financial indicators
         if "financial" in enabled_block_set:
             fin_df, fin_source, fin_errors = self._call_df_candidates([
@@ -825,8 +898,8 @@ class AkshareFundamentalAdapter:
                     result["earnings"]["financial_report_series"] = financial_series
                     result["source_chain"].append(f"growth:{fin_source}")
 
-        # Earnings forecast
-        if "forecast" in enabled_block_set:
+        # Earnings forecast（事件库可用时跳过旧联网路径：其默认报告期会返回过期公告）
+        if "forecast" in enabled_block_set and projection is None:
             forecast_df, forecast_source, forecast_errors = self._call_df_candidates([
                 ("stock_yjyg_em", {"symbol": stock_code}),
                 ("stock_yjyg_em", {}),
@@ -838,17 +911,28 @@ class AkshareFundamentalAdapter:
                 row = _extract_latest_row(forecast_df, stock_code)
                 if row is not None:
                     result["earnings"]["forecast_summary"] = _safe_str(
-                        _pick_by_keywords(row, ["棰勫憡", "涓氱哗鍙樺姩", "鍐呭", "鎽樿", "鍏憡"])
+                        _pick_by_keywords(row, ["预告", "业绩变动", "内容", "摘要", "公告"])
                     )[:200]
                     forecast_announcement_date = _normalize_report_date(
                         _pick_by_keywords(row, _DIVIDEND_KEYWORD_MAP["announce_date"])
                     )
                     if forecast_announcement_date:
                         result["earnings"]["forecast_announcement_date"] = forecast_announcement_date
+                    forecast_report_date = _normalize_report_date(
+                        _pick_by_keywords(row, _DIVIDEND_KEYWORD_MAP["report_date"])
+                    )
+                    result["earnings"]["forecast_event_identity"] = build_event_identity(
+                        market="cn",
+                        code=stock_code,
+                        kind="forecast",
+                        report_date=forecast_report_date,
+                        announcement_date=forecast_announcement_date,
+                        text=result["earnings"].get("forecast_summary") or "",
+                    ).as_dict()
                     result["source_chain"].append(f"earnings_forecast:{forecast_source}")
 
         # Earnings quick report
-        if "quick_report" in enabled_block_set:
+        if "quick_report" in enabled_block_set and projection is None:
             quick_df, quick_source, quick_errors = self._call_df_candidates([
                 ("stock_yjkb_em", {"symbol": stock_code}),
                 ("stock_yjkb_em", {}),
@@ -858,14 +942,28 @@ class AkshareFundamentalAdapter:
                 row = _extract_latest_row(quick_df, stock_code)
                 if row is not None:
                     result["earnings"]["quick_report_summary"] = _safe_str(
-                        _pick_by_keywords(row, ["蹇姤", "鎽樿", "鍏憡", "璇存槑"])
+                        _pick_by_keywords(row, ["快报", "摘要", "公告", "说明"])
                     )[:200]
                     quick_announcement_date = _normalize_report_date(
                         _pick_by_keywords(row, _DIVIDEND_KEYWORD_MAP["announce_date"])
                     )
                     if quick_announcement_date:
                         result["earnings"]["quick_report_announcement_date"] = quick_announcement_date
+                    quick_report_date = _normalize_report_date(
+                        _pick_by_keywords(row, _DIVIDEND_KEYWORD_MAP["report_date"])
+                    )
+                    result["earnings"]["quick_report_event_identity"] = build_event_identity(
+                        market="cn",
+                        code=stock_code,
+                        kind="quick_report",
+                        report_date=quick_report_date,
+                        announcement_date=quick_announcement_date,
+                        text=result["earnings"].get("quick_report_summary") or "",
+                    ).as_dict()
                     result["source_chain"].append(f"earnings_quick:{quick_source}")
+
+        if projection is not None:
+            _apply_earnings_projection(result, projection)
 
         # Dividend details (cash dividend, pre-tax)
         if "dividend" in enabled_block_set:

@@ -29,6 +29,45 @@ def _normalize_code(value: object) -> str:
 logger = logging.getLogger(__name__)
 _DEFAULT_RANKING_PROMPT_MAX_CHARS = 24_000
 _PROMPT_TRIM_MARKER = "[prompt_trimmed]"
+# Screening ranking is structured extraction, not open-ended reasoning. Thinking
+# mode can consume the whole max_tokens budget and leave an empty final content
+# (observed as `empty_response` on deepseek-v4-pro), so disable it for DeepSeek
+# ranking requests.
+_RANKING_THINKING_DISABLED_EXTRA_BODY = {"thinking": {"type": "disabled"}}
+
+
+def _apply_ranking_thinking_policy(call_kwargs: dict[str, object]) -> dict[str, object]:
+    """Disable thinking mode for DeepSeek ranking requests when supported."""
+    model = str(call_kwargs.get("model") or "").strip().lower()
+    if "deepseek" not in model:
+        return call_kwargs
+    updated = dict(call_kwargs)
+    extra_body = updated.get("extra_body")
+    merged = dict(extra_body) if isinstance(extra_body, dict) else {}
+    if "thinking" in merged:
+        return updated
+    merged.update(_RANKING_THINKING_DISABLED_EXTRA_BODY)
+    updated["extra_body"] = merged
+    return updated
+
+
+def _record_ranking_usage(response: object, *, model: str) -> None:
+    """Best-effort persist token usage so screening calls stay observable."""
+    try:
+        usage = response.get("usage") if isinstance(response, dict) else getattr(response, "usage", None)
+        if usage is None:
+            return
+        if not isinstance(usage, dict):
+            usage = {
+                "prompt_tokens": getattr(usage, "prompt_tokens", None),
+                "completion_tokens": getattr(usage, "completion_tokens", None),
+                "total_tokens": getattr(usage, "total_tokens", None),
+            }
+        from src.storage import persist_llm_usage
+
+        persist_llm_usage(usage, model=model, call_type="screening_rank")
+    except Exception:  # pragma: no cover - observability must never break ranking
+        logger.debug("Failed to persist screening ranking usage", exc_info=True)
 
 
 @dataclass
@@ -572,12 +611,14 @@ def _call_llm(
                 model=candidate_model,
                 temperature=temperature,
             )
+            kwargs = _apply_ranking_thinking_policy(kwargs)
             try:
                 response = _call_screening_litellm_completion(
                     lambda request_kwargs: litellm.completion(**request_kwargs),
                     model=candidate_model,
                     call_kwargs=kwargs,
                 )
+                _record_ranking_usage(response, model=candidate_model)
                 return _extract_completion_text(response)
             except Exception as exc:
                 last_error = exc
@@ -956,6 +997,7 @@ def _call_litellm_router(
                 temperature=temperature,
                 model_list=model_list,
             )
+            kwargs = _apply_ranking_thinking_policy(kwargs)
             try:
                 response = _call_screening_litellm_completion(
                     lambda request_kwargs: router.completion(**request_kwargs),
@@ -963,6 +1005,7 @@ def _call_litellm_router(
                     call_kwargs=kwargs,
                     model_list=model_list,
                 )
+                _record_ranking_usage(response, model=model)
                 return _extract_completion_text(response)
             except Exception:
                 raise

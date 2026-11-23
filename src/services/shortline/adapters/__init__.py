@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List
 
-from src.services.shortline.adapters import deep_recovery, holders, hotspot, legacy
+from src.services.shortline.adapters import deep_recovery, holders, hotspot, legacy, lhb_seat
 
 Adapter = Callable[[str, Dict[str, Any]], List[Dict[str, Any]]]
 
@@ -14,6 +14,7 @@ ADAPTERS: Dict[str, Adapter] = {
     "deep_recovery": deep_recovery.discover,
     "holders": holders.discover,
     "legacy": legacy.discover,
+    "lhb_seat": lhb_seat.discover,
 }
 
 

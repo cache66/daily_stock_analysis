@@ -76,7 +76,14 @@ DEFAULT_FAILED_CODES_PATH = PROJECT_ROOT / "data" / "run_logs" / "rebuild_stock_
 DEFAULT_SUSPICIOUS_CODES_PATH = SUSPICIOUS_CODES_PATH
 
 
-def load_universe_codes(db: DatabaseManager, *, start_date: str, end_date: str, limit: int = 0) -> List[str]:
+def load_universe_codes(
+    db: DatabaseManager,
+    *,
+    start_date: str,
+    end_date: str,
+    limit: int = 0,
+    offset: int = 0,
+) -> List[str]:
     """默认评估相关代码：窗口内出现过的信号代码（含 random_baseline）。
 
     仅保留 6 位纯数字 A 股代码（港股/美股等非 A 股无法用本脚本重建，
@@ -98,6 +105,8 @@ def load_universe_codes(db: DatabaseManager, *, start_date: str, end_date: str, 
     if skipped:
         logger.info("universe filter: %s non-A-share codes skipped (e.g. HK/US tickers)", skipped)
     codes = ashare_codes
+    if offset and offset > 0:
+        codes = codes[offset:]
     if limit and limit > 0:
         codes = codes[:limit]
     return codes
@@ -396,9 +405,29 @@ def retry_failed_codes(
     dry_run: bool = False,
     progress_every: int = 0,
     allow_extreme_jumps: bool = False,
+    offset: int = 0,
+    limit: int = 0,
 ) -> Dict[str, Any]:
-    """读取失败清单并多轮重试，直至清零或达到 max_attempts；每轮回写剩余清单。"""
-    pending = _read_failed_codes(failed_path)
+    """读取失败清单并多轮重试，直至清零或达到 max_attempts；每轮回写剩余清单。
+
+    ``offset/limit`` 用于把清单切片分片重试（避免单次 900s 超时永远跑不完）：
+    只处理切片内的代码，回写时保留切片外的既有失败项。
+    """
+    all_pending = _read_failed_codes(failed_path)
+    start = max(0, int(offset or 0))
+    size = max(0, int(limit or 0))
+    shard = all_pending[start : start + size] if size else all_pending[start:]
+    shard_set = set(shard)
+    others = [code for code in all_pending if code not in shard_set]
+    if shard:
+        logger.info(
+            "retry shard: offset=%s limit=%s -> %s codes (total pending %s)",
+            start,
+            size,
+            len(shard),
+            len(all_pending),
+        )
+    pending = shard
     attempts: List[Dict[str, Any]] = []
     for attempt in range(1, max(1, int(max_attempts)) + 1):
         if not pending:
@@ -427,8 +456,12 @@ def retry_failed_codes(
             }
         )
         if not dry_run:
-            _write_failed_codes(failed_path, pending)
-    return {"attempts": attempts, "remaining": pending}
+            _write_failed_codes(failed_path, sorted(set(others) | set(pending)))
+    return {
+        "attempts": attempts,
+        "remaining": sorted(set(others) | set(pending)),
+        "shard_remaining": sorted(set(pending)),
+    }
 
 
 def parse_args() -> argparse.Namespace:
@@ -436,7 +469,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--start-date", default=DEFAULT_START, help="起始日期（含），默认 2026-01-01")
     parser.add_argument("--end-date", default=date.today().isoformat(), help="结束日期（含），默认今天")
     parser.add_argument("--codes", default="", help="逗号分隔代码（优先）；默认=窗口内信号代码")
-    parser.add_argument("--limit", type=int, default=0, help="只处理前 N 只（冒烟用）")
+    parser.add_argument("--limit", type=int, default=0, help="只处理 N 只（分批/冒烟用）")
+    parser.add_argument(
+        "--offset",
+        type=int,
+        default=0,
+        help="跳过前 N 只（与 --limit 搭配做分批；retry-failed 时作用于失败清单）",
+    )
     parser.add_argument("--workers", type=int, default=1, help="并行进程数；保持 1（Baostock 单会话，>1 会互相踢登录）")
     parser.add_argument(
         "--source",
@@ -489,6 +528,8 @@ def main() -> int:
             max_attempts=int(args.max_attempts),
             dry_run=bool(args.dry_run),
             allow_extreme_jumps=bool(args.allow_extreme_jumps),
+            offset=int(args.offset),
+            limit=int(args.limit),
         )
         for item in result["attempts"]:
             print(
@@ -496,11 +537,13 @@ def main() -> int:
                 "failed={failed} 剩余={remaining}".format(**item)
             )
         remaining = result["remaining"]
+        shard_remaining = result.get("shard_remaining") or []
         if remaining:
             preview = ",".join(remaining[:10]) + (" ..." if len(remaining) > 10 else "")
             print(f"[rebuild] 重试后仍失败 {len(remaining)} 只（前 10: {preview}）")
+        if shard_remaining:
             return 2
-        print("[rebuild] 重试完成: 失败清零")
+        print("[rebuild] 重试完成: 本片失败清零")
         return 0
 
     before = None
@@ -514,7 +557,13 @@ def main() -> int:
     if args.codes.strip():
         codes = [code.strip() for code in args.codes.split(",") if code.strip()]
     else:
-        codes = load_universe_codes(db, start_date=args.start_date, end_date=args.end_date, limit=args.limit)
+        codes = load_universe_codes(
+            db,
+            start_date=args.start_date,
+            end_date=args.end_date,
+            limit=args.limit,
+            offset=args.offset,
+        )
     logger.info("重建目标: %s 只（窗口 %s ~ %s，dry_run=%s）", len(codes), args.start_date, args.end_date, args.dry_run)
 
     stats = run_rebuild(

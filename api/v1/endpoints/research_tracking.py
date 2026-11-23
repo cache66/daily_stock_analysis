@@ -53,7 +53,7 @@ def _to_item(row) -> TrackItem:
 
 @router.get("", response_model=TrackListResponse)
 def list_tracks(
-    status: Optional[str] = Query(None, description="pending/tracking/invalid/closed"),
+    status: Optional[str] = Query(None, description="pending/tracking/quiescent/invalid/closed"),
     code: Optional[str] = Query(None, description="六位证券代码"),
     limit: int = Query(50, ge=1, le=500),
 ) -> TrackListResponse:

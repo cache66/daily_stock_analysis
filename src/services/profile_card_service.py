@@ -339,19 +339,66 @@ def _read_gdhs_row(path: Path, code: str) -> Optional[Dict[str, str]]:
     return None
 
 
+def _detail_path(code: str) -> Path:
+    return GDFX_DIR / f"gdhs_detail_{code}.csv"
+
+
+def _detail_row_to_period(row: Dict[str, str]) -> Dict[str, str]:
+    """把逐票 detail 行归一成季度表同名字段，便于共用同一套计算。"""
+    return {
+        "股东户数-本次": row.get("股东户数-本次"),
+        "股东户数-上次": row.get("股东户数-上次"),
+        "股东户数-增减比例": row.get("股东户数-增减比例"),
+        "区间涨跌幅": row.get("区间涨跌幅"),
+        "户均持股市值": row.get("户均持股市值"),
+        "户均持股数量": row.get("户均持股数量"),
+        "总市值": row.get("总市值"),
+        "总股本": row.get("总股本"),
+        "公告日期": row.get("股东户数公告日期") or row.get("公告日期"),
+    }
+
+
+def _read_gdhs_detail_periods(code: str) -> List[Tuple[str, Dict[str, str]]]:
+    """读取 ``gdhs_detail_<code>.csv``（东财逐票历史，通常 10+ 年）。"""
+    path = _detail_path(code)
+    if not path.is_file():
+        return []
+    out: List[Tuple[str, Dict[str, str]]] = []
+    try:
+        with path.open(encoding="utf-8") as handle:
+            for row in csv.DictReader(handle):
+                stat_date = _fmt_date(row.get("股东户数统计截止日"))
+                if not stat_date:
+                    continue
+                out.append((stat_date, _detail_row_to_period(row)))
+    except OSError:
+        return []
+    return out
+
+
 def _holders_section(code: str, *, as_of: Optional[str]) -> Dict[str, Any]:
-    periods: List[Tuple[str, Dict[str, str]]] = []
+    merged: Dict[str, Dict[str, str]] = {}
+    detail_dates: set[str] = set()
+    for stat_date, row in _read_gdhs_detail_periods(code):
+        merged[stat_date] = row
+        detail_dates.add(stat_date)
     for stat_date, path in _gdhs_files():
+        if stat_date in merged:
+            continue  # detail 字段更全，优先保留
+        row = _read_gdhs_row(path, code)
+        if row:
+            merged[stat_date] = row
+
+    periods: List[Tuple[str, Dict[str, str]]] = []
+    for stat_date in sorted(merged):
+        row = merged[stat_date]
         if as_of:
             # 先按统计截止日粗筛，再用公告日精筛（公告前不可知）
             if stat_date > as_of:
                 continue
-        row = _read_gdhs_row(path, code)
-        if not row:
-            continue
-        ann = _fmt_date(row.get("公告日期"))
-        if as_of and ann and ann > as_of:
-            continue
+            ann = _fmt_date(row.get("公告日期"))
+            if ann and ann > as_of:
+                continue
         periods.append((stat_date, row))
     if not periods:
         return _section(STATUS_PENDING, source="gdhs", reason="本地无该票户数披露（或公告日晚于截止日）")
@@ -392,9 +439,10 @@ def _holders_section(code: str, *, as_of: Optional[str]) -> Dict[str, Any]:
         "avg_holder_value": _round(_f(latest.get("户均持股市值")), 2),
         "total_share": _round(_f(latest.get("总股本")), 0),
     }
+    source_label = ("gdhs_detail:" if latest_date in detail_dates else "gdhs:") + latest_date
     return _section(
         status,
-        source=f"gdhs:{latest_date}",
+        source=source_label,
         data=data,
         holder_asof=latest_date,
         ann_date=_fmt_date(latest.get("公告日期")),

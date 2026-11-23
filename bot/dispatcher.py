@@ -300,6 +300,9 @@ class CommandDispatcher:
             nl_result = self._try_nl_routing_sync(message)
             if nl_result is not None:
                 return nl_result
+            free_chat = self._free_chat_sync(message)
+            if free_chat is not None:
+                return free_chat
             if message.mentioned:
                 return BotResponse.text_response(
                     "你好！我是股票分析助手。\n"
@@ -338,6 +341,9 @@ class CommandDispatcher:
             nl_result = await self._try_nl_routing(message)
             if nl_result is not None:
                 return nl_result
+            free_chat = await self._free_chat_async(message)
+            if free_chat is not None:
+                return free_chat
             # No NL match — check if @mentioned for a help hint
             if message.mentioned:
                 return BotResponse.text_response(
@@ -370,6 +376,54 @@ class CommandDispatcher:
             getter: 回调函数，返回命令列表
         """
         self._help_command_getter = getter
+
+    # ------------------------------------------------------------------ #
+    #  Free chat fallback (BOT_FREE_CHAT)                                 #
+    # ------------------------------------------------------------------ #
+
+    def _free_chat_allowed(self, message: BotMessage) -> bool:
+        """非命令消息是否交给闲聊处理：需要开关 + 私聊或 @机器人。"""
+        try:
+            from src.config import get_config
+
+            enabled = bool(getattr(get_config(), "bot_free_chat", False))
+        except Exception:  # noqa: BLE001 - 配置不可读时按关闭处理
+            return False
+        if not enabled:
+            return False
+        text = (message.content or "").strip()
+        if not text or len(text) > 500:
+            return False
+        is_private = message.chat_type.value == "private"
+        return is_private or bool(message.mentioned)
+
+    def _free_chat_sync(self, message: BotMessage) -> Optional[BotResponse]:
+        if not self._free_chat_allowed(message):
+            return None
+        chat_cmd = self.get_command("chat")
+        if chat_cmd is None:
+            return None
+        text = (message.content or "").strip()
+        logger.info("[Dispatcher] 自由聊天兜底 → /chat: %s", text[:40])
+        try:
+            return chat_cmd.execute(message, [text])
+        except Exception as exc:  # noqa: BLE001 - 兜底失败不影响其他命令
+            logger.warning("[Dispatcher] 自由聊天失败：%s", str(exc)[:120])
+            return None
+
+    async def _free_chat_async(self, message: BotMessage) -> Optional[BotResponse]:
+        if not self._free_chat_allowed(message):
+            return None
+        chat_cmd = self.get_command("chat")
+        if chat_cmd is None:
+            return None
+        text = (message.content or "").strip()
+        logger.info("[Dispatcher] 自由聊天兜底 → /chat: %s", text[:40])
+        try:
+            return await chat_cmd.execute_async(message, [text])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[Dispatcher] 自由聊天失败：%s", str(exc)[:120])
+            return None
 
     # ------------------------------------------------------------------ #
     #  Natural language routing (LLM-based)                              #

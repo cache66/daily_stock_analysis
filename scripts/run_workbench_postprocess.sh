@@ -12,15 +12,26 @@ post_rc=0
 run_step() {
   local step=$1
   shift
-  "$python_bin" "$@"
-  local step_rc=$?
-  echo "[workbench_postprocess] step=$step exit=$step_rc"
+  local step_rc
+  if [ "${WORKBENCH_RECEIPTS_ENABLED:-true}" = "true" ]; then
+    # 经回执包装器执行：写 data/cache/workbench/receipts/<日期>/<步骤>.json，
+    # 并校验声明的依赖步骤本轮是否 success（未就绪则不执行、记 dependency_blocked）。
+    "$python_bin" scripts/workbench_step_runner.py run --step "$step" --date "$board_date" -- "$python_bin" "$@"
+    step_rc=$?
+  else
+    # 回滚开关：退回直接执行，不写回执
+    "$python_bin" "$@"
+    step_rc=$?
+    echo "[workbench_postprocess] step=$step exit=$step_rc"
+  fi
   if (( step_rc != 0 )); then post_rc=1; fi
   return "$step_rc"
 }
 
 sync_rc=0
 run_step cache_sync scripts/sync_cache_to_stock_daily.py || sync_rc=$?
+# 日线覆盖率守卫：残缺日会让 T+1/T+3/T+5 回填与横截面失真（失败不阻断）
+run_step coverage scripts/check_daily_coverage.py --date "$board_date" || true
 run_step outcomes scripts/evaluate_track_outcomes.py --as-of "$board_date" || true
 regime_rc=0
 run_step signal_regime scripts/build_signal_regime.py --as-of "$board_date" || regime_rc=$?
@@ -32,6 +43,23 @@ else
 fi
 # 方法层：发现 → 建跟踪 → 状态（失败不阻断后续统计，但会记录退出码）
 run_step methods scripts/run_shortline_methods.py --date "$board_date" || true
+# 研究观察：对有 event_ref 的跟踪回填 T+n 表现（事件锚点从公告日算，缺失回退报告期）
+if [ "${OBSERVE_TRACKS_ENABLED:-true}" = "true" ]; then
+  run_step observe_tracks scripts/observe_research_tracks.py \
+    --as-of "$board_date" --limit "${OBSERVE_TRACKS_LIMIT:-200}" || true
+else
+  echo "[workbench_postprocess] step=observe_tracks skipped=disabled"
+fi
+# 到期复核巡检：记逾期，连续 3 次没人复核自动降 quiescent（不自动关闭）
+if [ "${REVIEW_SWEEP_ENABLED:-true}" = "true" ]; then
+  run_step review_sweep scripts/review_research_tracks.py sweep \
+    --as-of "$board_date" --limit "${REVIEW_SWEEP_LIMIT:-50}" || true
+else
+  echo "[workbench_postprocess] step=review_sweep skipped=disabled"
+fi
+# 股东户数抽查（Tushare 接口实测 1 次/小时，只抽 1 只；限频/失败不影响链路）
+run_step holder_crosscheck scripts/fetch_sub_new_holders.py \
+  --skip-legacy --tushare-crosscheck --tushare-limit 1 || true
 
 stats_rc=0
 run_step stats scripts/build_replay_stats.py --as-of "$board_date" || stats_rc=$?
@@ -39,6 +67,31 @@ run_step cards scripts/build_experience_cards.py --as-of "$board_date" || true
 run_step board scripts/build_today_board.py --date "$board_date" || true
 # 复盘缓存（东财涨停/炸板池）：失败只降级为日线近似，不阻塞后续步骤
 run_step review scripts/build_market_review.py --date "$board_date" || true
+# 当日快讯（东财/同花顺/新浪）：单源失败不阻断首页
+run_step news scripts/fetch_market_news.py --date "$board_date" || true
+# 数据源体检（只记录可用性/降级，不阻断链路）
+run_step source_health scripts/probe_akshare_health.py --date "$board_date" || true
+# 外部关注度（千股千评）：默认关闭；开启后抓当天快照供 ⑨ 卡片只读展示
+if [ "${EXTERNAL_COMMENT_ENABLED:-false}" = "true" ]; then
+  run_step external_comment scripts/external_signal_snapshot.py || true
+else
+  echo "[workbench_postprocess] step=external_comment skipped=disabled"
+fi
+# 龙虎榜：事件+买入席位按日缓存；席位统计只做观察层排序，不参与入池
+# 龙虎榜：事件 + 买入/卖出两侧席位（卖出侧用于判断「大资金在撤」与散户接盘）
+run_step lhb scripts/sync_lhb.py --date "$board_date" --sides buy,sell || true
+run_step lhb_stats scripts/lhb_seat_stats.py --as-of "$board_date" || true
+# 龙虎榜情形分类（位置+资金方向+席位性质）：只做观察与分桶前向统计
+run_step lhb_patterns scripts/lhb_patterns.py --date "$board_date" || true
+# 每日复盘总结（剔除科创/北交/ST、席位<1000万不计）：有钱在玩 / 割肉后接 / 在撤 / 散户盘
+run_step lhb_daily scripts/lhb_daily_review.py --date "$board_date" || true
+# 常客跟踪：反复上榜的票 + 每次上榜后的表现（只读长历史 CSV，不联网）
+run_step lhb_tracker scripts/lhb_stock_tracker.py --date "$board_date" || true
+# 复盘验证账本：把各档名单的 T+1/T+3 结果结账（真实前向 + 补录回溯）
+run_step ledger scripts/build_review_ledger.py --as-of "$board_date" || true
+# 周总结：日频数据按周聚合（情绪走势 / 账本本周vs上周 / 名单盈亏 / 常客 / 板块 / 待验证）
+# 季度披露数据（股东户数、机构持仓）不进周总结，留给月/季总结
+run_step weekly scripts/build_weekly_review.py --as-of "$board_date" || true
 # 首页缓存预热：让浏览器冷启动直接命中 data/cache/workbench
 run_step home scripts/build_workbench_home.py --date "$board_date" || true
 if (( sync_rc == 0 && regime_rc == 0 && stats_rc == 0 )); then

@@ -1507,13 +1507,15 @@ class ResearchTrack(Base):
     capital_role = Column(String(16), nullable=False, default="watch")  # guard/attack/watch/shared
     hypothesis = Column(Text)
     invalidation = Column(Text)
-    status = Column(String(16), nullable=False, default="pending")  # pending/tracking/invalid/closed
+    status = Column(String(16), nullable=False, default="pending")  # pending/tracking/quiescent/invalid/closed
     revision = Column(Integer, nullable=False, default=1)
     last_checked_at = Column(DateTime)
     next_review_at = Column(DateTime, index=True)
     closed_reason = Column(String(200))
     created_at = Column(DateTime, default=datetime.now, index=True)
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, index=True)
+    # 事件库引用（可空）：稳定事件身份，用于跨日持续观察；旧案不回填
+    event_ref = Column(String(160), index=True)
 
     __table_args__ = (
         UniqueConstraint("market", "code", "hypothesis_key", name="uix_research_tracks_identity"),
@@ -1623,6 +1625,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             Base.metadata.create_all(self._engine)
             self._ensure_llm_usage_telemetry_columns()
             self._ensure_decision_signal_profile_schema()
+            self._ensure_research_track_event_ref()
             self._ensure_stock_daily_canonical_id()
             self._ensure_intelligence_item_scope_values()
             self._ensure_schema_migration_record()
@@ -1670,6 +1673,43 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             raise
         finally:
             session.close()
+
+    def _ensure_research_track_event_ref(self) -> None:
+        """Add nullable event_ref and its index for existing SQLite DBs (no backfill)."""
+
+        if not self._is_sqlite_engine:
+            return
+        inspector = inspect(self._engine)
+        if not inspector.has_table(ResearchTrack.__tablename__):
+            return
+        try:
+            existing = {
+                column["name"]
+                for column in inspector.get_columns(ResearchTrack.__tablename__)
+            }
+        except Exception as exc:
+            logger.error(
+                "[ResearchTrack] failed to inspect event_ref column; migration cannot continue safely: %s",
+                exc,
+            )
+            raise
+
+        if "event_ref" not in existing:
+            try:
+                with self._engine.begin() as connection:
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE {ResearchTrack.__tablename__} "
+                        "ADD COLUMN event_ref VARCHAR(160)"
+                    )
+            except OperationalError as exc:
+                if not self._is_sqlite_duplicate_column_error(exc, "event_ref"):
+                    raise
+
+        with self._engine.begin() as connection:
+            connection.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_research_tracks_event_ref "
+                f"ON {ResearchTrack.__tablename__} (event_ref)"
+            )
 
     def _ensure_decision_signal_profile_schema(self) -> None:
         """Add and backfill nullable decision_profile for existing SQLite DBs."""

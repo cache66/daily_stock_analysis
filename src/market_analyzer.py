@@ -109,6 +109,7 @@ class MarketOverview:
     top_concepts: List[Dict] = field(default_factory=list)    # 涨幅前5概念
     bottom_concepts: List[Dict] = field(default_factory=list) # 跌幅前5概念
     limit_up_review_rows: List[Dict] = field(default_factory=list)  # 涨停复盘结构化行（本地扩展）
+    data_warnings: List[str] = field(default_factory=list)  # 数据获取降级提示（报告与 payload 共用）
 
 
 @dataclass
@@ -580,8 +581,20 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         if self.region == "cn" and self.profile.has_market_stats:
             try:
                 overview.limit_up_review_rows = self.limit_up_review_service.get_review_rows(overview.date)
+                if not overview.limit_up_review_rows and overview.limit_up_count > 0:
+                    logger.warning("[大盘] 涨停复盘表为空但涨停家数为 %s，疑似接口降级", overview.limit_up_count)
+                    self._append_data_warning(
+                        overview,
+                        f"涨停复盘表为空，但当日涨停 {overview.limit_up_count} 家，疑似东方财富涨停池接口降级。",
+                        f"Limit-up review table was empty while {overview.limit_up_count} limit-ups were reported; the Eastmoney limit-up pool endpoint likely degraded.",
+                    )
             except Exception as e:
                 logger.warning(f"[大盘] 获取今日涨停复盘表失败: {e}")
+                self._append_data_warning(
+                    overview,
+                    f"涨停复盘表获取失败（东方财富涨停池接口）：{e}",
+                    f"Limit-up review table unavailable (Eastmoney limit-up pool endpoint): {e}",
+                )
 
         return overview
 
@@ -683,6 +696,16 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         except Exception as e:
             logger.error("[大盘] %s action=get_sector_rankings status=failed error=%s", self._log_context(), e)
 
+    def _append_data_warning(self, overview: MarketOverview, zh_message: str, en_message: str) -> None:
+        """Record a fail-open data degradation on the overview (deduplicated)."""
+        message = en_message if self._get_review_language() == "en" else zh_message
+        warnings = getattr(overview, "data_warnings", None)
+        if warnings is None:
+            overview.data_warnings = []
+            warnings = overview.data_warnings
+        if message not in warnings:
+            warnings.append(message)
+
     def _get_concept_rankings(self, overview: MarketOverview):
         """获取概念/题材涨跌榜（fail-open）。"""
         try:
@@ -702,9 +725,19 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 )
             else:
                 logger.warning("[大盘] %s action=get_concept_rankings status=empty", self._log_context())
+                self._append_data_warning(
+                    overview,
+                    "概念板块榜获取失败（东方财富概念接口返回空结果），报告缺少概念题材维度。",
+                    "Concept-theme rankings unavailable (Eastmoney concept endpoint returned empty); the report omits the concept dimension.",
+                )
 
         except Exception as e:
             logger.warning("[大盘] %s action=get_concept_rankings status=failed error=%s", self._log_context(), e)
+            self._append_data_warning(
+                overview,
+                f"概念板块榜获取失败：{e}",
+                f"Concept-theme rankings unavailable: {e}",
+            )
     
     # def _get_north_flow(self, overview: MarketOverview):
     #     """获取北向资金流入"""
@@ -1055,6 +1088,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 "top": list(overview.top_concepts or []),
                 "bottom": list(overview.bottom_concepts or []),
             },
+            "data_warnings": list(getattr(overview, "data_warnings", None) or []),
             "news": [self._normalize_news_item(item) for item in (news or [])[:8]],
             "sections": sections,
             "markdown_report": report,
@@ -1190,6 +1224,10 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
 
         if limit_up_review_block:
             review = f"{review.rstrip()}\n\n{limit_up_review_block}"
+
+        data_warnings_block = self._build_data_warnings_block(overview)
+        if data_warnings_block:
+            review = f"{review.rstrip()}\n\n{data_warnings_block}"
 
         return review
 
@@ -1388,6 +1426,17 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 f"{self._format_optional_number(idx.open)} | {self._format_optional_number(idx.high)} | "
                 f"{self._format_optional_number(idx.low)} | {self._format_optional_pct(idx.amplitude)} | {amount_str} |"
             )
+        return "\n".join(lines)
+
+    def _build_data_warnings_block(self, overview: MarketOverview) -> str:
+        """Build an explicit data-integrity section for degraded data blocks."""
+        warnings = list(getattr(overview, "data_warnings", None) or [])
+        if not warnings:
+            return ""
+        language = self._get_review_language()
+        title = "#### Data Integrity Notes" if language == "en" else "#### 数据完整性提示"
+        lines = [title]
+        lines.extend(f"- {warning}" for warning in warnings)
         return "\n".join(lines)
 
     def _build_sector_block(self, overview: MarketOverview) -> str:
@@ -1750,6 +1799,13 @@ Concept lagging: {bottom_concepts_text if bottom_concepts_text else "N/A"}"""
             if data_limit_lines:
                 data_limits_block = "## 数据边界\n" + "\n".join(data_limit_lines)
 
+        runtime_data_warnings = list(getattr(overview, "data_warnings", None) or [])
+        if runtime_data_warnings:
+            warning_header = "## Data Limits" if review_language == "en" else "## 数据边界"
+            existing_lines = data_limits_block.splitlines()[1:] if data_limits_block else []
+            warning_lines = [f"- {warning}" for warning in runtime_data_warnings]
+            data_limits_block = warning_header + "\n" + "\n".join(existing_lines + warning_lines)
+
         data_no_indices_hint = (
             "注意：由于行情数据获取失败，请主要根据【市场新闻】进行定性分析和总结，不要编造具体的指数点位。"
             if not indices_text
@@ -1918,6 +1974,7 @@ Output the report content directly, no extra commentary.
             else ""
         )
         template_language = self._get_template_review_language()
+        data_warnings_block = self._build_data_warnings_block(overview)
         mood_code = self.profile.mood_index_code
         # 根据 mood_index_code 查找对应指数
         # cn: mood_code="000001"，idx.code 可能为 "sh000001"（以 mood_code 结尾）
@@ -1994,6 +2051,8 @@ Market conditions can change quickly. The data above is for reference only and d
 
 {self._get_strategy_markdown_block(template_language)}
 
+{data_warnings_block}
+
 ---
 *Review Time: {datetime.now().strftime('%H:%M')}*
 """
@@ -2059,6 +2118,8 @@ Market conditions can change quickly. The data above is for reference only and d
 - 市场有风险，投资需谨慎。以上数据仅供参考，不构成投资建议。
 
 {limit_up_review_block}
+
+{data_warnings_block}
 
 ---
 *复盘时间: {datetime.now().strftime('%H:%M')}*

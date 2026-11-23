@@ -391,6 +391,54 @@ def _akshare_call_with_timeout(
     raise value
 
 
+def akshare_call_with_timeout_retry(
+    func,
+    *args,
+    timeout: Optional[float] = None,
+    call_name: str = "akshare",
+    attempts: int = 2,
+    backoff_seconds: float = 1.0,
+    **kwargs,
+):
+    """Run an akshare call with a bounded wait time and bounded retries.
+
+    ``_akshare_call_with_timeout`` only guarantees a single attempt; transient
+    Eastmoney/network failures (and the timeout itself) used to surface as an
+    empty result with no recovery. This wrapper retries a small, fixed number
+    of times with exponential backoff so a single blip does not silently drop
+    a whole data block from the daily review.
+    """
+    total_attempts = max(1, int(attempts))
+    last_exc: Optional[BaseException] = None
+    for attempt in range(1, total_attempts + 1):
+        try:
+            return _akshare_call_with_timeout(
+                func,
+                *args,
+                timeout=timeout,
+                call_name=call_name,
+                **kwargs,
+            )
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= total_attempts:
+                break
+            delay = max(0.0, float(backoff_seconds)) * (2 ** (attempt - 1))
+            logger.warning(
+                "[Akshare] %s 第 %s/%s 次调用失败，%.1fs 后重试: %s",
+                call_name,
+                attempt,
+                total_attempts,
+                delay,
+                exc,
+            )
+            if delay:
+                time.sleep(delay)
+    if last_exc is None:  # pragma: no cover - defensive
+        raise RuntimeError(f"{call_name} 调用未产生结果")
+    raise last_exc
+
+
 def _akshare_timeout_worker(conn, func, args, kwargs) -> None:
     try:
         conn.send((True, func(*args, **kwargs)))
@@ -2508,7 +2556,12 @@ class AkshareFetcher(BaseFetcher):
             self._enforce_rate_limit()
 
             logger.info("[API调用] ak.stock_board_concept_name_em() 获取概念排行...")
-            df = ak.stock_board_concept_name_em()
+            df = akshare_call_with_timeout_retry(
+                ak.stock_board_concept_name_em,
+                timeout=_AKSHARE_MARKET_STATS_CALL_TIMEOUT,
+                call_name="ak.stock_board_concept_name_em",
+                attempts=2,
+            )
             if df is None or df.empty:
                 return None
 
@@ -2646,7 +2699,13 @@ class AkshareFetcher(BaseFetcher):
             self._enforce_rate_limit()
 
             logger.info("[API调用] ak.stock_zt_pool_em(date=%s) 获取涨停池...", query_date)
-            df = ak.stock_zt_pool_em(date=query_date)
+            df = akshare_call_with_timeout_retry(
+                ak.stock_zt_pool_em,
+                timeout=_AKSHARE_MARKET_STATS_CALL_TIMEOUT,
+                call_name="ak.stock_zt_pool_em",
+                attempts=2,
+                date=query_date,
+            )
             if df is None or df.empty:
                 return None
 

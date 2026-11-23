@@ -78,17 +78,25 @@ class ChatCommand(BotCommand):
         """Execute the chat command."""
         config = get_config()
 
-        if not config.agent_mode:
-            return BotResponse.text_response(
-                "⚠️ Agent 模式未开启，无法使用对话功能。\n请在配置中设置 `AGENT_MODE=true`。"
-            )
-            
         if not args:
             return BotResponse.text_response(
                 "⚠️ 请提供要询问的问题。\n用法: `/chat <问题>`\n示例: `/chat 帮我分析一下茅台最近的走势`"
             )
-            
+
         user_message = " ".join(args)
+
+        if not config.agent_mode:
+            # Agent 模式没开时不强行走 agent：用轻量单轮 LLM 回答（不影响每日分析）
+            from src.services.bot_chat_service import lightweight_reply
+
+            answer = lightweight_reply(config, user_message)
+            if answer:
+                return BotResponse.text_response(answer)
+            return BotResponse.text_response(
+                "⚠️ 对话不可用：既没有开 `AGENT_MODE=true`，轻量 LLM 也没返回内容。\n"
+                "请检查 `LLM_CHANNELS` / API Key 配置。"
+            )
+
         session_id = _resolve_chat_session_id(message)
         
         try:

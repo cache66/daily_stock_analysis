@@ -17,6 +17,9 @@ import pandas as pd
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+# 本文件测试的是原联网路径；避免受本地事件库影响
+os.environ.setdefault("EARNINGS_ADAPTER_SOURCE", "akshare")
+
 from data_provider.fundamental_adapter import (
     AkshareFundamentalAdapter,
     _build_dividend_payload,

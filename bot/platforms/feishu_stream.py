@@ -64,6 +64,15 @@ from src.formatters import format_feishu_markdown, chunk_content_by_max_bytes
 from src.config import get_config
 
 
+def _sdk_log_level():
+    """SDK 日志级别：设 DSA_FEISHU_DEBUG=1 时打开 DEBUG，便于排查连不上/收不到事件。"""
+    import os
+
+    if str(os.getenv("DSA_FEISHU_DEBUG", "")).strip().lower() in ("1", "true", "yes", "on"):
+        return lark.LogLevel.DEBUG
+    return lark.LogLevel.WARNING
+
+
 def _resolve_feishu_domain(domain: Optional[str]) -> str:
     """Resolve the configured Feishu/Lark region to an SDK API domain."""
     raw_domain = str(domain or "feishu").strip().lower()
@@ -113,7 +122,7 @@ class FeishuReplyClient:
             .app_id(app_id) \
             .app_secret(app_secret) \
             .domain(self._domain) \
-            .log_level(lark.LogLevel.WARNING) \
+            .log_level(_sdk_log_level()) \
             .build()
 
         # 获取配置的最大字节数
@@ -676,7 +685,7 @@ class FeishuStreamClient:
             app_secret=self._app_secret,
             event_handler=event_handler,
             domain=self._domain,
-            log_level=lark.LogLevel.WARNING,
+            log_level=_sdk_log_level(),
             auto_reconnect=True
         )
 

@@ -53,6 +53,28 @@ def _track_status(table: Any, tracks: List[Any]) -> Dict[str, List[str]]:
     return {"confirming": confirming, "invalid": invalid, "unknown": unknown}
 
 
+def _resolve_event_ref(method: Dict[str, Any], code: str, as_of: str) -> str:
+    """按方法声明的 ``event_kind`` 解析事件锚点。
+
+    - ``earnings``（默认）：从业绩事件库取最近一次事件（报告类会自动补公告日）；
+    - 其他（如 ``lhb``）：用当日市场事件，事件日即锚点，不借用财报公告日。
+
+    解析失败一律返回空串：事件锚点缺失不应阻断建案。
+    """
+    kind = str(method.get("event_kind") or "earnings").strip().lower()
+    try:
+        if kind == "earnings":
+            from src.services.earnings_event_store import resolve_event_ref
+
+            resolved = resolve_event_ref(code, as_of)
+            return str((resolved or {}).get("event_ref") or "")
+        from src.services.event_identity import build_market_event_ref
+
+        return build_market_event_ref(market="cn", code=code, kind=kind, event_date=as_of)
+    except Exception:  # noqa: BLE001 - 事件源不可用不影响建案
+        return ""
+
+
 def _create_tracks(method: Dict[str, Any], as_of: str, candidates: List[Dict[str, Any]]) -> List[str]:
     from src.services.research_tracking_service import ResearchTrackingService
 
@@ -60,6 +82,7 @@ def _create_tracks(method: Dict[str, Any], as_of: str, candidates: List[Dict[str
     review_at = datetime.combine(date.fromisoformat(as_of) + timedelta(days=7), datetime.min.time())
     created: List[str] = []
     for item in candidates:
+        event_ref = _resolve_event_ref(method, item["code"], as_of)
         track, was_created = service.create_or_get(
             market="cn",
             code=item["code"],
@@ -80,6 +103,7 @@ def _create_tracks(method: Dict[str, Any], as_of: str, candidates: List[Dict[str
             payload={
                 "method_id": method["id"],
                 "method_name": method["name"],
+                "event_kind": method.get("event_kind") or "earnings",
                 "as_of": as_of,
                 "close": item.get("close"),
                 "stop": item.get("stop"),
@@ -88,6 +112,7 @@ def _create_tracks(method: Dict[str, Any], as_of: str, candidates: List[Dict[str
                 "confirm_rule": method.get("confirm_rule"),
                 "invalid_rule": method.get("invalid_rule"),
             },
+            event_ref=event_ref,
         )
         if was_created:
             try:

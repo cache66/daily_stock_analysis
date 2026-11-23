@@ -322,6 +322,14 @@ def render_markdown(as_of: str, signals: Sequence[Dict[str, Any]], verdict: Dict
     return "\n".join(lines)
 
 
+def _rel(path: Path) -> str:
+    """项目内显示相对路径；--out-dir 指到项目外时退回绝对路径。"""
+    try:
+        return str(path.relative_to(PROJECT_ROOT))
+    except ValueError:
+        return str(path)
+
+
 def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="市场底部信号周检（估值/成交额/国家队）")
     ap.add_argument("--as-of", default=None, help="输出日期标签，默认今天")
@@ -374,7 +382,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"  {s['light']} {s['key']:<14s} {s['detail']}")
     print(f"\n>>> {verdict['action']}（{verdict['green_count']}/{verdict['total']} 绿）")
     print(f"    {verdict['note']}")
-    print(f"\n报告 -> {(out_dir / f'signals_{tag}.md').relative_to(PROJECT_ROOT)}")
+    print(f"\n报告 -> {_rel(out_dir / f'signals_{tag}.md')}")
     return 0
 
 

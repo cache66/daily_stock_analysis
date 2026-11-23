@@ -587,13 +587,21 @@ class SignalCauseAnalysisService:
         try:
             import akshare as ak
 
+            from data_provider.akshare_fetcher import akshare_call_with_timeout_retry
+
             pool_fetchers = [
                 ("strong", ak.stock_zt_pool_strong_em),
                 ("limit_up", ak.stock_zt_pool_em),
             ]
             for source_name, fetcher in pool_fetchers:
                 try:
-                    df = fetcher(date=trade_date)
+                    df = akshare_call_with_timeout_retry(
+                        fetcher,
+                        timeout=20.0,
+                        call_name=f"signal-cause-{source_name}",
+                        attempts=1,
+                        date=trade_date,
+                    )
                 except Exception as exc:
                     logger.debug("Signal cause %s pool fetch failed for %s: %s", source_name, trade_date, exc)
                     continue

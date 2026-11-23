@@ -377,6 +377,103 @@ export type WorkbenchLhb = {
   limitations?: string[];
 };
 
+export type WorkbenchLedgerRow = {
+  label: string;
+  bucket?: string | null;
+  n: number;
+  matured: number;
+  ret1?: number | null;
+  ret3?: number | null;
+  ret3_win?: number | null;
+  cold_ret3?: number | null;
+  warm_ret3?: number | null;
+};
+
+export type WorkbenchReviewLedger = {
+  status: string;
+  reason?: string;
+  as_of?: string;
+  window?: number;
+  coverage?: {
+    samples?: number;
+    replay_samples?: number;
+    sources?: number;
+    matured?: number;
+    replay_matured?: number;
+    cold_days?: number;
+  };
+  forward?: WorkbenchLedgerRow[];
+  replay?: WorkbenchLedgerRow[];
+  generated_from?: string;
+};
+
+export type WorkbenchResearchObserveRow = {
+  code?: string | null;
+  status?: string | null;
+  event_date?: string | null;
+  entry_date?: string | null;
+  quality?: string | null;
+  limitation?: string | null;
+  /** 已降频（quiescent）的案在卡片里置顶 */
+  pinned?: boolean;
+  /** 外部关注度（千股千评，只作参照） */
+  attention?: number | null;
+  inst_participation?: number | null;
+  ret1_pct?: number | null;
+  ret5_pct?: number | null;
+  ret20_pct?: number | null;
+  max_drawdown_pct?: number | null;
+  days_since_event?: number | null;
+  last_date?: string | null;
+  prev_as_of?: string | null;
+  prev_ret5_pct?: number | null;
+  delta_ret5_pct?: number | null;
+  delta_ret20_pct?: number | null;
+};
+
+export type WorkbenchResearchObserve = {
+  status: string;
+  reason?: string;
+  as_of?: string | null;
+  previous_as_of?: string | null;
+  candidates?: number | null;
+  observed?: number | null;
+  skipped_already_observed?: number | null;
+  by_quality?: Record<string, number>;
+  matured?: number;
+  changed?: number;
+  total?: number;
+  rows?: WorkbenchResearchObserveRow[];
+  waiting?: Array<{
+    track_id: string;
+    code: string;
+    hypothesis_key: string;
+    due?: string | null;
+    event_ref?: string | null;
+    invalidation?: string | null;
+  }>;
+  limitation?: string;
+  /** 已降频（周查）案总数 */
+  quiescent_total?: number;
+  /** 到期未复核聚合（§6.2：案数 + 最老到期日；方法级未登记） */
+  overdue_summary?: {
+    cases?: number;
+    oldest_due?: string | null;
+    methods?: number | null;
+    note?: string;
+  };
+  /** B3 外部能力：千股千评关注度（默认关闭） */
+  external_comment?: {
+    status: string;
+    reason?: string;
+    trade_date?: string | null;
+    quality?: string | null;
+    source?: string | null;
+    generated_at?: string | null;
+    limitation?: string | null;
+  };
+};
+
 export type WorkbenchHome = {
   as_of: string;
   /** 复盘（涨停/炸板）所用交易日；日线未同步完时与 as_of 不同 */
@@ -393,6 +490,21 @@ export type WorkbenchHome = {
     news?: WorkbenchNews;
     source_health?: WorkbenchSourceHealth;
     lhb?: WorkbenchLhb;
+    review_ledger?: WorkbenchReviewLedger;
+    research_observe?: WorkbenchResearchObserve;
+    /** §5.1 步骤回执：失败/缺失会同时进 limitations */
+    receipts?: {
+      date?: string;
+      has_receipts?: boolean;
+      missing_steps?: string[];
+      failed?: Array<{
+        step: string;
+        status: string;
+        exit_code?: number | null;
+        blocked_by?: string[];
+        artifacts_missing?: string[];
+      }>;
+    };
     sector_moves?: Array<{ name: string; hits: number; share: number }>;
     yesterday_strong?: {
       status: string;
@@ -439,7 +551,18 @@ export type WorkbenchHome = {
         holders?: { status?: string; holder_asof?: string; drop_periods?: number | null; reason?: string };
       }>;
     };
-    todos: Array<{ type: string; track_id?: string; code: string; hypothesis_key: string; due?: string | null; status: string }>;
+    todos: Array<{
+      type: string;
+      track_id?: string;
+      code: string;
+      hypothesis_key: string;
+      due?: string | null;
+      status: string;
+      invalidation?: string | null;
+      overdue_days?: number | null;
+      overdue_count?: number;
+      pinned?: boolean;
+    }>;
   };
   intersections: WorkbenchIntersection[];
   limitations: string[];

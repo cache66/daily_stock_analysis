@@ -10,17 +10,23 @@ pageSize=5000，一年约 4 页）。
 
 用法：
     python scripts/backfill_lhb_history.py --start 20240102 --end 20261120
+
+    # 同时补齐按日缓存（触发扫描的资金层 flow_dip / ×资金 用）
+    python scripts/backfill_lhb_history.py --start 20260801 --end 20261124 --write-daily-cache
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import json
+from datetime import datetime
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT_DIR = ROOT / "data" / "cache" / "lhb" / "history"
+LHB_DIR = ROOT / "data" / "cache" / "lhb"
+OUT_DIR = LHB_DIR / "history"
 
 # stock_daily 只覆盖主板/创业板/科创板，北交所在内会缺前向收益
 STOCK_PREFIXES = ("00", "30", "60", "68")
@@ -84,11 +90,37 @@ def fetch(start: str, end: str) -> List[dict]:
     return rows
 
 
+def write_daily_cache(rows: List[dict], *, overwrite: bool = False) -> Dict[str, int]:
+    """把区间结果拆成 events_YYYYMMDD.json（与 sync_lhb 的缓存结构一致）。"""
+    by_day: Dict[str, List[dict]] = {}
+    for row in rows:
+        day = str(row.get("date") or "")
+        if day:
+            by_day.setdefault(day, []).append(row)
+    written = skipped = 0
+    for day, day_rows in sorted(by_day.items()):
+        target = LHB_DIR / f"events_{day.replace('-', '')}.json"
+        if target.is_file() and not overwrite:
+            skipped += 1
+            continue
+        payload = {
+            "as_of": day,
+            "generated_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+            "source": "eastmoney_lhb_range_backfill",
+            "events": day_rows,
+        }
+        target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        written += 1
+    return {"written": written, "skipped": skipped}
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="回补龙虎榜事件历史")
     parser.add_argument("--start", default="20240102")
     parser.add_argument("--end", default="20261120")
     parser.add_argument("--out", default="")
+    parser.add_argument("--write-daily-cache", action="store_true", help="同时写 events_YYYYMMDD.json 按日缓存")
+    parser.add_argument("--overwrite", action="store_true", help="覆盖已存在的按日缓存")
     args = parser.parse_args(argv)
 
     rows = fetch(args.start, args.end)
@@ -100,6 +132,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         writer.writerows(rows)
     days = len({r["date"] for r in rows})
     print(f"[lhb-history] {args.start}~{args.end}: rows={len(rows)} days={days} -> {out}")
+    if args.write_daily_cache:
+        report = write_daily_cache(rows, overwrite=args.overwrite)
+        print(
+            f"[lhb-history] 按日缓存：写入 {report['written']} 天，"
+            f"跳过已存在 {report['skipped']} 天 -> {LHB_DIR}"
+        )
     return 0
 
 

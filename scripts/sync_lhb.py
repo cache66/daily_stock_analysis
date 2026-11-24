@@ -151,11 +151,8 @@ def _save(path: Path, payload: Dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def fetch_events(day: str) -> List[Dict[str, Any]]:
-    import akshare as ak
-
-    stamp = day.replace("-", "")
-    frame = _call(ak.stock_lhb_detail_em, start_date=stamp, end_date=stamp)
+def events_from_frame(frame: Any, day: Optional[str] = None) -> List[Dict[str, Any]]:
+    """把 akshare ``stock_lhb_detail_em`` 的结果转成事件行（逐日/区间共用）。"""
     events: List[Dict[str, Any]] = []
     for _, row in frame.iterrows():
         code = _text(row.get("代码")).zfill(6) if _text(row.get("代码")) else ""
@@ -163,7 +160,7 @@ def fetch_events(day: str) -> List[Dict[str, Any]]:
             continue
         events.append(
             {
-                "date": _text(row.get("上榜日")) or day,
+                "date": _text(row.get("上榜日")) or day or "",
                 "code": code,
                 "name": _text(row.get("名称")),
                 "reason": _text(row.get("上榜原因")),
@@ -186,6 +183,14 @@ def fetch_events(day: str) -> List[Dict[str, Any]]:
             }
         )
     return events
+
+
+def fetch_events(day: str) -> List[Dict[str, Any]]:
+    import akshare as ak
+
+    stamp = day.replace("-", "")
+    frame = _call(ak.stock_lhb_detail_em, start_date=stamp, end_date=stamp)
+    return events_from_frame(frame, day)
 
 
 def fetch_seats(

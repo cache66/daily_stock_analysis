@@ -8,6 +8,8 @@ cd -- "$repo_root" || exit 1
 board_date=${1:?Usage: run_workbench_postprocess.sh YYYY-MM-DD [python_executable]}
 python_bin=${2:-python3}
 post_rc=0
+# 同一轮后处理的所有步骤共用批次号：回执用它做依赖校验（跨批次的旧成功回执不能放行）
+export WORKBENCH_BATCH_ID=${WORKBENCH_BATCH_ID:-"${board_date//-/}-$(date +%H%M%S)-$$"}
 
 run_step() {
   local step=$1
@@ -41,6 +43,15 @@ else
   post_rc=1
   echo "[workbench_postprocess] step=admission skipped=dependencies_not_ready"
 fi
+# 龙虎榜：先同步事件与席位并生成当日 seat_stats，再跑方法（lhb_seat 依赖它）
+run_step lhb scripts/sync_lhb.py --date "$board_date" --sides buy,sell || true
+run_step lhb_stats scripts/lhb_seat_stats.py --as-of "$board_date" || true
+# 走强待确认的次日复核（§8.6.2）：续强 + 大单，依赖前一交易日扫描快照与当日龙虎榜
+if [ "${CONFIRM_BREAKOUT_ENABLED:-true}" = "true" ]; then
+  run_step confirm_breakout scripts/confirm_breakout.py --date "$board_date" --write || true
+else
+  echo "[workbench_postprocess] step=confirm_breakout skipped=disabled"
+fi
 # 方法层：发现 → 建跟踪 → 状态（失败不阻断后续统计，但会记录退出码）
 run_step methods scripts/run_shortline_methods.py --date "$board_date" || true
 # 研究观察：对有 event_ref 的跟踪回填 T+n 表现（事件锚点从公告日算，缺失回退报告期）
@@ -49,6 +60,19 @@ if [ "${OBSERVE_TRACKS_ENABLED:-true}" = "true" ]; then
     --as-of "$board_date" --limit "${OBSERVE_TRACKS_LIMIT:-200}" || true
 else
   echo "[workbench_postprocess] step=observe_tracks skipped=disabled"
+fi
+# 流通市值快照：两类超跌都要求「盘子小 + 换手活跃」，缺快照就整类跳过
+if [ "${MARKET_CAP_ENABLED:-true}" = "true" ]; then
+  run_step market_cap scripts/fetch_market_cap.py --as-of "$board_date" || true
+else
+  echo "[workbench_postprocess] step=market_cap skipped=disabled"
+fi
+# 全量触发扫描（§8.6.3）：超跌/横盘/走强一次刷完，只落快照不建案
+if [ "${SCAN_TRIGGERS_ENABLED:-true}" = "true" ]; then
+  run_step scan_triggers scripts/scan_triggers.py \
+    --as-of "$board_date" --write --limit "${SCAN_TRIGGERS_LIMIT:-100}" || true
+else
+  echo "[workbench_postprocess] step=scan_triggers skipped=disabled"
 fi
 # 到期复核巡检：记逾期，连续 3 次没人复核自动降 quiescent（不自动关闭）
 if [ "${REVIEW_SWEEP_ENABLED:-true}" = "true" ]; then
@@ -77,10 +101,6 @@ if [ "${EXTERNAL_COMMENT_ENABLED:-false}" = "true" ]; then
 else
   echo "[workbench_postprocess] step=external_comment skipped=disabled"
 fi
-# 龙虎榜：事件+买入席位按日缓存；席位统计只做观察层排序，不参与入池
-# 龙虎榜：事件 + 买入/卖出两侧席位（卖出侧用于判断「大资金在撤」与散户接盘）
-run_step lhb scripts/sync_lhb.py --date "$board_date" --sides buy,sell || true
-run_step lhb_stats scripts/lhb_seat_stats.py --as-of "$board_date" || true
 # 龙虎榜情形分类（位置+资金方向+席位性质）：只做观察与分桶前向统计
 run_step lhb_patterns scripts/lhb_patterns.py --date "$board_date" || true
 # 每日复盘总结（剔除科创/北交/ST、席位<1000万不计）：有钱在玩 / 割肉后接 / 在撤 / 散户盘

@@ -1,0 +1,112 @@
+{
+  "version": "2026-11-24.1",
+  "_comment": "触发规则（主方案 §8.6.2）。超跌拆成两类 10 日级口径，不再用「40/60 日一路跌多少」：①crash_stall=短线急涨后急跌并止跌（先涨≥30%、峰后跌≥25%且≤10 日、最后一根小红/小跌不破谷底）；②slide_stall=长期跌太多后跌不动（40 日回撤≤-45%、20 日阴跌、且当日小K线止跌）。两类都要求流通市值小、换手活跃（机构股/大票反弹不动），市值缺失时整类跳过。",
+  "board_by_prefix": {
+    "chinext": [
+      "300",
+      "301"
+    ],
+    "star": [
+      "688",
+      "689"
+    ],
+    "bse": [
+      "8",
+      "4"
+    ],
+    "main": [
+      "600",
+      "601",
+      "603",
+      "605",
+      "000",
+      "001",
+      "002",
+      "003"
+    ]
+  },
+  "stall": {
+    "_comment": "横盘/跌不动：至少 10 天，振幅小且不再创新低",
+    "min_days": 10,
+    "max_range_pct": 5.0,
+    "max_new_low_pct": 2.0
+  },
+  "breakout": {
+    "_comment": "走强要分层：大票/有业绩票量比+涨幅达标即可；其余票必须次日续强+大单，否则只算 one_day_pump 观察",
+    "volume_ratio_min": 1.5,
+    "chg_pct_min": 3.0,
+    "quality_gate": {
+      "large_cap_amt20_wan": 50000,
+      "earnings_event_required": false,
+      "fallback_confirm": [
+        "next_day_strength",
+        "big_order"
+      ],
+      "big_order_proxy": "lhb_net_buy"
+    },
+    "confirm": {
+      "_comment": "次日复核门槛：续强 + 量没塌 + 有大单（龙虎榜净买入代理）；缺龙虎榜数据记 pending_data 不猜",
+      "min_chg_pct": 1.0,
+      "require_new_high": true,
+      "min_volume_ratio": 0.8,
+      "min_lhb_net_wan": 3000.0
+    }
+  },
+  "crash_stall": {
+    "_comment": "短线急涨→急跌→止跌：用户口径「短期大涨再急跌，接着小红盘/小跌表示止跌」",
+    "peak_lookback_days": 20,
+    "peak_age_min_days": 2,
+    "peak_age_max_days": 20,
+    "run_up_pct_min": 30.0,
+    "drop_pct_min": 25.0,
+    "drop_days_max": 10,
+    "stall_pct_abs_max": 3.0,
+    "stall_amp_max": 12.0,
+    "trough_buffer_pct": 3.0,
+    "require_close_above_open": true,
+    "nmc_yi_max": 120.0,
+    "turn20_pct_min": 3.0,
+    "stall_body_pct_max": 4.0,
+    "exclude_st": true,
+    "event_guard": true,
+    "limit_down_pct": -9.5,
+    "lhb_cross_wan_min": 3000.0
+  },
+  "slide_stall": {
+    "_comment": "长期跌太多→跌不动：盘子要小、要有人炒（换手高），否则反弹不动",
+    "lookback_days": 40,
+    "drawdown_pct_max": -45.0,
+    "chg20_pct_max": -15.0,
+    "up_days20_max": 9,
+    "max_up10_pct_max": 5.0,
+    "stall_pct_abs_max": 3.0,
+    "stall_amp_max": 12.0,
+    "trough_buffer_pct": 3.0,
+    "nmc_yi_max": 150.0,
+    "turn20_pct_min": 2.0,
+    "relative_percentile": 5,
+    "stall_body_pct_max": 4.0,
+    "exclude_st": true,
+    "event_guard": true,
+    "limit_down_pct": -9.5,
+    "lhb_cross_wan_min": 3000.0
+  },
+  "flow_dip": {
+    "_comment": "资金逆势接：前期涨多 + 快速大跌 + 龙虎榜净买（尤其中机构专用），不等止跌K线；用户口径=凡拓数创（11-17 机构净买 5,863 万、当天仍跌 13.9%，随后 2 连 20%）",
+    "peak_lookback_days": 20,
+    "peak_age_min_days": 1,
+    "peak_age_max_days": 20,
+    "run_up_pct_min": 30.0,
+    "drop_pct_min": 28.0,
+    "drop_days_max": 12,
+    "lhb_net_wan_min": 3000.0,
+    "lhb_inst_wan_min": 2000.0,
+    "nmc_yi_max": 150.0,
+    "turn20_pct_min": 3.0,
+    "exclude_st": true,
+    "event_guard": true,
+    "limit_down_pct": -9.5,
+    "lhb_net_wan_floor": -5000.0,
+    "_floor_note": "只靠机构席位达标时，榜单净买不能是大幅流出（> -5000 万），否则是资金在跑"
+  }
+}

@@ -787,8 +787,10 @@ def scan(
         if trigger == "flow_dip":
             return (0, -((item.get("lhb_inst_wan") or 0.0) * 2 + (item.get("lhb_net_wan") or 0.0)), item["code"])
         if trigger == "crash_stall":
-            # 跌得越深越靠前（drop_pct 是负数，升序 = 最深在前）
-            return (0, item.get("drop_pct") or 0.0, item["code"])
+            # 有龙虎榜资金交叉的排前面（36 日回放：带×资金次日 ≥9% 12.0% vs 4.2%），
+            # 同组内跌得越深越靠前（drop_pct 是负数，升序 = 最深在前）
+            cross_rank = 0 if item.get("cross") else 1
+            return (cross_rank, item.get("drop_pct") or 0.0, item["code"])
         if trigger == "slide_stall":
             extreme = 0 if item.get("severity") == "extreme" else 1
             return (extreme, item.get("drawdown_pct") or 0.0, item["code"])
@@ -811,8 +813,12 @@ def scan(
             f"龙虎榜资金用最近 10 个交易日（{len(flow_map)} 只有上榜记录）：净买或机构专用净买达标的票标「×资金」/单列 flow_dip"
         )
         limitations.append(
-            "flow_dip 是**观察池不是买点**：11-04~11-18 回放 14 个信号次日均 -3.5%（资金还在接、股价还在跌），"
-            "须等次日不破前低/收阳再做；「超跌 × 资金」交叉（crash_stall 带×资金）才是提高成功率的那种"
+            "flow_dip 是**观察池不是买点**：36 个交易日回放 75 个信号次日均 -0.61%、T+5 -3.06%"
+            "（资金还在接、股价还在跌），须等次日不破前低/收阳再做"
+        )
+        limitations.append(
+            "「超跌 × 资金」交叉（crash_stall 带×资金）：36 日回放 25 个信号，次日 ≥9% 概率 12.0%"
+            "（无交叉 4.2%、全市场 1.7%），已排到 crash_stall 组内最前"
         )
     else:
         limitations.append("缺龙虎榜缓存：现金流（flow_dip）与「×资金」交叉标记整体跳过")

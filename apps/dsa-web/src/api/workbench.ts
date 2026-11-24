@@ -170,6 +170,9 @@ export type WorkbenchFollowupRow = {
     latest_close?: number | null;
     t1_ret?: number | null;
     t2_ret?: number | null;
+    /** 单日涨跌：T+1 相对炸板日收盘、T+2 相对 T+1 收盘（t1_ret/t2_ret 是累计） */
+    t1_day_ret?: number | null;
+    t2_day_ret?: number | null;
     latest_ret?: number | null;
     max_close?: number | null;
     recovered?: boolean;
@@ -217,6 +220,12 @@ export type WorkbenchTouchWatch = {
   seal_rate?: number | null;
   last_date?: string | null;
   last_kind?: string | null;
+  /** 近 10 日均间隔（交易日）/ 距上次触板天数 / 下次窗口（负数=已过窗口） */
+  avg_gap_days?: number | null;
+  days_since_last?: number | null;
+  next_window_in?: number | null;
+  /** 太久没回来（超过 3 个平均间隔），不要再当「窗口内」看 */
+  stale?: boolean;
 };
 
 export type WorkbenchFollowupGroup = {

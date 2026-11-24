@@ -138,3 +138,14 @@ def test_cache_hit_skips_network(monkeypatch, tmp_path) -> None:
 
     fu.build_broken_followup("2026-11-10", days=2, per_day=5, with_ticks=False, refresh=True)
     assert calls["n"] == 2
+
+
+def test_day_return_is_single_day_not_cumulative() -> None:
+    """T+1/T+2 列要显示「当天涨跌」，不能把累计涨幅当成单日。"""
+    base, t1, t2 = 10.0, 11.0, 9.9
+    assert fu.day_return(t1, base) == pytest.approx(0.1, abs=1e-6)
+    assert fu.day_return(t2, t1) == pytest.approx(-0.1, abs=1e-6)
+    # 累计口径（旧实现）会是 -1%，单日口径是 -10%，两者必须能区分开
+    assert fu.day_return(t2, base) == pytest.approx(-0.01, abs=1e-6)
+    assert fu.day_return(None, base) is None
+    assert fu.day_return(t1, None) is None

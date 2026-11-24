@@ -159,6 +159,7 @@ class LimitTouchRepository:
             ]
             if not days:
                 return []
+            days_text = sorted(str(day)[:10] for day in days)
             rows = session.execute(
                 select(
                     LimitTouchEvent.code,
@@ -183,6 +184,7 @@ class LimitTouchRepository:
                     "break": 0,
                     "last_date": None,
                     "last_kind": None,
+                    "dates": [],
                 },
             )
             item["touch"] += 1
@@ -191,14 +193,48 @@ class LimitTouchRepository:
             else:
                 item["break"] += 1
             day_text = str(trade_day)[:10]
+            if day_text not in item["dates"]:
+                item["dates"].append(day_text)
             if item["last_date"] is None or day_text >= item["last_date"]:
                 item["last_date"] = day_text
                 item["last_kind"] = kind
                 item["industry"] = industry or item["industry"]
         result = [v for v in grouped.values() if v["touch"] >= min_touch]
+        # 交易日序号：用窗口内的日期排序，换算出「平均几天试一次」「还有几天到窗口」
+        day_index = {str(day)[:10]: index for index, day in enumerate(sorted(days_text))}
         for item in result:
             item["seal_rate"] = round(item["seal"] / item["touch"], 3) if item["touch"] else None
-        result.sort(key=lambda x: (-x["touch"], -(x["seal"] or 0), x["code"]))
+            positions = sorted(day_index.get(day, -1) for day in set(item.pop("dates", [])))
+            positions = [value for value in positions if value >= 0]
+            gaps = [b - a for a, b in zip(positions, positions[1:])]
+            # 用中位数而不是平均数：连续 2 天试一次会把均值拉成 1 天，预测就没意义了
+            avg_gap = sorted(gaps)[len(gaps) // 2] if len(gaps) >= 2 else None
+            since_last = (len(days_text) - 1 - positions[-1]) if positions else None
+            item["avg_gap_days"] = round(avg_gap, 1) if avg_gap is not None else None
+            item["days_since_last"] = since_last
+            item["next_window_in"] = (
+                int(round(avg_gap - since_last)) if avg_gap is not None and since_last is not None else None
+            )
+            # 太久没回来（超过 3 个平均间隔或 5 个交易日）→ 视为已放弃，不做「窗口内」提示
+            item["stale"] = bool(
+                avg_gap is not None and since_last is not None and since_last > max(avg_gap * 2, 3)
+            )
+        # 到窗口的排前面（负数=已过窗口），其次试盘次数多的
+        def _order(item: Dict[str, Any]) -> tuple:
+            window = item.get("next_window_in")
+            if window is None:
+                bucket = 3  # 样本不足
+            elif item.get("stale"):
+                bucket = 2  # 超期未试
+            elif window <= 0:
+                bucket = 0  # 正在窗口内
+            elif window <= 1:
+                bucket = 1  # 明天
+            else:
+                bucket = 1
+            return (bucket, window if window is not None else 99, -item["touch"], item["code"])
+
+        result.sort(key=_order)
         return result[:limit]
 
     def counts_by_day(self, as_of: str) -> Dict[str, int]:

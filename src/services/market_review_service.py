@@ -32,12 +32,21 @@ def _cache_path(as_of: str) -> Path:
     return CACHE_DIR / f"review_{_stamp(as_of)}.json"
 
 
+def _normalize_seal_rows(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """老缓存里 ``first_seal`` 还是 92500 这种数字，读出来时统一转成 09:25:00。"""
+    for key in ("limit_up", "broken"):
+        for row in payload.get(key) or []:
+            if isinstance(row, dict) and "first_seal" in row:
+                row["first_seal"] = seal_time(row.get("first_seal"))
+    return payload
+
+
 def _load_cache(as_of: str) -> Optional[Dict[str, Any]]:
     path = _cache_path(as_of)
     if not path.is_file():
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return _normalize_seal_rows(json.loads(path.read_text(encoding="utf-8")))
     except (OSError, json.JSONDecodeError):
         return None
 
@@ -45,6 +54,37 @@ def _load_cache(as_of: str) -> Optional[Dict[str, Any]]:
 def _save_cache(as_of: str, payload: Dict[str, Any]) -> None:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     _cache_path(as_of).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def seal_time(value: Any) -> Optional[str]:
+    """东财「首次封板时间」是 HHMMSS 数字（92500 / 130303），统一显示成 09:25:00。
+
+    以前直接透传数字，页面出现「92500」这种谁也看不懂的值。
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.lower() in {"none", "nan", "nat"}:
+        return None
+    if ":" in text:  # 已经是 09:25:00 / 9:25 这类格式
+        parts = [part for part in text.split(":") if part != ""]
+        if len(parts) == 2:
+            parts.append("00")
+        try:
+            hour, minute, second = (int(parts[0]), int(parts[1]), int(parts[2][:2]))
+        except (ValueError, IndexError):
+            return text
+    else:
+        digits = text.split(".")[0]
+        if not digits.isdigit():
+            return text
+        digits = digits.zfill(6)[-6:]
+        hour, minute, second = int(digits[:2]), int(digits[2:4]), int(digits[4:])
+    if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
+        return text
+    if hour == 0 and minute == 0 and second == 0:
+        return None  # 0 / "0" 表示没有封板时间，不显示 00:00:00
+    return f"{hour:02d}:{minute:02d}:{second:02d}"
 
 
 def _to_records(df: Any, fields: Dict[str, str]) -> List[Dict[str, Any]]:
@@ -63,6 +103,9 @@ def _to_records(df: Any, fields: Dict[str, str]) -> List[Dict[str, Any]]:
                     item[target] = str(int(float(value))).zfill(6)
                 except (TypeError, ValueError):
                     item[target] = str(value).strip()
+                continue
+            if target == "first_seal":
+                item[target] = seal_time(value)
                 continue
             try:
                 import math

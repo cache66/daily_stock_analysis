@@ -342,7 +342,7 @@ export const WorkbenchPage: React.FC = () => {
               <div className="space-y-4">
                 <div className="flex flex-wrap gap-x-5 gap-y-1 text-sm">
                   <span>
-                    炸板事件 <b>{followup.summary.events ?? 0}</b> 个（每日按成交额取前 {followup.per_day ?? '—'} 只）
+                    炸板事件 <b>{followup.summary.events ?? 0}</b> 个（每日按模型分数取前 {followup.per_day ?? '—'} 只，重点观察全留）
                   </span>
                   <span className="text-rose-600">大单承接 {followup.summary.supported ?? 0}</span>
                   <span className="text-emerald-600">大单出货 {followup.summary.dumped ?? 0}</span>
@@ -396,9 +396,9 @@ export const WorkbenchPage: React.FC = () => {
                             <th>主力</th>
                             <th>大单</th>
                             <th>小单</th>
-                            <th>T+1</th>
-                            <th>T+2</th>
-                            <th>至今</th>
+                            <th title="相对炸板日收盘的当日涨跌（T+1 = 炸板次日）">T+1</th>
+                            <th title="相对 T+1 收盘的当日涨跌，不是两天累计">T+2（单日）</th>
+                            <th title="相对炸板日收盘的累计涨幅">至今（累计）</th>
                             <th>状态</th>
                             <th>判定</th>
                           </tr>
@@ -494,8 +494,8 @@ export const WorkbenchPage: React.FC = () => {
                               </td>
                               <td className="text-muted-foreground">{money(row.funds.big)}</td>
                               <td className="text-muted-foreground">{money(row.funds.small)}</td>
-                              <td className="text-muted-foreground">{pct(row.followup.t1_ret)}</td>
-                              <td className="text-muted-foreground">{pct(row.followup.t2_ret)}</td>
+                              <td className="text-muted-foreground">{pct(row.followup.t1_day_ret ?? row.followup.t1_ret)}</td>
+                              <td className="text-muted-foreground">{pct(row.followup.t2_day_ret)}</td>
                               <td className={(row.followup.latest_ret ?? 0) >= 0 ? 'text-rose-600' : 'text-emerald-600'}>
                                 {pct(row.followup.latest_ret)}
                               </td>
@@ -526,7 +526,8 @@ export const WorkbenchPage: React.FC = () => {
                     </div>
                     <div className="text-xs text-muted-foreground">
                       这些票是「资金反复回来做」的池子：历史上近 10 日试盘 ≥3 次的炸板票，3 日内再涨停率 28%，
-                      首次触板只有 7.9%。
+                      首次触板只有 7.9%。看「下次窗口」：红色=已过窗口（随时可能再试），
+                      黄色=明天，其余按天数排队；同一只票反复试盘但封板率低（&lt;30%）说明只是试压、别当真。
                     </div>
                     <div className="overflow-x-auto">
                       <table className="w-full min-w-[760px] text-left text-xs">
@@ -538,6 +539,9 @@ export const WorkbenchPage: React.FC = () => {
                             <th>试盘</th>
                             <th>封/炸</th>
                             <th>封板率</th>
+                            <th title="近 10 日均间隔（交易日）">平均间隔</th>
+                            <th title="距上次触板几天了">距上次</th>
+                            <th title="按平均间隔推算的下一次试盘窗口（负数=已过窗口）">下次窗口</th>
                             <th>最近一次</th>
                           </tr>
                         </thead>
@@ -560,6 +564,31 @@ export const WorkbenchPage: React.FC = () => {
                               </td>
                               <td className="text-muted-foreground">
                                 {item.seal_rate == null ? '—' : `${(item.seal_rate * 100).toFixed(0)}%`}
+                              </td>
+                              <td className="text-muted-foreground">
+                                {item.avg_gap_days == null ? '—' : `${item.avg_gap_days} 日`}
+                              </td>
+                              <td className="text-muted-foreground">
+                                {item.days_since_last == null ? '—' : `${item.days_since_last} 日`}
+                              </td>
+                              <td
+                                className={
+                                  item.stale
+                                    ? 'text-muted-foreground'
+                                    : (item.next_window_in ?? 99) <= 0
+                                      ? 'text-rose-600'
+                                      : (item.next_window_in ?? 99) <= 1
+                                        ? 'text-amber-600'
+                                        : 'text-muted-foreground'
+                                }
+                              >
+                                {item.next_window_in == null
+                                  ? '样本不足'
+                                  : item.stale
+                                    ? `超期 ${item.days_since_last ?? '—'} 日没回来`
+                                    : item.next_window_in <= 0
+                                      ? '窗口内'
+                                      : `还有 ${item.next_window_in} 日`}
                               </td>
                               <td className="text-muted-foreground">
                                 {item.last_date ?? '—'}{' '}

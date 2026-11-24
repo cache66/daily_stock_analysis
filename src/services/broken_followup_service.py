@@ -32,7 +32,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CACHE_DIR = PROJECT_ROOT / "data" / "cache" / "broken_followup"
 FLOW_DIR = PROJECT_ROOT / "data" / "cache" / "fund_flow_hist"
 CLOSES_DIR = PROJECT_ROOT / "data" / "cache" / "daily_closes"
-FOLLOWUP_SCHEMA = 6
+FOLLOWUP_SCHEMA = 8
 FLOW_SCHEMA = 1
 CLOSES_SCHEMA = 1
 
@@ -184,6 +184,13 @@ def _daily_closes(code: str, as_of: str, *, refresh: bool = False) -> Dict[str, 
     return days
 
 
+def day_return(value: Optional[float], prev: Optional[float]) -> Optional[float]:
+    """单日涨跌（相对前一交易日收盘），不是累计涨幅。"""
+    if value is None or not prev:
+        return None
+    return round(value / prev - 1, 4)
+
+
 def _label(
     main: Optional[float],
     retail: Optional[float],
@@ -251,7 +258,8 @@ def build_broken_followup(
             pool = build_market_review(day).get("broken") or []
         except Exception:  # noqa: BLE001 - 单日失败跳过
             pool = []
-        pool = sorted(pool, key=lambda item: -(item.get("amount") or 0))[:per_day]
+        # 先按成交额多取一批（够打分用），打分后按模型分数留前 per_day 只
+        pool = sorted(pool, key=lambda item: -(item.get("amount") or 0))[: max(per_day * 2, 16)]
         for item in pool:
             events.append(
                 {
@@ -335,6 +343,8 @@ def build_broken_followup(
                 return None
             return round(value / base_close - 1, 4)
 
+        day_ret = day_return
+
         recovered = bool(max_close and base_close and max_close >= base_close)
         held = bool(latest and base_close and latest >= base_close)
         main = base.get("main")
@@ -394,6 +404,9 @@ def build_broken_followup(
                     "latest_close": latest,
                     "t1_ret": ret(t1),
                     "t2_ret": ret(t2),
+                    # T+1/T+2 的「当天涨跌」：T+1 相对炸板日收盘，T+2 相对 T+1 收盘
+                    "t1_day_ret": day_ret(t1, base_close),
+                    "t2_day_ret": day_ret(t2, t1),
                     "latest_ret": ret(latest),
                     "max_close": max_close,
                     "recovered": recovered,
@@ -448,7 +461,16 @@ def build_broken_followup(
     labels: Dict[str, int] = {}
     grades: Dict[str, int] = {}
     for day in sorted(groups, reverse=True):
-        rows = sorted(groups[day], key=lambda item: (-(item.get("score") or 0), -(item.get("amount") or 0)))
+        scored_rows = sorted(groups[day], key=lambda item: (-(item.get("score") or 0), -(item.get("amount") or 0)))
+        # 按分数截断：重点观察全留，其余按分数；避免「只按成交额挑 8 只」把高分小票挤掉
+        keep = [row for row in scored_rows if row.get("grade") == "重点观察"]
+        for row in scored_rows:
+            if len(keep) >= per_day:
+                break
+            if row not in keep:
+                keep.append(row)
+        rows = keep
+        groups[day] = rows
         for row in rows:
             labels[row["label"]] = labels.get(row["label"], 0) + 1
             grades[row["grade"]] = grades.get(row["grade"], 0) + 1
@@ -498,6 +520,7 @@ def build_broken_followup(
         "days": days,
         "dates": dates,
         "per_day": per_day,
+        "selection": "按模型分数取前 N（重点观察全留），不是按成交额",
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "status": "ok" if ordered_groups else "missing",
         "source": "eastmoney_zt_pool+fund_flow_history",

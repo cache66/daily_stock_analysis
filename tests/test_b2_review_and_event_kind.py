@@ -81,6 +81,28 @@ def test_resolve_event_ref_returns_empty_on_failure(monkeypatch: pytest.MonkeyPa
     assert runner._resolve_event_ref({"id": "hotspot"}, "600519", "2026-11-18") == ""
 
 
+def test_lhb_method_declares_seat_stats_requirement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """lhb_seat 读当日 seat_stats：缺输入要说「未运行」，不能显示成「没候选」。"""
+    from src.services.shortline import registry
+
+    config = registry.load_config() or {}
+    by_id = {item["id"]: item for item in config.get("methods") or []}
+    assert by_id["lhb_seat"].get("requires") == ["seat_stats"]
+    assert all(not item.get("requires") for key, item in by_id.items() if key != "lhb_seat")
+
+    monkeypatch.setattr(runner, "LHB_DIR", tmp_path)
+    method = {"id": "lhb_seat", "requires": ["seat_stats"]}
+    assert runner._missing_requirements(method, "2026-11-20") == ["seat_stats"]
+    (tmp_path / "seat_stats_20261120.json").write_text("{}", encoding="utf-8")
+    assert runner._missing_requirements(method, "2026-11-20") == []
+    # 未登记的依赖名要报出来，不能静默当成满足
+    assert runner._missing_requirements({"id": "x", "requires": ["unknown_dep"]}, "2026-11-20") == [
+        "unknown_dep(未登记)"
+    ]
+
+
 # ------------------------------------------------------- 2) 复核与逾期降频
 def test_record_review_continue_pulls_back_from_quiescent(db) -> None:
     service = ResearchTrackingService()
@@ -170,6 +192,10 @@ def test_select_tracks_includes_quiescent_only_when_stale(tmp_path: Path) -> Non
             track_id TEXT, code TEXT, status TEXT, event_ref TEXT,
             next_review_at TEXT, last_checked_at TEXT
         );
+        CREATE TABLE research_track_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            track_pk INTEGER, event_type TEXT, quality TEXT, payload_json TEXT
+        );
         """
     )
     conn.execute(
@@ -186,8 +212,11 @@ def test_select_tracks_includes_quiescent_only_when_stale(tmp_path: Path) -> Non
     )
     conn.commit()
 
-    rows = observe.select_tracks(conn, limit=10, quiescent_before="2026-11-13")
+    rows, skipped = observe.select_tracks(
+        conn, limit=10, as_of="2026-11-20", quiescent_before="2026-11-13"
+    )
     conn.close()
+    assert skipped == 0
     codes = {row[2] for row in rows}
     assert codes == {"600002", "600003"}, codes
 

@@ -35,7 +35,8 @@ def _write_observe(root: Path, day: str, observations: list, **extra) -> None:
 def observe_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = tmp_path / "observe"
     monkeypatch.setattr(wb, "OBSERVE_DIR", root)
-    monkeypatch.setattr(wb, "_waiting_tracks", lambda as_of, limit=10: [])
+    monkeypatch.setattr(wb, "_waiting_tracks", lambda as_of, limit=10, cases=None: [])
+    monkeypatch.setattr(wb, "_case_snapshot", lambda as_of: [])
     return root
 
 

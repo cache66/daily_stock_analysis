@@ -91,10 +91,76 @@ def test_dependency_blocked_skips_command(
     assert payload["blocked_by"] == ["demo"]
 
 
-def test_dependency_success_allows_run(receipts_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_dependency_success_allows_run(
+    receipts_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同一批次内依赖成功才放行。"""
+    monkeypatch.setenv("WORKBENCH_BATCH_ID", "batch-1")
     monkeypatch.setitem(runner_mod.REQUIRES, "needs_demo", ["demo"])
     assert _run("demo", "2026-11-20", [sys.executable, "-c", "pass"]) == 0
     assert _run("needs_demo", "2026-11-20", [sys.executable, "-c", "pass"]) == 0
+
+
+def test_dependency_from_previous_batch_is_blocked(
+    receipts_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同一天早先批次的成功回执不能放行本轮（旧成功 ≠ 本轮数据就绪）。"""
+    monkeypatch.setitem(runner_mod.REQUIRES, "needs_demo", ["demo"])
+    monkeypatch.setenv("WORKBENCH_BATCH_ID", "batch-old")
+    assert _run("demo", "2026-11-20", [sys.executable, "-c", "pass"]) == 0
+
+    monkeypatch.setenv("WORKBENCH_BATCH_ID", "batch-new")
+    code = _run("needs_demo", "2026-11-20", [sys.executable, "-c", "pass"])
+    assert code == runner_mod.DEPENDENCY_BLOCKED_EXIT
+    payload = json.loads((receipts_dir / "20261120" / "needs_demo.json").read_text(encoding="utf-8"))
+    assert payload["requires"]["demo"] == "batch_mismatch"
+    assert payload["blocked_by"] == ["demo"]
+
+
+def test_allow_previous_batch_relaxes_only_batch(
+    receipts_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(runner_mod.REQUIRES, "needs_demo", ["demo"])
+    monkeypatch.setenv("WORKBENCH_BATCH_ID", "batch-old")
+    assert _run("demo", "2026-11-20", [sys.executable, "-c", "pass"]) == 0
+
+    monkeypatch.setenv("WORKBENCH_BATCH_ID", "batch-new")
+    code = runner_mod.main(
+        [
+            "run",
+            "--step",
+            "needs_demo",
+            "--date",
+            "2026-11-20",
+            "--allow-previous-batch",
+            "--",
+            sys.executable,
+            "-c",
+            "pass",
+        ]
+    )
+    assert code == 0
+
+
+def test_exit_zero_with_missing_artifact_is_failed(
+    receipts_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """退出码 0 但登记产物不存在 → 不能记 success（否则下游会消费空产物）。"""
+    monkeypatch.setattr(runner_mod, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setitem(runner_mod.ARTIFACT_TEMPLATES, "declared_missing", ["nope.json"])
+
+    # 回执 failed 时包装器必须返回非零（否则上层把验收失败当通过）
+    assert _run("declared_missing", "2026-11-20", [sys.executable, "-c", "pass"]) != 0
+    payload = json.loads(
+        (receipts_dir / "20261120" / "declared_missing.json").read_text(encoding="utf-8")
+    )
+    assert payload["status"] == "failed"
+    assert payload["reason"] == "artifact_missing"
+    assert payload["artifact_missing"] == ["nope.json"]
+    assert payload["exit_code"] == 0
+    # 下游步骤看到 failed 就不会被放行
+    summary = wb._receipt_summary("2026-11-20")
+    assert [row["step"] for row in summary["failed"]] == ["declared_missing"]
 
 
 def test_receipt_summary_reports_failed_and_missing(receipts_dir: Path) -> None:
@@ -150,3 +216,21 @@ def test_method_reviews_flags_overdue_and_unregistered(monkeypatch: pytest.Monke
     assert detail["overdue"] == 1
     assert detail["oldest_due"] == "2026-11-10"
     assert detail["unregistered"] == ["c"]
+
+
+def test_artifact_missing_makes_wrapper_return_non_zero(
+    receipts_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """回执说 failed，包装器就不能返回 0，否则上层会把验收失败当成通过。"""
+    monkeypatch.setattr(runner_mod, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setitem(
+        runner_mod.ARTIFACT_TEMPLATES, "missing_artifact", ["data/never_created.json"]
+    )
+
+    code = _run("missing_artifact", "2026-11-20", [sys.executable, "-c", "pass"])
+
+    payload = json.loads((receipts_dir / "20261120" / "missing_artifact.json").read_text(encoding="utf-8"))
+    assert payload["status"] == "failed"
+    assert payload["reason"] == "artifact_missing"
+    assert payload["exit_code"] == 0, "子进程退出码原样保留"
+    assert code != 0, "包装器必须返回非零"

@@ -44,7 +44,8 @@
       "owner": "me",
       "review_due": "2026-12-07",
       "min_mature_samples": 20,
-      "observation_days": 30
+      "observation_days": 30,
+      "requires": []
     },
     {
       "id": "deep_recovery",
@@ -66,7 +67,8 @@
       "owner": "me",
       "review_due": "2026-12-07",
       "min_mature_samples": 20,
-      "observation_days": 30
+      "observation_days": 30,
+      "requires": []
     },
     {
       "id": "holders",
@@ -87,7 +89,8 @@
       "owner": "me",
       "review_due": "2026-12-07",
       "min_mature_samples": 10,
-      "observation_days": 45
+      "observation_days": 45,
+      "requires": []
     },
     {
       "id": "legacy_signals",
@@ -114,7 +117,8 @@
       "owner": "me",
       "review_due": "2026-12-07",
       "min_mature_samples": 20,
-      "observation_days": 30
+      "observation_days": 30,
+      "requires": []
     },
     {
       "id": "lhb_seat",
@@ -137,7 +141,10 @@
       "owner": "me",
       "review_due": "2026-12-07",
       "min_mature_samples": 15,
-      "observation_days": 30
+      "observation_days": 30,
+      "requires": [
+        "seat_stats"
+      ]
     }
   ],
   "intersections": [

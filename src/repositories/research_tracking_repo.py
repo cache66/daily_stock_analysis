@@ -103,6 +103,31 @@ class ResearchTrackingRepository:
         with self.db.get_session() as session:
             return list(session.execute(stmt).scalars().all())
 
+    def find_by_event_group(
+        self, market: str, code: str, group_ref: str, *, limit: int = 5
+    ) -> List[ResearchTrack]:
+        """同一报告期的阶段线（预告/快报/正式）：按 ``event_ref`` 前缀匹配，最近更新的在前。
+
+        ``group_ref`` 形如 ``ev2g:cn:600519:2026-09-30``，对应事件引用前缀
+        ``ev2:cn:600519:2026-09-30:``。
+        """
+        parts = str(group_ref or "").split(":", 1)
+        if len(parts) != 2 or parts[0] != "ev2g":
+            return []
+        prefix = f"ev2:{parts[1]}:"
+        stmt = (
+            select(ResearchTrack)
+            .where(
+                ResearchTrack.market == market,
+                ResearchTrack.code == code,
+                ResearchTrack.event_ref.startswith(prefix, autoescape=True),
+            )
+            .order_by(ResearchTrack.updated_at.desc(), ResearchTrack.id.desc())
+            .limit(limit)
+        )
+        with self.db.get_session() as session:
+            return list(session.execute(stmt).scalars().all())
+
     def list_events(self, track_pk: int, limit: int = 200) -> List[ResearchTrackEvent]:
         stmt = (
             select(ResearchTrackEvent)

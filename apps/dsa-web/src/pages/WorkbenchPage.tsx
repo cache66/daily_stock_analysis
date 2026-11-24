@@ -42,6 +42,15 @@ export const WorkbenchPage: React.FC = () => {
   const [data, setData] = useState<WorkbenchHome | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // 快讯默认只显示 12 条，可展开全部（用户要看得到 60 条）
+  const [newsExpanded, setNewsExpanded] = useState(false);
+  // 账本按分档展开明细（哪几只票、后来多少）
+  const [ledgerOpen, setLedgerOpen] = useState<string | null>(null);
+  // 案动作：处置中 / 最近一次动作（可撤销）
+  const [actingCase, setActingCase] = useState<number | null>(null);
+  const [lastAction, setLastAction] = useState<
+    { caseId: number; actionId: string; label: string; count: number } | null
+  >(null);
 
   const load = useCallback(async (force = false) => {
     setLoading(true);
@@ -54,6 +63,33 @@ export const WorkbenchPage: React.FC = () => {
       setLoading(false);
     }
   }, [date]);
+
+  const runCaseAction = useCallback(
+    async (caseId: number, action: 'track' | 'close' | 'snooze', label: string) => {
+      setActingCase(caseId);
+      try {
+        const result = await workbenchApi.caseAction(caseId, action);
+        setLastAction({ caseId, actionId: result.action_id, label, count: result.applied });
+        await load(true);
+      } catch (exc) {
+        setError(exc instanceof Error ? exc.message : String(exc));
+      } finally {
+        setActingCase(null);
+      }
+    },
+    [load],
+  );
+
+  const undoLastAction = useCallback(async () => {
+    if (!lastAction) return;
+    try {
+      await workbenchApi.caseUndo(lastAction.caseId, lastAction.actionId);
+      setLastAction(null);
+      await load(true);
+    } catch (exc) {
+      setError(exc instanceof Error ? exc.message : String(exc));
+    }
+  }, [lastAction, load]);
 
   useEffect(() => {
     void load();
@@ -562,7 +598,7 @@ export const WorkbenchPage: React.FC = () => {
           <Card
             title={
               data.sections.news?.status === 'ok'
-                ? `快讯：今天发生了什么（${data.sections.news.total ?? 0} 条）`
+                ? `快讯：今天发生了什么（有效 ${data.sections.news.shown ?? data.sections.news.items.length} / 抓取 ${data.sections.news.raw_total ?? data.sections.news.total ?? 0} 条）`
                 : '快讯：今天发生了什么'
             }
           >
@@ -571,31 +607,82 @@ export const WorkbenchPage: React.FC = () => {
                 {data.sections.news?.reason ?? '当日快讯未抓取'}
               </p>
             ) : (
-              <ul className="space-y-2 text-sm">
-                {data.sections.news.items.slice(0, 12).map((item) => (
-                  <li
-                    key={`${item.source}-${item.published_at}-${item.title}`}
-                    className="flex items-start gap-2"
-                  >
-                    <span className="shrink-0 text-xs text-muted-foreground">
-                      {item.published_at ? item.published_at.slice(11, 16) : '—'}
-                    </span>
-                    <Badge variant="default">{item.source_label ?? item.source}</Badge>
-                    {item.url ? (
-                      <a
-                        className="text-primary hover:underline"
-                        href={item.url}
-                        target="_blank"
-                        rel="noreferrer"
+              <>
+                <p className="text-xs text-muted-foreground">
+                  已过滤 {data.sections.news.noise_dropped ?? 0} 条（回购/增持/减持、人事、会晤等），
+                  按 政策 &gt; 行业 &gt; 资金面 &gt; 公司经营 排序
+                  {(() => {
+                    const by: Record<string, number | undefined> = data.sections.news.by_category ?? {};
+                    const labels: Array<[string, number | undefined]> = [
+                      ['政策', by.policy],
+                      ['行业', by.industry],
+                      ['资金面', by.market],
+                      ['公司', by.company],
+                      ['其他', by.other],
+                    ];
+                    const parts = labels
+                      .filter(([, value]) => (value ?? 0) > 0)
+                      .map(([label, value]) => `${label} ${value}`);
+                    return parts.length > 0 ? `（${parts.join(' · ')}）` : '';
+                  })()}
+                </p>
+                <ul className="mt-2 space-y-2 text-sm">
+                  {data.sections.news.items
+                    .slice(0, newsExpanded ? 80 : 12)
+                    .map((item) => (
+                      <li
+                        key={`${item.source}-${item.published_at}-${item.title}`}
+                        className="flex items-start gap-2"
                       >
-                        {item.title}
-                      </a>
-                    ) : (
-                      <span>{item.title}</span>
-                    )}
-                  </li>
-                ))}
-              </ul>
+                        <span className="shrink-0 text-xs text-muted-foreground">
+                          {item.published_at ? item.published_at.slice(11, 16) : '—'}
+                        </span>
+                        <Badge
+                          variant={
+                            item.category === 'policy'
+                              ? 'success'
+                              : item.category === 'industry'
+                                ? 'default'
+                                : 'warning'
+                          }
+                        >
+                          {item.category === 'policy'
+                            ? '政策'
+                            : item.category === 'industry'
+                              ? '行业'
+                              : item.category === 'market'
+                                ? '资金面'
+                                : item.category === 'company'
+                                  ? '公司'
+                                  : item.source_label ?? item.source}
+                        </Badge>
+                        {item.url ? (
+                          <a
+                            className="text-primary hover:underline"
+                            href={item.url}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            {item.title}
+                          </a>
+                        ) : (
+                          <span>{item.title}</span>
+                        )}
+                      </li>
+                    ))}
+                </ul>
+                {data.sections.news.items.length > 12 ? (
+                  <button
+                    type="button"
+                    className="mt-2 text-xs text-primary hover:underline"
+                    onClick={() => setNewsExpanded((value) => !value)}
+                  >
+                    {newsExpanded
+                      ? '收起'
+                      : `展开全部 ${data.sections.news.items.length} 条`}
+                  </button>
+                ) : null}
+              </>
             )}
           </Card>
 
@@ -653,51 +740,94 @@ export const WorkbenchPage: React.FC = () => {
                   {data.sections.lhb.coverage?.buy_seats ?? '—'} · 可算标签{' '}
                   {data.sections.lhb.coverage?.label_ready ?? '—'}
                 </p>
-                <table className="mt-2 w-full text-left text-xs">
+                {(data.sections.lhb.seat_view ?? []).length > 0 ? (
+                  <div className="mt-2">
+                    <p className="text-xs font-medium">今天哪些席位在买（按净买入排序）</p>
+                    <ul className="mt-1 space-y-1 text-xs">
+                      {(data.sections.lhb.seat_view ?? []).slice(0, 5).map((seat) => (
+                        <li key={seat.seat}>
+                          <span className="text-foreground">{seat.seat}</span>
+                          {seat.institution ? '（机构）' : ''}
+                          <span className="ml-2 text-muted-foreground">
+                            净买入 {money(seat.net_buy_total)}
+                          </span>
+                          <span className="ml-2 text-muted-foreground">
+                            历史 {seat.samples ?? 0} 次 / 胜率{' '}
+                            {seat.win_rate === null || seat.win_rate === undefined
+                              ? '—'
+                              : `${(seat.win_rate * 100).toFixed(0)}%`}
+                          </span>
+                          <span className="ml-2">
+                            {seat.stocks.map((stock, index) => (
+                              <span key={`${seat.seat}-${stock.code}`}>
+                                {index > 0 ? '、' : ''}
+                                <Link
+                                  className="text-primary hover:underline"
+                                  to={`/workbench/stock/${stock.code}?as_of=${data.as_of}`}
+                                >
+                                  {stock.name ?? stock.code}
+                                </Link>
+                                <span className="text-muted-foreground">
+                                  （{money(stock.net_buy)}）
+                                </span>
+                              </span>
+                            ))}
+                            {(seat.stock_count ?? 0) > seat.stocks.length
+                              ? ` 等 ${seat.stock_count} 只`
+                              : ''}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+                <div className="mt-3 overflow-x-auto">
+                <table className="w-full min-w-[560px] text-left text-xs">
                   <thead>
                     <tr className="text-muted-foreground">
-                      <th className="py-1">代码</th>
-                      <th>席位</th>
-                      <th className="text-right">样本</th>
-                      <th className="text-right">胜率</th>
-                      <th className="text-right">平均次日溢价</th>
-                      <th className="text-right">席位分</th>
+                      <th className="py-1">个股</th>
+                      <th>上榜原因</th>
+                      <th className="text-right">净买入</th>
+                      <th className="text-right">当日涨幅</th>
+                      <th>买入席位</th>
+                      <th className="text-right">席位胜率</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {(data.sections.lhb.today ?? []).slice(0, 8).map((row) => (
-                      <tr key={`${row.code}-${row.seat}`} className="border-t border-border/50">
+                    {(data.sections.lhb.today ?? []).slice(0, 10).map((row) => (
+                      <tr key={row.code} className="border-t border-border/50">
                         <td className="py-1">
                           <Link
                             className="text-primary hover:underline"
                             to={`/workbench/stock/${row.code}?as_of=${data.as_of}`}
                           >
-                            {row.code}
+                            {row.name ?? row.code}
                           </Link>
-                          <span className="ml-1 text-muted-foreground">{row.name ?? ''}</span>
+                          <span className="ml-1 text-muted-foreground">{row.code}</span>
+                        </td>
+                        <td className="text-muted-foreground">{row.reason ?? '—'}</td>
+                        <td className="text-right">{money(row.net_buy)}</td>
+                        <td className="text-right">
+                          {row.change_pct === null || row.change_pct === undefined
+                            ? '—'
+                            : `${row.change_pct.toFixed(2)}%`}
                         </td>
                         <td className="text-muted-foreground">
-                          {row.seat}
-                          {row.institution ? '（机构）' : ''}
-                        </td>
-                        <td className="text-right">{row.samples}</td>
-                        <td className="text-right">
-                          {row.win_rate === null || row.win_rate === undefined
-                            ? '—'
-                            : `${(row.win_rate * 100).toFixed(1)}%`}
+                          {row.main_seat ?? '—'}
+                          {(row.seat_count ?? 0) > 1 ? `（另 ${(row.seat_count ?? 1) - 1} 个席位）` : ''}
                         </td>
                         <td className="text-right">
-                          {row.mean_premium === null || row.mean_premium === undefined
+                          {row.main_seat_win_rate === null || row.main_seat_win_rate === undefined
                             ? '—'
-                            : `${(row.mean_premium * 100).toFixed(2)}%`}
+                            : `${(row.main_seat_win_rate * 100).toFixed(0)}%（${row.main_seat_samples ?? 0}）`}
                         </td>
-                        <td className="text-right">{row.score.toFixed(1)}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
+                </div>
                 <p className="mt-2 text-xs text-muted-foreground">
-                  观察层：龙虎榜盘后披露，席位统计是事件池内排序，不是买入信号；席位=营业部，不代表游资身份。
+                  观察层：龙虎榜盘后披露，只能用于次日及以后；席位=营业部，不代表游资身份；
                   样本 &lt;3 的席位仅展示，不进入方法候选（`lhb_seat`）。
                 </p>
               </>
@@ -717,53 +847,91 @@ export const WorkbenchPage: React.FC = () => {
                   {data.sections.review_ledger.coverage?.replay_samples ?? 0} · 退潮日{' '}
                   {data.sections.review_ledger.coverage?.cold_days ?? 0} 天
                 </p>
-                <table className="mt-2 w-full text-left text-xs">
-                  <thead>
-                    <tr className="text-muted-foreground">
-                      <th className="py-1">分档</th>
-                      <th className="text-right">样本</th>
-                      <th className="text-right">已到期</th>
-                      <th className="text-right">T+3</th>
-                      <th className="text-right">胜率</th>
-                      <th className="text-right">退潮日</th>
-                      <th className="text-right">非退潮</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {[...(data.sections.review_ledger.forward ?? []), ...(data.sections.review_ledger.replay ?? [])]
-                      .slice(0, 8)
-                      .map((row) => (
-                        <tr key={`${row.label}-${row.n}`} className="border-t border-border/50">
-                          <td className="py-1">{row.label}</td>
-                          <td className="text-right">{row.n}</td>
-                          <td className="text-right">{row.matured}</td>
-                          <td className="text-right">
-                            {row.ret3 === null || row.ret3 === undefined
-                              ? '—'
-                              : `${(row.ret3 * 100).toFixed(2)}%`}
-                          </td>
-                          <td className="text-right">
-                            {row.ret3_win === null || row.ret3_win === undefined
-                              ? '—'
-                              : `${(row.ret3_win * 100).toFixed(0)}%`}
-                          </td>
-                          <td className="text-right">
-                            {row.cold_ret3 === null || row.cold_ret3 === undefined
-                              ? '—'
-                              : `${(row.cold_ret3 * 100).toFixed(2)}%`}
-                          </td>
-                          <td className="text-right">
-                            {row.warm_ret3 === null || row.warm_ret3 === undefined
-                              ? '—'
-                              : `${(row.warm_ret3 * 100).toFixed(2)}%`}
-                          </td>
-                        </tr>
-                      ))}
-                  </tbody>
-                </table>
+                <div className="mt-2 space-y-1">
+                  {[...(data.sections.review_ledger.forward ?? []), ...(data.sections.review_ledger.replay ?? [])]
+                    .slice(0, 8)
+                    .map((row) => {
+                      const key = `${row.label}-${row.bucket ?? ''}`;
+                      const open = ledgerOpen === key;
+                      return (
+                        <div key={key} className="border-t border-border/50 pt-1">
+                          <button
+                            type="button"
+                            className="flex w-full flex-wrap items-baseline justify-between gap-2 text-left"
+                            onClick={() => setLedgerOpen(open ? null : key)}
+                          >
+                            <span className="text-sm">
+                              {row.label}
+                              {row.bucket ? (
+                                <span className="ml-1 text-xs text-muted-foreground">{row.bucket}</span>
+                              ) : null}
+                            </span>
+                            <span className="text-xs text-muted-foreground">
+                              样本 {row.n} · 已到期 {row.matured} · T+3{' '}
+                              <b className={(row.ret3 ?? 0) >= 0 ? 'text-emerald-600' : 'text-rose-600'}>
+                                {pct(row.ret3, 2)}
+                              </b>{' '}
+                              · 胜率{' '}
+                              {row.ret3_win === null || row.ret3_win === undefined
+                                ? '—'
+                                : `${(row.ret3_win * 100).toFixed(0)}%`}
+                              {' · '}
+                              {open ? '收起' : `看明细 ${row.details_total ?? 0} 只`}
+                            </span>
+                          </button>
+                          {open ? (
+                            (row.details ?? []).length === 0 ? (
+                              <p className="mt-1 text-xs text-muted-foreground">这一档没有可展示的明细</p>
+                            ) : (
+                              <div className="mt-1 overflow-x-auto">
+                              <table className="w-full min-w-[360px] text-left text-xs">
+                                <thead>
+                                  <tr className="text-muted-foreground">
+                                    <th className="py-0.5">代码</th>
+                                    <th>入选日</th>
+                                    <th className="text-right">T+1</th>
+                                    <th className="text-right">T+3</th>
+                                    <th className="text-right">T+5</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {(row.details ?? []).map((detail) => (
+                                    <tr key={`${key}-${detail.code}-${detail.signal_date}`}>
+                                      <td className="py-0.5">
+                                        <Link
+                                          className="text-primary hover:underline"
+                                          to={`/workbench/stock/${detail.code}?as_of=${data.as_of}`}
+                                        >
+                                          {detail.code}
+                                        </Link>
+                                        {detail.name ? <span className="ml-1">{detail.name}</span> : null}
+                                      </td>
+                                      <td className="text-muted-foreground">{detail.signal_date ?? '—'}</td>
+                                      <td className="text-right">{pct(detail.ret1, 2)}</td>
+                                      <td className="text-right">
+                                        {detail.ret3 === null || detail.ret3 === undefined
+                                          ? '未到期'
+                                          : pct(detail.ret3, 2)}
+                                      </td>
+                                      <td className="text-right">
+                                        {detail.ret5 === null || detail.ret5 === undefined
+                                          ? '未到期'
+                                          : pct(detail.ret5, 2)}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                              </div>
+                            )
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                </div>
                 <p className="mt-2 text-xs text-muted-foreground">
-                  口径：T+1 开盘进场；T+3 未到期不计入均值。「补录」是事后用同一套规则回溯历史名单，
-                  用来判断分档有没有区分度，不是实盘成绩。
+                  口径：T+1 开盘进场；T+3 未到期不计入均值。点分档可展开具体是哪几只、哪天入选、后来多少。
+                  「补录」是事后用同一套规则回溯历史名单，用来判断分档有没有区分度，不是实盘成绩。
                 </p>
               </>
             )}
@@ -804,6 +972,7 @@ export const WorkbenchPage: React.FC = () => {
                     <Link className="text-primary hover:underline" to={`/workbench/stock/${row.code}?as_of=${data.as_of}`}>
                       {row.code}
                     </Link>
+                    {row.name ? <span className="ml-1 text-foreground">{row.name}</span> : null}
                     <span className="ml-2 text-muted-foreground">{row.hypothesis || row.hypothesis_key}</span>
                   </li>
                 ))}
@@ -821,27 +990,78 @@ export const WorkbenchPage: React.FC = () => {
                   : ''}
               </p>
             ) : null}
+            {(data.sections.research_observe?.overdue_summary?.pending_due ?? 0) > 0 ? (
+              <p className="mb-2 text-xs text-amber-600">
+                另有 {data.sections.research_observe?.overdue_summary?.pending_due} 案是发现后还没确认要不要跟（pending），
+                不计入逾期
+              </p>
+            ) : null}
+            {lastAction ? (
+              <div className="mb-2 flex items-center gap-2 rounded border border-emerald-200 bg-emerald-50 px-2 py-1 text-xs text-emerald-800">
+                <span>已对案 {lastAction.caseId} 执行「{lastAction.label}」（{lastAction.count} 条样本）</span>
+                <button type="button" className="underline" onClick={() => void undoLastAction()}>
+                  撤销
+                </button>
+                <button type="button" className="ml-auto text-muted-foreground" onClick={() => setLastAction(null)}>
+                  忽略
+                </button>
+              </div>
+            ) : null}
             {data.sections.todos.length === 0 ? (
               <p className="text-sm text-muted-foreground">没有到期的复核事项。</p>
             ) : (
               <ul className="space-y-1 text-sm">
                 {data.sections.todos.map((todo) => (
-                  <li key={`${todo.track_id ?? todo.code}-${todo.hypothesis_key}`} className="flex items-center gap-2">
+                  <li
+                    key={`${todo.track_id ?? todo.code}-${todo.hypothesis_key}`}
+                    className="flex flex-wrap items-center gap-2"
+                  >
                     <AlertTriangle
                       className={`h-3.5 w-3.5 ${todo.pinned ? 'text-rose-500' : 'text-amber-500'}`}
                     />
                     <Link className="text-primary hover:underline" to={`/workbench/stock/${todo.code}?as_of=${data.as_of}`}>
                       {todo.code}
                     </Link>
+                    {todo.name ? <span className="text-foreground">{todo.name}</span> : null}
                     <span className="text-muted-foreground">{todo.hypothesis_key}</span>
                     <span className="text-xs text-muted-foreground">到期 {todo.due ?? '未设置'}</span>
-                    {todo.overdue_days ? (
+                    {todo.pending_decision ? (
+                      <span className="text-xs text-amber-600">待确认要不要跟</span>
+                    ) : todo.overdue_days ? (
                       <span className="text-xs text-rose-600">逾期 {todo.overdue_days} 天</span>
                     ) : null}
                     {todo.overdue_count ? (
                       <span className="text-xs text-muted-foreground">已记 {todo.overdue_count} 次</span>
                     ) : null}
                     {todo.pinned ? <Badge variant="warning">已降频</Badge> : null}
+                    {todo.case_id ? (
+                      <span className="ml-auto flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          className="rounded border border-emerald-300 px-1.5 py-0.5 text-xs text-emerald-700 hover:bg-emerald-50 disabled:opacity-40"
+                          disabled={actingCase === todo.case_id}
+                          onClick={() => void runCaseAction(todo.case_id as number, 'track', '确认跟')}
+                        >
+                          跟
+                        </button>
+                        <button
+                          type="button"
+                          className="rounded border border-border px-1.5 py-0.5 text-xs hover:bg-accent disabled:opacity-40"
+                          disabled={actingCase === todo.case_id}
+                          onClick={() => void runCaseAction(todo.case_id as number, 'snooze', '延后 7 天')}
+                        >
+                          延后
+                        </button>
+                        <button
+                          type="button"
+                          className="rounded border border-rose-300 px-1.5 py-0.5 text-xs text-rose-700 hover:bg-rose-50 disabled:opacity-40"
+                          disabled={actingCase === todo.case_id}
+                          onClick={() => void runCaseAction(todo.case_id as number, 'close', '关闭')}
+                        >
+                          关
+                        </button>
+                      </span>
+                    ) : null}
                   </li>
                 ))}
               </ul>
@@ -897,6 +1117,7 @@ export const WorkbenchPage: React.FC = () => {
                             >
                               {row.code}
                             </Link>
+                            {row.name ? <span className="ml-1">{row.name}</span> : null}
                           </td>
                           <td>{row.event_date ?? '—'}</td>
                           <td className="text-right">{pctRaw(row.ret5_pct)}</td>
@@ -924,7 +1145,8 @@ export const WorkbenchPage: React.FC = () => {
                     <ul className="mt-1 space-y-1 text-xs text-muted-foreground">
                       {(data.sections.research_observe?.waiting ?? []).slice(0, 5).map((item) => (
                         <li key={`${item.track_id}-${item.hypothesis_key}`}>
-                          <span className="text-foreground">{item.code}</span> 下次看 {item.due ?? '未设置'}
+                          <span className="text-foreground">{item.code}</span>
+                          {item.name ? <span className="ml-1">{item.name}</span> : null} 下次看 {item.due ?? '未设置'}
                           {item.invalidation ? ` · 失效条件：${item.invalidation}` : ''}
                         </li>
                       ))}
@@ -938,6 +1160,124 @@ export const WorkbenchPage: React.FC = () => {
                     只作参照，不参与判定（机构参与度见悬停）。
                   </p>
                 ) : null}
+              </>
+            )}
+          </Card>
+
+          <Card title="⑩ 今日触发扫描（超跌 / 横盘 / 走强）">
+            {data.sections.trigger_scan?.status !== 'ok' ? (
+              <p className="text-sm text-muted-foreground">
+                {data.sections.trigger_scan?.reason ?? '还没有触发扫描快照，运行 scripts/scan_triggers.py --write'}
+              </p>
+            ) : (
+              <>
+                <p className="text-xs text-muted-foreground">
+                  扫描日 {data.sections.trigger_scan?.as_of ?? '—'}
+                  {' · '}覆盖 {data.sections.trigger_scan?.scanned ?? 0} 只
+                  {data.sections.trigger_scan?.stale_skipped
+                    ? ` · 停牌/退市跳过 ${data.sections.trigger_scan?.stale_skipped} 只`
+                    : ''}
+                  {' · '}资金逆势接 {data.sections.trigger_scan?.counts?.flow_dip ?? 0}
+                  {' · '}急涨急跌止跌 {data.sections.trigger_scan?.counts?.crash_stall ?? 0}
+                  {' · '}深跌跌不动 {data.sections.trigger_scan?.counts?.slide_stall ?? 0}
+                  {(data.sections.trigger_scan?.extreme_counts?.slide_stall ?? 0) > 0
+                    ? `（极值 ${data.sections.trigger_scan?.extreme_counts?.slide_stall}）`
+                    : ''}
+                  {' · '}横盘 {data.sections.trigger_scan?.counts?.stall ?? 0}
+                  {' · '}走强 {data.sections.trigger_scan?.counts?.breakout ?? 0}
+                  {' · '}待确认 {data.sections.trigger_scan?.counts?.breakout_pending ?? 0}
+                </p>
+                {data.sections.trigger_scan?.stale ? (
+                  <p className="mt-1 text-xs text-amber-600">
+                    当天还没有新快照，上面是 {data.sections.trigger_scan?.as_of} 的结果（不是今日信号）
+                  </p>
+                ) : null}
+                <p className="mt-1 text-xs text-muted-foreground">
+                  走强次日复核：{data.sections.trigger_scan?.confirm?.status === 'ok'
+                    ? `候选 ${data.sections.trigger_scan?.confirm?.candidates ?? 0} 只 · 确认 ${data.sections.trigger_scan?.confirm?.counts?.confirmed ?? 0} 只 · 大单不足 ${data.sections.trigger_scan?.confirm?.counts?.no_big_order ?? 0} 只 · 已走弱 ${data.sections.trigger_scan?.confirm?.counts?.faded ?? 0} 只`
+                    : (data.sections.trigger_scan?.confirm?.reason ?? '当日未做走强确认')}
+                </p>
+                {(data.sections.trigger_scan?.confirm?.confirmed ?? []).length > 0 ? (
+                  <ul className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs">
+                    {(data.sections.trigger_scan?.confirm?.confirmed ?? []).map((item) => (
+                      <li key={`confirm-${item.code}`} className="text-emerald-700">
+                        <Link className="text-primary hover:underline" to={`/workbench/stock/${item.code}?as_of=${data.as_of}`}>
+                          {item.code}
+                        </Link>
+                        {item.name ? ` ${item.name}` : ''}
+                        {` 续强 ${pctRaw(item.chg_pct)} · 净买入 ${item.lhb_net_wan ?? '—'} 万`}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+                {(['breakout', 'breakout_pending', 'flow_dip', 'crash_stall', 'slide_stall', 'stall'] as const).map((name) => {
+                  const rows = data.sections.trigger_scan?.items?.[name] ?? [];
+                  if (rows.length === 0) return null;
+                  const label =
+                    name === 'breakout'
+                      ? '走强（大票/有业绩）'
+                      : name === 'breakout_pending'
+                        ? '走强待确认（次日须续强+大单）'
+                        : name === 'flow_dip'
+                          ? '资金逆势接（观察池：龙虎榜在买但还没企稳，等次日不破前低再做）'
+                          : name === 'crash_stall'
+                            ? '急涨急跌后止跌（10 日级超跌，次日博反弹）'
+                          : name === 'slide_stall'
+                            ? '跌太多后跌不动（3-5 日看反弹）'
+                            : '横盘跌不动';
+                  return (
+                    <div key={name} className="mt-3">
+                      <p className="text-xs font-medium">{label}</p>
+                      <div className="mt-1 max-h-60 overflow-y-auto">
+                        <ul className="flex flex-col gap-y-0.5 text-xs text-muted-foreground">
+                          {rows.slice(0, 100).map((item, index) => (
+                            <li key={`${name}-${item.code}`} className="flex items-baseline gap-2">
+                              <span className="w-6 shrink-0 text-right text-[10px] text-muted-foreground">
+                                {index + 1}
+                              </span>
+                              <Link
+                                className="text-primary hover:underline"
+                                to={`/workbench/stock/${item.code}?as_of=${data.as_of}`}
+                              >
+                                {item.code}
+                              </Link>
+                              {item.name ? (
+                                <span className="shrink-0 text-foreground">{item.name}</span>
+                              ) : null}
+                              <span className="shrink-0 text-[10px] text-muted-foreground">{item.board}</span>
+                              {name !== 'flow_dip' && item.cross === 'flow+oversold' ? (
+                                <span className="shrink-0 text-[10px] font-medium text-rose-600" title="同期龙虎榜净买/机构净买达标：超跌 × 资金 交叉">
+                                  ×资金
+                                </span>
+                              ) : null}
+                              {name === 'flow_dip'
+                                ? ` 起涨 +${item.run_up_pct ?? '—'}% → 跌 ${pctRaw(item.drop_pct)}（${item.drop_days ?? '—'} 日）· 榜净 ${item.lhb_net_wan ?? '—'} 万 · 机构 ${item.lhb_inst_wan ?? '—'} 万 · ${item.lhb_days ?? '—'} 次上榜 · 市值 ${item.nmc_yi ?? '—'} 亿`
+                                : null}
+                              {name === 'crash_stall'
+                                ? ` 起涨 +${item.run_up_pct ?? '—'}% → 峰后 ${pctRaw(item.drop_pct)}（${item.drop_days ?? '—'} 日）· 昨 ${pctRaw(item.stall_pct)} · 市值 ${item.nmc_yi ?? '—'} 亿 · 换手 ${item.turn20_pct ?? '—'}%`
+                                : null}
+                              {name === 'slide_stall'
+                                ? ` 40 日 ${pctRaw(item.drawdown_pct)} · 20 日 ${pctRaw(item.chg20_pct)} · 阴跌 ${item.up_days20 ?? '—'}/20 · 市值 ${item.nmc_yi ?? '—'} 亿 · 换手 ${item.turn20_pct ?? '—'}%${item.severity === 'extreme' ? ' · 极值' : ''}`
+                                : null}
+                              {name === 'stall' ? ` 振幅 ${pctRaw(item.range_pct)}` : null}
+                              {name === 'breakout' || name === 'breakout_pending'
+                                ? ` 量比 ${item.volume_ratio ?? '—'} / 涨 ${pctRaw(item.chg_pct)} / 均额 ${item.amt20_wan ?? '—'} 万`
+                                : null}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                      <p className="mt-1 text-[10px] text-muted-foreground">
+                        显示前 {Math.min(rows.length, 100)} / 共 {data.sections.trigger_scan?.counts?.[name] ?? rows.length} 只
+                      </p>
+                    </div>
+                  );
+                })}
+                {(data.sections.trigger_scan?.limitations ?? []).map((item) => (
+                  <p key={item} className="mt-2 text-xs text-muted-foreground">
+                    {item}
+                  </p>
+                ))}
               </>
             )}
           </Card>

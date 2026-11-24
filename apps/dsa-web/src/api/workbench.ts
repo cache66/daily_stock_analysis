@@ -312,6 +312,15 @@ export type WorkbenchNews = {
   sources?: Record<string, number>;
   failures?: string[];
   total?: number;
+  /** 采集器存的全量条数（过滤前） */
+  raw_total?: number;
+  /** 过滤噪音后实际返回的条数 */
+  shown?: number;
+  /** 各类别条数（含 noise） */
+  by_category?: Record<string, number>;
+  /** 被过滤器丢掉的条数（回购/增持/人事/会晤…） */
+  noise_dropped?: number;
+  quality_error?: string | null;
   items: Array<{
     source: string;
     source_label?: string;
@@ -320,6 +329,9 @@ export type WorkbenchNews = {
     url?: string;
     published_at?: string;
     published_date?: string;
+    category?: 'policy' | 'industry' | 'market' | 'company' | 'other' | 'noise';
+    why?: string | null;
+    stocks?: string[];
   }>;
 };
 
@@ -366,13 +378,30 @@ export type WorkbenchLhb = {
     reason?: string | null;
     net_buy?: number | null;
     change_pct?: number | null;
+    /** 主买席位（该股净买入最大的席位） */
+    main_seat?: string | null;
+    main_seat_samples?: number | null;
+    main_seat_win_rate?: number | null;
+    seat_count?: number;
+    seats?: Array<{ seat: string; net_buy?: number | null; samples?: number | null; win_rate?: number | null }>;
+  }>;
+  /** 席位视角：今天这个席位买了哪几只、净买入合计 */
+  seat_view?: Array<{
     seat: string;
-    seat_buy?: number | null;
-    samples: number;
+    samples?: number | null;
     win_rate?: number | null;
     mean_premium?: number | null;
-    score: number;
+    score?: number | null;
     institution?: boolean;
+    net_buy_total?: number;
+    stock_count?: number;
+    stocks: Array<{
+      code: string;
+      name?: string | null;
+      net_buy?: number | null;
+      change_pct?: number | null;
+      reason?: string | null;
+    }>;
   }>;
   limitations?: string[];
 };
@@ -387,6 +416,19 @@ export type WorkbenchLedgerRow = {
   ret3_win?: number | null;
   cold_ret3?: number | null;
   warm_ret3?: number | null;
+  /** 明细：具体哪几只、哪天进的、后来多少 */
+  details?: Array<{
+    code: string;
+    name?: string;
+    signal_date?: string | null;
+    entry_close?: number | null;
+    ret1?: number | null;
+    ret3?: number | null;
+    ret5?: number | null;
+    matured?: boolean;
+    quality?: string | null;
+  }>;
+  details_total?: number;
 };
 
 export type WorkbenchReviewLedger = {
@@ -409,6 +451,7 @@ export type WorkbenchReviewLedger = {
 
 export type WorkbenchResearchObserveRow = {
   code?: string | null;
+  name?: string | null;
   status?: string | null;
   event_date?: string | null;
   entry_date?: string | null;
@@ -447,10 +490,15 @@ export type WorkbenchResearchObserve = {
   waiting?: Array<{
     track_id: string;
     code: string;
+    name?: string;
     hypothesis_key: string;
     due?: string | null;
     event_ref?: string | null;
     invalidation?: string | null;
+    /** 案级字段（§8.6：一只股票一案） */
+    case_id?: number | null;
+    market?: string;
+    samples?: number;
   }>;
   limitation?: string;
   /** 已降频（周查）案总数 */
@@ -459,6 +507,8 @@ export type WorkbenchResearchObserve = {
   overdue_summary?: {
     cases?: number;
     oldest_due?: string | null;
+    /** pending（发现后还没确认要不要跟）单独计数，不计入逾期 */
+    pending_due?: number;
     methods?: number | null;
     note?: string;
   };
@@ -492,6 +542,7 @@ export type WorkbenchHome = {
     lhb?: WorkbenchLhb;
     review_ledger?: WorkbenchReviewLedger;
     research_observe?: WorkbenchResearchObserve;
+  trigger_scan?: WorkbenchTriggerScan;
     /** §5.1 步骤回执：失败/缺失会同时进 limitations */
     receipts?: {
       date?: string;
@@ -562,6 +613,13 @@ export type WorkbenchHome = {
       overdue_days?: number | null;
       overdue_count?: number;
       pinned?: boolean;
+      /** pending：发现后还没确认要不要跟，不算逾期 */
+      pending_decision?: boolean;
+      /** 案级字段（§8.6：一只股票一案） */
+      case_id?: number | null;
+      market?: string;
+      name?: string;
+      samples?: number;
     }>;
   };
   intersections: WorkbenchIntersection[];
@@ -618,6 +676,72 @@ export type WorkbenchCardSection = {
   data?: Record<string, unknown>;
 };
 
+export type WorkbenchTriggerScan = {
+  status: string;
+  reason?: string;
+  as_of?: string | null;
+  origin?: string;
+  /** 没有当日快照、退到最近一份时置 true（不当今日信号） */
+  stale?: boolean;
+  scanned?: number | null;
+  stale_skipped?: number | null;
+  severe_line_pct?: number | null;
+  counts?: Record<string, number>;
+  extreme_counts?: Record<string, number>;
+  /** 超跌两类过滤用的流通市值快照日期（null = 没有快照，两类整体跳过） */
+  market_cap_as_of?: string | null;
+  items?: Record<string, WorkbenchTriggerItem[]>;
+  confirm?: WorkbenchBreakoutConfirm;
+  limitations?: string[];
+};
+
+export type WorkbenchBreakoutConfirm = {
+  status: string;
+  reason?: string;
+  as_of?: string | null;
+  prev_scan_date?: string | null;
+  candidates?: number | null;
+  counts?: Record<string, number>;
+  confirmed?: Array<{ code: string; name?: string | null; chg_pct?: number; volume_ratio?: number | null; lhb_net_wan?: number }>;
+  limitations?: string[];
+};
+
+export type WorkbenchTriggerItem = {
+  code: string;
+  name?: string;
+  board: string;
+  close?: number | null;
+  trigger?: string;
+  severity?: string;
+  drawdown_pct?: number;
+  days_since_peak?: number;
+  /** crash_stall：起涨幅度 / 峰后跌幅 / 下跌天数 / 止跌日涨跌 / 规模与换手 */
+  run_up_pct?: number;
+  drop_pct?: number;
+  drop_days?: number;
+  peak_age_days?: number;
+  stall_pct?: number;
+  stall_body_pct?: number | null;
+  stall_amplitude_pct?: number;
+  nmc_yi?: number;
+  turn20_pct?: number;
+  /** slide_stall：20 日涨跌 / 20 日里上涨天数 */
+  chg20_pct?: number;
+  up_days20?: number;
+  /** 龙虎榜交叉：近 10 日榜单净买 / 机构专用净买 / 上榜次数，cross 非空表示「超跌 × 资金」 */
+  lhb_net_wan?: number;
+  lhb_inst_wan?: number;
+  lhb_days?: number;
+  lhb_last_date?: string | null;
+  cross?: string;
+  stall_days?: number;
+  range_pct?: number;
+  volume_ratio?: number;
+  chg_pct?: number;
+  quality?: string;
+  amt20_wan?: number | null;
+};
+
 export type WorkbenchTrack = {
   track_id: string;
   hypothesis_key: string;
@@ -661,6 +785,30 @@ export const workbenchApi = {
   async getHome(date?: string, refresh?: boolean): Promise<WorkbenchHome> {
     const { data } = await apiClient.get<WorkbenchHome>('/api/v1/workbench/home', {
       params: { ...(date ? { date } : {}), ...(refresh ? { refresh: true } : {}) },
+    });
+    return data;
+  },
+
+  async caseAction(
+    caseId: number,
+    action: 'track' | 'close' | 'snooze' | 'quiescent',
+    days = 7,
+    note?: string,
+  ): Promise<{ ok: boolean; action_id: string; applied: number; failures: string[] }> {
+    const { data } = await apiClient.post(`/api/v1/workbench/cases/${caseId}/action`, {
+      action,
+      days,
+      ...(note ? { note } : {}),
+    });
+    return data;
+  },
+
+  async caseUndo(
+    caseId: number,
+    actionId: string,
+  ): Promise<{ ok: boolean; reverted: number }> {
+    const { data } = await apiClient.post(`/api/v1/workbench/cases/${caseId}/undo`, {
+      action_id: actionId,
     });
     return data;
   },

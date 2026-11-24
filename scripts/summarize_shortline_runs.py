@@ -60,7 +60,8 @@ def _iter_shortline_run_dirs(runs_root: Path) -> list[Path]:
         seen.add(resolved)
         unique_candidates.append(path)
     unique_candidates.sort(
-        key=lambda path: (path / "run_summary.json").stat().st_mtime,
+        # mtime 相同的同一秒内写入（测试或批量回放）要用名字兜底，否则顺序取决于 iterdir，结果不稳定
+        key=lambda path: ((path / "run_summary.json").stat().st_mtime, path.name),
         reverse=True,
     )
     return unique_candidates

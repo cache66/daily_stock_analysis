@@ -24,6 +24,26 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 OUT_DIR = PROJECT_ROOT / "data" / "strategy_review" / "methods"
 
 
+LHB_DIR = PROJECT_ROOT / "data" / "strategy_review" / "lhb"
+
+# 方法声明的 requires 名 -> 当日产物路径（缺了就是「输入未就绪」，不是「今天没候选」）
+REQUIREMENT_RESOLVERS = {
+    "seat_stats": lambda as_of: LHB_DIR / f"seat_stats_{as_of.replace('-', '')}.json",
+}
+
+
+def _missing_requirements(method: Dict[str, Any], as_of: str) -> List[str]:
+    missing: List[str] = []
+    for name in method.get("requires") or []:
+        resolver = REQUIREMENT_RESOLVERS.get(name)
+        if resolver is None:
+            missing.append(f"{name}(未登记)")
+            continue
+        if not resolver(as_of).is_file():
+            missing.append(name)
+    return missing
+
+
 def _hypothesis_key(method_id: str, as_of: str) -> str:
     return f"signal:{method_id}:{as_of}"
 
@@ -113,6 +133,8 @@ def _create_tracks(method: Dict[str, Any], as_of: str, candidates: List[Dict[str
                 "invalid_rule": method.get("invalid_rule"),
             },
             event_ref=event_ref,
+            # 内容指纹：同报告期的转载/重复公告不重复建样本（§8.6.4）
+            event_text=str(item.get("why") or ""),
         )
         if was_created:
             try:
@@ -152,6 +174,50 @@ def run_methods(
 
     discovered_by_method: Dict[str, List[str]] = {}
     for method in methods:
+        missing = _missing_requirements(method, as_of)
+        if missing:
+            # 输入未就绪：不跑 discover、不建案，并在汇总里明确标出（不能显示成「今天没候选」）
+            reason = "依赖产物缺失：" + "、".join(missing)
+            index["limitations"].append(f"{method['name']} 本次未运行（{reason}）")
+            blocked_payload = {
+                "as_of": as_of,
+                "method": {"id": method["id"], "name": method["name"],
+                           "requires": method.get("requires") or []},
+                "status": "dependency_blocked",
+                "blocked_by": missing,
+                "count": 0,
+                "new_today": 0,
+                "tracking": len(_open_tracks(method["id"])),
+                "candidates": [],
+                "limitation": reason,
+            }
+            if not dry_run:
+                out = OUT_DIR / method["id"]
+                out.mkdir(parents=True, exist_ok=True)
+                (out / f"{as_of}.json").write_text(
+                    json.dumps(blocked_payload, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+            index["methods"].append(
+                {
+                    "id": method["id"],
+                    "name": method["name"],
+                    "enabled": bool(method.get("enabled")),
+                    "question": method.get("question"),
+                    "horizon": method.get("horizon"),
+                    "confirm_rule": method.get("confirm_rule"),
+                    "invalid_rule": method.get("invalid_rule"),
+                    "default_daily": bool((method.get("params") or {}).get("default_daily", True)),
+                    "status": "dependency_blocked",
+                    "blocked_by": missing,
+                    "count": 0,
+                    "new_today": 0,
+                    "tracking": blocked_payload["tracking"],
+                    "confirming": 0,
+                    "invalid": 0,
+                    "codes": [],
+                }
+            )
+            continue
         adapter = get_adapter(method["adapter"])
         candidates = adapter(as_of, method)
         discovered_by_method[method["id"]] = [c["code"] for c in candidates]
@@ -193,6 +259,8 @@ def run_methods(
                 "confirm_rule": method.get("confirm_rule"),
                 "invalid_rule": method.get("invalid_rule"),
                 "default_daily": bool((method.get("params") or {}).get("default_daily", True)),
+                "status": "ok",
+                "blocked_by": [],
                 "count": len(candidates),
                 "new_today": len(created),
                 "tracking": len(tracks),

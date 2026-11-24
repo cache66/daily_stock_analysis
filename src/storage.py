@@ -120,6 +120,12 @@ class StockDaily(Base):
     high = Column(Float)
     low = Column(Float)
     close = Column(Float)
+
+    # 前复权价格（可空）：库内混着不复权与各种前复权来源，跨票比较和降权日会有假跌。
+    # 由 ``scripts/backfill_adj_close.py`` 按 pct_chg 链式回推填，读层优先用它。
+    close_adj = Column(Float)
+    high_adj = Column(Float)
+    low_adj = Column(Float)
     
     # 成交数据
     volume = Column(Float)  # 成交量（股）
@@ -1516,10 +1522,38 @@ class ResearchTrack(Base):
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, index=True)
     # 事件库引用（可空）：稳定事件身份，用于跨日持续观察；旧案不回填
     event_ref = Column(String(160), index=True)
+    # 所属研究案（可空）：案 = 一只股票；见主方案 §8.6，旧样本迁移时回填
+    case_id = Column(Integer, index=True)
 
     __table_args__ = (
         UniqueConstraint("market", "code", "hypothesis_key", name="uix_research_tracks_identity"),
         Index("ix_research_tracks_status_review", "status", "next_review_at"),
+    )
+
+
+class ResearchCase(Base):
+    """研究案（一股一案，见主方案 §8.6）。
+
+    身份 = ``market + code``；长线/短线**不是**案的标签——同一只票的周期阶段会变
+    （锂电从长线变短线），"这次为什么看"记在样本（``ResearchTrack``）的触发上。
+    案只承载：当前状态、下次复核、以及重新入案到今天为止仍在跟踪的证据。
+    """
+
+    __tablename__ = "research_cases"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    market = Column(String(12), nullable=False, default="cn")
+    code = Column(String(10), nullable=False, index=True)
+    status = Column(String(16), nullable=False, default="tracking")  # tracking/quiescent/closed
+    primary_thesis = Column(Text)  # 当前主逻辑一句话（可空，仅备注）
+    next_review_at = Column(DateTime, index=True)
+    last_checked_at = Column(DateTime)
+    created_at = Column(DateTime, default=datetime.now, index=True)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, index=True)
+
+    __table_args__ = (
+        UniqueConstraint("market", "code", name="uix_research_cases_identity"),
+        Index("ix_research_cases_status_review", "status", "next_review_at"),
     )
 
 
@@ -1626,7 +1660,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             self._ensure_llm_usage_telemetry_columns()
             self._ensure_decision_signal_profile_schema()
             self._ensure_research_track_event_ref()
+            self._ensure_research_case_schema()
             self._ensure_stock_daily_canonical_id()
+            self._ensure_stock_daily_adj_close()
             self._ensure_intelligence_item_scope_values()
             self._ensure_schema_migration_record()
             self._ensure_intelligence_items_unique_index()
@@ -1892,9 +1928,67 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             stats["skipped_existing_profile_count"],
         )
 
+    def _ensure_research_case_schema(self) -> None:
+        """Self-healing：`research_cases` 由 create_all 建；这里给旧库补 `case_id` 列。
+
+        与 `_ensure_research_track_event_ref` 同一模式：只加可空列 + 索引，不回填。
+        回填由 `scripts/backfill_research_cases.py` 单独执行（可 dry-run / 可回滚）。
+        """
+
+        if not self._is_sqlite_engine:
+            return
+        inspector = inspect(self._engine)
+        if not inspector.has_table(ResearchTrack.__tablename__):
+            return
+        existing = {
+            column["name"] for column in inspector.get_columns(ResearchTrack.__tablename__)
+        }
+        if "case_id" not in existing:
+            with self._engine.begin() as connection:
+                connection.exec_driver_sql(
+                    f"ALTER TABLE {ResearchTrack.__tablename__} ADD COLUMN case_id INTEGER"
+                )
+        with self._engine.begin() as connection:
+            connection.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_research_tracks_case_id "
+                f"ON {ResearchTrack.__tablename__} (case_id)"
+            )
+
+    def _ensure_stock_daily_adj_close(self) -> None:
+        """自愈迁移：给 ``stock_daily`` 加前复权列（``close_adj``/``high_adj``/``low_adj``）。
+
+        背景：库内同时存在不复权（tushare 原始价）与前复权（akshare/baostock）来源，
+        除权日会出现假跌。这里只加可空列，具体数值由 ``scripts/backfill_adj_close.py``
+        按 pct_chg 链式回推写入；读层优先用 ``close_adj``，缺失时退回 ``close``。
+        """
+        if not self._is_sqlite_engine:
+            return
+        inspector = inspect(self._engine)
+        if not inspector.has_table(StockDaily.__tablename__):
+            return
+        try:
+            existing = {
+                column["name"]
+                for column in inspector.get_columns(StockDaily.__tablename__)
+            }
+        except Exception as exc:  # noqa: BLE001 - inspect 失败时不冒险改表
+            logger.error("[StockDaily] inspect adj columns failed: %s", exc)
+            raise
+
+        for name in ("close_adj", "high_adj", "low_adj"):
+            if name in existing:
+                continue
+            try:
+                with self._engine.begin() as connection:
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE {StockDaily.__tablename__} ADD COLUMN {name} FLOAT"
+                    )
+            except OperationalError as exc:
+                if not self._is_sqlite_duplicate_column_error(exc, name):
+                    raise
+
     def _ensure_stock_daily_canonical_id(self) -> None:
         """Self-healing migration: add + backfill the ``canonical_id`` column.
-
         Expand-Contract PR2 (issue #2207). Mirrors the
         ``_ensure_decision_signal_profile_schema`` 6-step pattern:
 

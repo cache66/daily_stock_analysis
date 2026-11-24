@@ -207,6 +207,60 @@ def build_market_event_ref(*, market: str, code: Any, kind: str, event_date: Any
     )
 
 
+# 业绩类事件的分阶段口径：同一报告期的「预告 → 快报 → 正式报告」是一条线，
+# 不是三个独立事件（用户口径：业绩要分预告和正式，但不能因此重复建案）。
+EARNINGS_STAGES: Dict[str, str] = {
+    "forecast": "forecast",
+    "performance_forecast": "forecast",
+    "quick_report": "quick",
+    "express": "quick",
+    "report": "report",
+    "annual_report": "report",
+}
+
+_REF_PREFIX = "ev2"
+_GROUP_PREFIX = "ev2g"
+
+
+def event_stage(kind: Any) -> Optional[str]:
+    """事件阶段：forecast/quick/report；非业绩事件返回 None。"""
+    return EARNINGS_STAGES.get(str(kind or "").strip().lower())
+
+
+def parse_event_ref(ref: Any) -> Optional[Dict[str, Optional[str]]]:
+    """把 ``ev2:{market}:{code}:{report}:{kind}:{announce}`` 拆回字段；不合格式返回 None。"""
+    parts = str(ref or "").split(":")
+    if len(parts) != 6 or parts[0] != _REF_PREFIX:
+        return None
+    return {
+        "market": parts[1] or None,
+        "code": parts[2] or None,
+        "report_date": None if parts[3] == "unknown_report" else parts[3],
+        "kind": None if parts[4] == "unknown_kind" else parts[4],
+        "announcement_date": None if parts[5] == "unknown_announce" else parts[5],
+    }
+
+
+def build_event_group_ref(*, market: Any, code: Any, report_date: Any) -> str:
+    """业绩事件阶段分组的引用：``ev2g:{market}:{code}:{report_date}``。"""
+    return "{prefix}:{market}:{code}:{report}".format(
+        prefix=_GROUP_PREFIX,
+        market=str(market or "").strip().lower() or "unknown",
+        code=normalize_code(code) or "unknown",
+        report=normalize_date(report_date) or "unknown_report",
+    )
+
+
+def event_group_ref(ref: Any) -> Optional[str]:
+    """从 ``ev2`` 引用得到阶段分组；市场事件（无报告期/非业绩类型）返回 None。"""
+    parsed = parse_event_ref(ref)
+    if not parsed or not parsed.get("report_date"):
+        return None
+    if not event_stage(parsed.get("kind")):
+        return None
+    return build_event_group_ref(market=parsed["market"], code=parsed["code"], report_date=parsed["report_date"])
+
+
 @dataclass(frozen=True)
 class EventComparison:
     verdict: str

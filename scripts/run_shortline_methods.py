@@ -47,6 +47,11 @@ def main(argv=None) -> int:
 
     print(f"[shortline] as_of={as_of} 方法数={len(index['methods'])}（{'dry-run' if args.dry_run else '已写入'}）")
     for item in index["methods"]:
+        if item.get("status") == "dependency_blocked":
+            # 输入未就绪 ≠ 今天没候选，必须显式区分
+            blocked = "、".join(item.get("blocked_by") or [])
+            print(f"  {item['name']:<16} 未运行（依赖缺失：{blocked}）")
+            continue
         print(f"  {item['name']:<16} 发现={item['count']:<3} 新建={item['new_today']:<3} "
               f"跟踪={item['tracking']:<3} 确认={item['confirming']:<3} 失效={item['invalid']:<3} "
               f"{'默认每日' if item['default_daily'] else '仅归集'}")

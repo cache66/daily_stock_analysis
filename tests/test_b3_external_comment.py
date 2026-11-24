@@ -167,8 +167,8 @@ def test_observe_rows_carry_attention_without_touching_state(
         encoding="utf-8",
     )
     monkeypatch.setattr(wb, "OBSERVE_DIR", observe_dir)
-    monkeypatch.setattr(wb, "_waiting_tracks", lambda as_of, limit=10: [])
-    monkeypatch.setattr(wb, "_quiescent_total", lambda: 0)
+    monkeypatch.setattr(wb, "_waiting_tracks", lambda as_of, limit=10, cases=None: [])
+    monkeypatch.setattr(wb, "_quiescent_total", lambda cases=None: 0)
 
     section = wb._research_observe("2026-11-20")
     row = section["rows"][0]

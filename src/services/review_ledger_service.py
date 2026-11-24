@@ -65,6 +65,7 @@ def build_ledger(
     *,
     window: int = DEFAULT_WINDOW,
     db_path: Path = DEFAULT_DB,
+    detail_limit: int = 30,
 ) -> Dict[str, Any]:
     dates = _trading_dates(db_path, as_of, window)
     keep = set(dates)
@@ -81,7 +82,7 @@ def build_ledger(
             verdicts[day] = ""
 
     def _group(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        return _aggregate(items, breadth, verdicts)
+        return _aggregate(items, breadth, verdicts, detail_limit=detail_limit)
 
     rows = _group(samples)
     replay_rows = [row for row in _group(replay_samples) if row["family"] == "lhb"]
@@ -110,6 +111,8 @@ def _aggregate(
     samples: List[Dict[str, Any]],
     breadth: Dict[str, Dict[str, Any]],
     verdicts: Optional[Dict[str, str]] = None,
+    *,
+    detail_limit: int = 30,
 ) -> List[Dict[str, Any]]:
     bucket_of = bucket_signal_map()
     by_source: Dict[str, Dict[str, Any]] = {}
@@ -141,6 +144,12 @@ def _aggregate(
             return [float(s[field]) for s in group if s.get(field) is not None]
 
         r3_all = _collect(item["samples"], "ret3")
+        # 明细：只给具体是哪一只、哪一天进的、后来多少，界面才能点进去看
+        detail_source = sorted(
+            (sample for sample in item["samples"] if sample.get("code")),
+            key=lambda sample: (str(sample.get("signal_date") or ""), str(sample.get("code") or "")),
+            reverse=True,
+        )[: max(0, detail_limit)]
         rows.append(
             {
                 "source": source,
@@ -156,6 +165,20 @@ def _aggregate(
                 "warm_ret3": _stat(_collect(item["warm"], "ret3")),
                 "flushing_ret3": _stat(_collect(item["flushing"], "ret3")),
                 "other_ret3": _stat(_collect(item["other"], "ret3")),
+                "details": [
+                    {
+                        "code": sample.get("code"),
+                        "signal_date": sample.get("signal_date"),
+                        "entry_close": sample.get("entry_close"),
+                        "ret1": sample.get("ret1"),
+                        "ret3": sample.get("ret3"),
+                        "ret5": sample.get("ret5"),
+                        "matured": sample.get("ret3") is not None,
+                        "quality": sample.get("quality"),
+                        "sample_kind": sample.get("sample_kind"),
+                    }
+                    for sample in detail_source
+                ],
             }
         )
     rows.sort(key=lambda r: (-r["n"], r["source"]))

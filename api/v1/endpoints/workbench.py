@@ -12,11 +12,11 @@ from __future__ import annotations
 import json
 import logging
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Body, HTTPException, Query
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +25,7 @@ router = APIRouter()
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 METHODS_DIR = PROJECT_ROOT / "data" / "strategy_review" / "methods"
 OBSERVE_DIR = PROJECT_ROOT / "data" / "strategy_review" / "observe"
+TRIGGERS_DIR = PROJECT_ROOT / "data" / "cache" / "triggers"
 RECEIPTS_DIR = PROJECT_ROOT / "data" / "cache" / "workbench" / "receipts"
 # §5.1 覆盖：这些步骤每轮都该有回执（缺了要显式说缺）
 EXPECTED_STEPS = (
@@ -35,6 +36,8 @@ EXPECTED_STEPS = (
     "methods",
     "observe_tracks",
     "review_sweep",
+    "scan_triggers",
+    "confirm_breakout",
     "stats",
     "board",
     "home",
@@ -93,6 +96,32 @@ def _latest_trade_date(as_of: Optional[str] = None) -> str:
     if not value:
         raise HTTPException(status_code=404, detail="stock_daily 无数据")
     return str(value)[:10]
+
+
+def _has_review_artifacts(day: str) -> bool:
+    """当天是否有复盘产物（回执或快讯）：判断「值不值得当默认视图」。"""
+    compact = day.replace("-", "")
+    if (RECEIPTS_DIR / compact).is_dir():
+        return True
+    return (PROJECT_ROOT / "data" / "cache" / "market_news" / f"news_{compact}.json").is_file()
+
+
+def _fallback_review_date(day: str, max_back: int = 5) -> str:
+    """默认视图用最近一个有产物的交易日。
+
+    当天行情已经同步、但复盘步骤还没跑（新闻/龙虎榜/账本都是空的）时，
+    停在「只有行情没有产物」的日期等于给一屏空卡片，所以往前找几天。
+    """
+    current = day
+    for _ in range(max(1, max_back)):
+        if _has_review_artifacts(current):
+            return current
+        moment = date.fromisoformat(current) - timedelta(days=1)
+        previous = _latest_trade_date(moment.isoformat())
+        if not previous or previous == current:
+            break
+        current = previous
+    return day
 
 
 def _data_coverage(date_str: str) -> Dict[str, Any]:
@@ -181,7 +210,7 @@ def _methods_index(as_of: str) -> Dict[str, Any]:
 
 
 def _overdue_counts() -> Dict[int, int]:
-    """每个案已记的逾期次数（``research_track_events.event_type='overdue'``）。"""
+    """每个样本**本轮**已记的逾期次数（复核之后重新计数，与 ``mark_overdue`` 同口径）。"""
     from src.storage import DatabaseManager
     from sqlalchemy import text
 
@@ -189,8 +218,13 @@ def _overdue_counts() -> Dict[int, int]:
     with db.session_scope() as session:
         rows = session.execute(
             text(
-                "select track_pk, count(*) from research_track_events "
-                "where event_type = 'overdue' group by track_pk"
+                "select e.track_pk, count(*) from research_track_events e "
+                "where e.event_type = 'overdue' and e.created_at is not null "
+                "  and e.created_at > coalesce(("
+                "        select max(r.created_at) from research_track_events r "
+                "        where r.track_pk = e.track_pk and r.event_type = 'review' and r.created_at is not null"
+                "      ), '1970-01-01')"
+                "group by e.track_pk"
             )
         ).fetchall()
     return {int(row[0]): int(row[1]) for row in rows}
@@ -205,33 +239,116 @@ def _days_between(due: Optional[str], as_of: str) -> Optional[int]:
         return None
 
 
-def _todos(as_of: str, limit: int = 20, pinned_limit: int = 5) -> List[Dict[str, Any]]:
-    """到期复核清单：逾期越久越靠前；已降频（quiescent）案只在其周查到期时出现，且限量置顶。"""
-    from src.services.research_tracking_service import ResearchTrackingService
+# 案的状态取名下最活跃样本：越靠前越活跃
+_CASE_STATUS_PRIORITY = ("tracking", "pending", "quiescent", "closed", "invalid")
 
-    service = ResearchTrackingService()
-    overdue_counts = _overdue_counts()
+
+def _as_datetime(value: Any) -> Optional[datetime]:
+    """原始 SQL 取回的时间列可能是字符串，统一成 datetime（解析不了按无时间处理）。"""
+    if value is None or isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    return None
+
+
+def _aggregate_cases(
+    as_of: str, rows: List[Any], overdue_counts: Dict[int, int]
+) -> List[Dict[str, Any]]:
+    """把样本按「一只股票一案」聚合（§8.6：跟踪对象就是股票）。
+
+    状态取名下最活跃样本，复核日取最早未到期（全部过期则取最晚一个），
+    逾期次数按名下样本的 overdue 事件求和。`research_cases` 只作身份，缺失也不影响。
+    """
+    groups: Dict[tuple, List[Any]] = {}
+    for row in rows:
+        groups.setdefault((row[2] or "cn", row[3]), []).append(row)
+
+    cases: List[Dict[str, Any]] = []
+    for (market, code), items in groups.items():
+        statuses = [item[5] for item in items]
+        status = next((name for name in _CASE_STATUS_PRIORITY if name in statuses), "closed")
+        # 复核日只取名下**仍在跟踪**的样本：已关闭/失效样本的旧日期不能把案拖成逾期
+        active_dues = [
+            _as_datetime(item[6])
+            for item in items
+            if item[5] in ("tracking", "pending", "quiescent") and item[6]
+        ]
+        active_dues = [moment for moment in active_dues if moment]
+        due_at = min(active_dues) if active_dues else None
+        due = due_at.date().isoformat() if due_at else None
+
+        def _checked_at(item: Any) -> float:
+            moment = _as_datetime(item[7])
+            return moment.timestamp() if moment else 0.0
+
+        latest = max(items, key=lambda item: (_checked_at(item), item[0]))
+        try:
+            from src.services.stock_name_index import name_of
+
+            stock_name = name_of(code)
+        except Exception:  # noqa: BLE001 - 名称缺失不影响统计
+            stock_name = ""
+        cases.append(
+            {
+                "case_id": next((item[9] for item in items if item[9]), None),
+                "market": market,
+                "code": code,
+                "name": stock_name,
+                "samples": len(items),
+                "track_id": latest[1],
+                "hypothesis_key": latest[8],
+                "invalidation": latest[4],
+                "status": status,
+                "due": due,
+                "overdue_days": _days_between(due, as_of),
+                "overdue_count": sum(overdue_counts.get(item[0], 0) for item in items),
+            }
+        )
+    return cases
+
+
+def _case_snapshot(as_of: str) -> List[Dict[str, Any]]:
+    """一次取全量样本再聚合，避免 ``list_tracks(limit=...)`` 把最新建的案截断。"""
+    from src.storage import DatabaseManager
+    from sqlalchemy import text
+
+    db = DatabaseManager.get_instance()
+    with db.session_scope() as session:
+        rows = session.execute(
+            text(
+                "select id, track_id, market, code, invalidation, status, next_review_at, "
+                "       last_checked_at, hypothesis_key, case_id from research_tracks"
+            )
+        ).fetchall()
+    return _aggregate_cases(as_of, rows, _overdue_counts())
+
+
+def _todos(
+    as_of: str, limit: int = 20, pinned_limit: int = 5, cases: Optional[List[Dict[str, Any]]] = None
+) -> List[Dict[str, Any]]:
+    """到期复核清单（按案）：逾期越久越靠前；已降频案只在其周查到期时出现，且限量置顶。"""
     pinned: List[Dict[str, Any]] = []
     normal: List[Dict[str, Any]] = []
-    for track in service.repo.list_tracks(limit=2000):
-        if track.status not in ("tracking", "pending", "quiescent"):
+    for case in cases if cases is not None else _case_snapshot(as_of):
+        if case["status"] not in ("tracking", "pending", "quiescent"):
             continue
-        due = track.next_review_at.date().isoformat() if track.next_review_at else None
-        is_pinned = track.status == "quiescent"
+        due = case["due"]
         if due and due > as_of:
             continue
-        item = {
-            "type": "review_due",
-            "track_id": track.track_id,
-            "code": track.code,
-            "hypothesis_key": track.hypothesis_key,
-            "due": due,
-            "status": track.status,
-            "invalidation": track.invalidation,
-            "overdue_days": _days_between(due, as_of),
-            "overdue_count": overdue_counts.get(track.id, 0),
-            "pinned": is_pinned,
-        }
+        is_pinned = case["status"] == "quiescent"
+        item = dict(case)
+        item.update(
+            {
+                "type": "review_due",
+                "pinned": is_pinned,
+                # pending = 发现后还没确认要不要跟，列表里要说清楚，不能标成逾期
+                "pending_decision": case["status"] == "pending",
+            }
+        )
         (pinned if is_pinned else normal).append(item)
 
     pinned.sort(key=lambda item: (-(item["overdue_days"] or 0), item["code"]))
@@ -310,31 +427,35 @@ def _method_reviews(as_of: str) -> Dict[str, Any]:
     }
 
 
-def _overdue_summary(as_of: str) -> Dict[str, Any]:
+def _overdue_summary(
+    as_of: str, cases: Optional[List[Dict[str, Any]]] = None
+) -> Dict[str, Any]:
     """到期未复核的聚合口径（§6.2 要求：报逾期案数与最老到期日）。
 
-    方法级复核日目前没有登记入口，所以 `methods` 固定为 None 并在 note 里说明，
-    不把「没登记」伪装成「0 个方法逾期」。
+    按案统计（一只股票一案），不把同股多日样本重复计数；方法级按注册表 ``review_due``，
+    未登记的方法单列 ``unregistered``，不把「没登记」伪装成「0 个方法逾期」。
     """
-    from src.storage import DatabaseManager
-    from sqlalchemy import text
-
-    db = DatabaseManager.get_instance()
-    with db.session_scope() as session:
-        row = session.execute(
-            text(
-                "select count(*), min(date(next_review_at)) from research_tracks "
-                "where status in ('tracking', 'pending', 'quiescent') "
-                "  and next_review_at is not null and date(next_review_at) <= :as_of"
-            ),
-            {"as_of": as_of},
-        ).fetchone()
-    cases = int(row[0] or 0) if row else 0
-    oldest = str(row[1])[:10] if row and row[1] else None
+    snapshot = cases if cases is not None else _case_snapshot(as_of)
+    # 逾期只算「已承诺在跟」的案：pending 是发现后还没确认要不要跟的存量，单列不混进逾期
+    overdue = [
+        case
+        for case in snapshot
+        if case["status"] in ("tracking", "quiescent")
+        and case["due"]
+        and case["due"] <= as_of
+    ]
+    pending_due = [
+        case
+        for case in snapshot
+        if case["status"] == "pending" and case["due"] and case["due"] <= as_of
+    ]
+    case_count = len(overdue)
+    oldest = min((case["due"] for case in overdue), default=None)
     method_reviews = _method_reviews(as_of)
     return {
-        "cases": cases,
+        "cases": case_count,
         "oldest_due": oldest,
+        "pending_due": len(pending_due),
         "methods": method_reviews["overdue"],
         "method_detail": method_reviews,
         "note": (
@@ -371,17 +492,13 @@ def _external_comment(as_of: str, codes: List[str]) -> Dict[str, Any]:
         }
 
 
-def _quiescent_total() -> int:
-    """已降频（周查）的案总数：不进待办，但在卡片上要能看见规模。"""
-    from src.storage import DatabaseManager
-    from sqlalchemy import text
+def _quiescent_total(cases: Optional[List[Dict[str, Any]]] = None) -> int:
+    """已降频（周查）的案总数：不进待办，但在卡片上要能看见规模。
 
-    db = DatabaseManager.get_instance()
-    with db.session_scope() as session:
-        value = session.execute(
-            text("select count(*) from research_tracks where status = 'quiescent'")
-        ).scalar()
-    return int(value or 0)
+    按案统计：一只股票一案，同股多条降到 quiescent 的样本只算一次。
+    """
+    snapshot = cases if cases is not None else _case_snapshot(date.today().isoformat())
+    return sum(1 for case in snapshot if case["status"] == "quiescent")
 
 
 def _obs_metric(obs: Dict[str, Any], key: str) -> Optional[float]:
@@ -428,37 +545,21 @@ def _observe_dates(upto: str) -> List[str]:
     return sorted(dates)
 
 
-def _waiting_tracks(as_of: str, limit: int = 10) -> List[Dict[str, Any]]:
+def _waiting_tracks(
+    as_of: str, limit: int = 10, cases: Optional[List[Dict[str, Any]]] = None
+) -> List[Dict[str, Any]]:
     """等待条件：还没到复核日的研究案（附失效条件，方便判断在等什么）。
 
-    直接按 ``next_review_at`` 查询，避免 ``list_tracks(limit=...)`` 截断把最新建的案漏掉。
+    按案聚合（一只股票一案），避免同股多条样本在列表里重复占位。
     """
-    from src.storage import DatabaseManager
-    from sqlalchemy import text
-
-    db = DatabaseManager.get_instance()
-    with db.session_scope() as session:
-        rows = session.execute(
-            text(
-                "select track_id, code, hypothesis_key, date(next_review_at), event_ref, invalidation "
-                "from research_tracks "
-                "where status in ('tracking', 'pending') and next_review_at is not null "
-                "  and date(next_review_at) > :as_of "
-                "order by next_review_at asc limit :limit"
-            ),
-            {"as_of": as_of, "limit": max(1, limit)},
-        ).fetchall()
-    return [
-        {
-            "track_id": row[0],
-            "code": row[1],
-            "hypothesis_key": row[2],
-            "due": str(row[3])[:10] if row[3] else None,
-            "event_ref": row[4],
-            "invalidation": row[5],
-        }
-        for row in rows
+    snapshot = cases if cases is not None else _case_snapshot(as_of)
+    waiting = [
+        case
+        for case in snapshot
+        if case["status"] in ("tracking", "pending") and case["due"] and case["due"] > as_of
     ]
+    waiting.sort(key=lambda case: (case["due"], case["code"]))
+    return waiting[: max(1, limit)]
 
 
 def _research_observe(as_of: str, limit: int = 20) -> Dict[str, Any]:
@@ -469,6 +570,7 @@ def _research_observe(as_of: str, limit: int = 20) -> Dict[str, Any]:
     观察只覆盖带 ``event_ref`` 的案；行情缺口样本不出收益但保留记录。
     """
     dates = _observe_dates(as_of)
+    cases = _case_snapshot(as_of)
     if not dates:
         return {
             "status": "pending",
@@ -478,9 +580,9 @@ def _research_observe(as_of: str, limit: int = 20) -> Dict[str, Any]:
             "matured": 0,
             "changed": 0,
             "rows": [],
-            "waiting": _waiting_tracks(as_of),
-            "quiescent_total": _quiescent_total(),
-            "overdue_summary": _overdue_summary(as_of),
+            "waiting": _waiting_tracks(as_of, cases=cases),
+            "quiescent_total": _quiescent_total(cases),
+            "overdue_summary": _overdue_summary(as_of, cases=cases),
             "external_comment": _external_comment(as_of, []),
             "limitation": "观察只覆盖带 event_ref 的研究案",
         }
@@ -525,6 +627,13 @@ def _research_observe(as_of: str, limit: int = 20) -> Dict[str, Any]:
     rows.sort(key=lambda row: (row.get("event_date") or "", row.get("code") or ""), reverse=True)
     rows.sort(key=lambda row: 0 if row.get("pinned") else 1)
 
+    try:
+        from src.services.stock_name_index import attach_names
+
+        attach_names(rows)
+    except Exception:  # noqa: BLE001 - 名称缺失不影响观察卡
+        pass
+
     external = _external_comment(as_of, [str(row.get("code") or "") for row in rows])
     by_code = external.get("by_code") or {}
     for row in rows:
@@ -544,9 +653,9 @@ def _research_observe(as_of: str, limit: int = 20) -> Dict[str, Any]:
         "changed": sum(1 for row in rows if _is_changed(row)),
         "total": len(rows),
         "rows": rows[:limit],
-        "waiting": _waiting_tracks(as_of),
-        "quiescent_total": _quiescent_total(),
-        "overdue_summary": _overdue_summary(as_of),
+        "waiting": _waiting_tracks(as_of, cases=cases),
+        "quiescent_total": _quiescent_total(cases),
+        "overdue_summary": _overdue_summary(as_of, cases=cases),
         "external_comment": external,
         "limitation": (
             "观察只覆盖带 event_ref 的研究案；event_date 优先公告日，无公告日时用报告期末"
@@ -567,8 +676,119 @@ def workbench_home(
     return _build_home(date_str, refresh=refresh)
 
 
+def _invalidate_home_cache() -> None:
+    """动作改动了案状态：清掉进程内与磁盘缓存，下次请求重新计算。"""
+    _HOME_MEMO.clear()
+    try:
+        for path in HOME_CACHE_DIR.glob("home_*.json"):
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _case_tracks(case_id: int) -> List[Any]:
+    """案名下仍在跟踪的样本（pending/tracking/quiescent）。"""
+    from src.storage import DatabaseManager
+    from sqlalchemy import text
+
+    db = DatabaseManager.get_instance()
+    with db.session_scope() as session:
+        rows = session.execute(
+            text(
+                "select track_id from research_tracks "
+                "where case_id = :case_id and status in ('pending', 'tracking', 'quiescent') "
+                "order by id"
+            ),
+            {"case_id": int(case_id)},
+        ).fetchall()
+    return [str(row[0]) for row in rows]
+
+
+CASE_ACTIONS = {"track": "continue", "close": "close", "snooze": "extend", "quiescent": "quiescent"}
+
+
+@router.post("/cases/{case_id}/action")
+def case_action(case_id: int, payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    """对「案」执行人工动作：确认跟 / 关闭 / 延后 / 降频。
+
+    一次动作对名下所有仍在跟踪的样本生效，返回 ``action_id`` 供撤销使用。
+    """
+    import uuid
+
+    from src.services.research_tracking_service import ResearchTrackingService
+
+    action = str(payload.get("action") or "").strip()
+    if action not in CASE_ACTIONS:
+        raise HTTPException(status_code=400, detail=f"action 必须是 {sorted(CASE_ACTIONS)}")
+    days = int(payload.get("days") or 7)
+    note = str(payload.get("note") or "").strip()
+    if action == "close" and not note:
+        note = "首页人工关闭"
+    track_ids = _case_tracks(case_id)
+    if not track_ids:
+        raise HTTPException(status_code=404, detail="该案没有可处置的跟踪样本")
+
+    action_id = uuid.uuid4().hex[:12]
+    next_review = datetime.combine(date.today() + timedelta(days=max(1, days)), datetime.min.time())
+    service = ResearchTrackingService()
+    applied: List[str] = []
+    failures: List[str] = []
+    for track_id in track_ids:
+        try:
+            service.record_review(
+                track_id,
+                decision=CASE_ACTIONS[action],
+                note=note,
+                next_review_at=next_review,
+                action_id=action_id,
+            )
+            applied.append(track_id)
+        except Exception as exc:  # noqa: BLE001 - 单条失败不拖垮整批
+            failures.append(f"{track_id}: {type(exc).__name__}")
+    _invalidate_home_cache()
+    return {
+        "ok": bool(applied),
+        "case_id": case_id,
+        "action": action,
+        "action_id": action_id,
+        "applied": len(applied),
+        "failures": failures,
+        "next_review_at": next_review.date().isoformat(),
+    }
+
+
+@router.post("/cases/{case_id}/undo")
+def case_undo(case_id: int, payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    """撤销一次人工动作（按 action_id 找回改动前状态）。"""
+    from src.services.research_tracking_service import ResearchTrackingService
+
+    action_id = str(payload.get("action_id") or "").strip()
+    if not action_id:
+        raise HTTPException(status_code=400, detail="缺 action_id")
+    track_ids = _case_tracks(case_id)
+    service = ResearchTrackingService()
+    reverted: List[str] = []
+    for track_id in track_ids:
+        try:
+            if service.revert_action(track_id, action_id) is not None:
+                reverted.append(track_id)
+        except Exception:  # noqa: BLE001 - 撤销失败保留原状，不抛给前端
+            continue
+    _invalidate_home_cache()
+    return {"ok": bool(reverted), "case_id": case_id, "action_id": action_id, "reverted": len(reverted)}
+
+
 def _build_home(date_str: Optional[str] = None, *, refresh: bool = False) -> Dict[str, Any]:
     review_date = _latest_trade_date(date_str)
+    fallback_note = None
+    if date_str is None:
+        resolved = _fallback_review_date(review_date)
+        if resolved != review_date:
+            fallback_note = (
+                f"{review_date} 行情已同步但复盘产物还没生成，默认按最近一个有产物的交易日 {resolved} 展示；"
+                f"要看 {review_date} 可在日期框里手动选"
+            )
+            review_date = resolved
     as_of = _complete_trade_date(review_date)
     key = f"{as_of}|{review_date}"
     if not refresh:
@@ -581,6 +801,8 @@ def _build_home(date_str: Optional[str] = None, *, refresh: bool = False) -> Dic
     market = _market_snapshot(as_of, review)
     coverage = _data_coverage(review_date)
     staleness: List[str] = []
+    if fallback_note:
+        staleness.append(fallback_note)
     for gap in (coverage.get("gaps") or []):
         staleness.append(
             f"{gap['date']} 日线仅 {gap['rows']} 行（完整阈值 {coverage['min_rows']}），"
@@ -624,6 +846,7 @@ def _build_home(date_str: Optional[str] = None, *, refresh: bool = False) -> Dic
             "shortline": index.get("methods") or [],
             "longterm_changes": _longterm_changes(as_of),
             "research_observe": _research_observe(as_of),
+            "trigger_scan": _trigger_scan(as_of),
             "receipts": receipts,
             "todos": _todos(as_of),
         },
@@ -634,8 +857,91 @@ def _build_home(date_str: Optional[str] = None, *, refresh: bool = False) -> Dic
     return {**payload, "cached": False, "cache_ttl_seconds": 0}
 
 
-def _market_news(review_date: str, limit: int = 20) -> Dict[str, Any]:
-    """当日财经快讯（``scripts/fetch_market_news.py`` 的产物），缺失时明确标 pending。"""
+def _trigger_scan(as_of: str, limit: int = 100) -> Dict[str, Any]:
+    """每日全量触发扫描（``scripts/scan_triggers.py`` 的产物）。
+
+    只读快照：没有当日快照时退到最近一份并标 ``stale``，不把旧信号当今日信号。
+    这里只展示「今天有哪几只值得看」，建案与否由人决定。
+    """
+    path = TRIGGERS_DIR / f"scan_{as_of.replace('-', '')}.json"
+    stale = False
+    if not path.is_file():
+        # 只回退到「不晚于请求日」的最近快照：历史页面绝不能读到未来结果
+        compact = as_of.replace("-", "")
+        candidates = sorted(
+            item
+            for item in TRIGGERS_DIR.glob("scan_*.json")
+            if item.stem.replace("scan_", "") <= compact
+        )
+        if not candidates:
+            return {
+                "status": "pending",
+                "reason": "尚无触发扫描快照（运行 scripts/scan_triggers.py --write）",
+                "counts": {},
+                "items": {},
+            }
+        path = candidates[-1]
+        stale = True
+    payload = _load_json(path) or {}
+    if not payload:
+        return {
+            "status": "pending",
+            "reason": f"扫描快照不可读：{path.name}",
+            "counts": {},
+            "items": {},
+        }
+    items = {name: (rows or [])[:limit] for name, rows in (payload.get("items") or {}).items()}
+    limitations = list(payload.get("limitations") or [])
+    if "crash_stall" not in (payload.get("counts") or {}):
+        # 旧快照（2026-11-23 前的 60 日回撤口径）没有两类新超跌，明确说明而不是显示 0
+        limitations.append("这份快照是旧口径（近 60 日回撤）生成的，没有「急涨急跌止跌 / 深跌跌不动」两类")
+    return {
+        "status": "ok",
+        "as_of": payload.get("as_of"),
+        "origin": payload.get("origin") or "live",
+        "stale": stale,
+        "scanned": payload.get("scanned"),
+        "stale_skipped": payload.get("stale"),
+        "severe_line_pct": payload.get("severe_line_pct"),
+        "counts": payload.get("counts") or {},
+        "extreme_counts": payload.get("extreme_counts") or {},
+        "market_cap_as_of": payload.get("market_cap_as_of"),
+        "items": items,
+        "confirm": _breakout_confirm(as_of),
+        "limitations": limitations,
+    }
+
+
+def _breakout_confirm(as_of: str, limit: int = 5) -> Dict[str, Any]:
+    """走强待确认的次日复核（``scripts/confirm_breakout.py --write`` 的产物）。
+
+    没有当日快照就明确说没有，不把前一天的结论当今天。
+    """
+    path = TRIGGERS_DIR / f"confirm_{as_of.replace('-', '')}.json"
+    payload = _load_json(path) or {}
+    if not payload:
+        return {"status": "pending", "reason": "当日未做走强确认（运行 scripts/confirm_breakout.py --write）"}
+    confirmed = [dict(item) for item in payload.get("items") or [] if item.get("status") == "confirmed"]
+    from src.services.stock_name_index import attach_names
+
+    attach_names(confirmed)
+    return {
+        "status": payload.get("status") or "ok",
+        "as_of": payload.get("as_of"),
+        "prev_scan_date": payload.get("prev_scan_date"),
+        "candidates": payload.get("candidates"),
+        "counts": payload.get("counts") or {},
+        "confirmed": confirmed[:limit],
+        "limitations": payload.get("limitations") or [],
+    }
+
+
+def _market_news(review_date: str, limit: int = 60) -> Dict[str, Any]:
+    """当日财经快讯（``scripts/fetch_market_news.py`` 的产物），读层打标 + 过滤噪音。
+
+    采集器存全量；这里按政策/行业/资金面/公司经营排序，回购增持、人事、会晤等默认不展示，
+    并把「过滤掉多少」明确说出来，避免看起来像少抓了。
+    """
     try:
         from scripts.fetch_market_news import load_news
     except Exception as exc:  # noqa: BLE001 - 采集脚本缺失不应影响首页
@@ -651,13 +957,27 @@ def _market_news(review_date: str, limit: int = 20) -> Dict[str, Any]:
             "reason": "当日快讯未抓取（运行 scripts/fetch_market_news.py）",
             "items": [],
         }
-    items = list(payload.get("items") or [])[:limit]
+    raw_items = list(payload.get("items") or [])
+    try:
+        from src.services.news_quality import rank, summarize
+
+        by_category = summarize(raw_items)
+        items = rank(raw_items)[:limit]
+    except Exception as exc:  # noqa: BLE001 - 打标失败退回原始顺序
+        by_category = {}
+        items = raw_items[:limit]
+        payload = {**payload, "quality_error": f"{type(exc).__name__}: {exc}"[:120]}
     return {
         "status": payload.get("status") or ("ok" if items else "limited"),
         "generated_at": payload.get("generated_at"),
         "sources": payload.get("sources") or {},
         "failures": payload.get("failures") or [],
         "total": payload.get("total"),
+        "raw_total": len(raw_items),
+        "shown": len(items),
+        "by_category": by_category,
+        "noise_dropped": by_category.get("noise", 0),
+        "quality_error": payload.get("quality_error"),
         "items": items,
     }
 
@@ -701,13 +1021,82 @@ def _lhb(review_date: str) -> Dict[str, Any]:
             "reason": "当日未做龙虎榜席位统计（运行 scripts/lhb_seat_stats.py）",
             "today": [],
         }
+    today_rows = list(payload.get("today") or [])
+    # 席位视角：今天这个席位买了哪几只、净买入合计多少（比纯胜率表好用）
+    seats: Dict[str, Dict[str, Any]] = {}
+    # 个股视角：同一只票可能被多个席位买，行情/原因是同一件事，合并成一个条目
+    stocks: Dict[str, Dict[str, Any]] = {}
+    for row in today_rows:
+        code = str(row.get("code") or "")
+        seat = str(row.get("seat") or "")
+        net_buy = float(row.get("net_buy") or 0.0)
+        if seat:
+            item = seats.setdefault(
+                seat,
+                {
+                    "seat": seat,
+                    "samples": row.get("samples"),
+                    "win_rate": row.get("win_rate"),
+                    "mean_premium": row.get("mean_premium"),
+                    "score": row.get("score"),
+                    "institution": row.get("institution"),
+                    "net_buy_total": 0.0,
+                    "stocks": [],
+                },
+            )
+            item["net_buy_total"] += net_buy
+            item["stocks"].append(
+                {
+                    "code": code,
+                    "name": row.get("name"),
+                    "net_buy": row.get("net_buy"),
+                    "change_pct": row.get("change_pct"),
+                    "reason": row.get("reason"),
+                }
+            )
+        if code:
+            stock = stocks.setdefault(
+                code,
+                {
+                    "code": code,
+                    "name": row.get("name"),
+                    "reason": row.get("reason"),
+                    "change_pct": row.get("change_pct"),
+                    "net_buy": 0.0,
+                    "seats": [],
+                },
+            )
+            stock["net_buy"] += net_buy
+            stock["seats"].append(
+                {
+                    "seat": seat,
+                    "net_buy": row.get("net_buy"),
+                    "samples": row.get("samples"),
+                    "win_rate": row.get("win_rate"),
+                }
+            )
+    for stock in stocks.values():
+        seats_of_stock = sorted(stock["seats"], key=lambda item: -(float(item.get("net_buy") or 0.0)))
+        main = seats_of_stock[0] if seats_of_stock else {}
+        stock["seat_count"] = len(seats_of_stock)
+        stock["main_seat"] = main.get("seat")
+        stock["main_seat_samples"] = main.get("samples")
+        stock["main_seat_win_rate"] = main.get("win_rate")
+        stock["seats"] = seats_of_stock[:3]
+
+    seat_view = sorted(seats.values(), key=lambda item: -(item.get("net_buy_total") or 0.0))[:8]
+    for seat in seat_view:
+        seat["stock_count"] = len(seat["stocks"])
+        seat["stocks"] = sorted(seat["stocks"], key=lambda item: -(float(item.get("net_buy") or 0.0)))[:6]
+    stock_view = sorted(stocks.values(), key=lambda item: -float(item.get("net_buy") or 0.0))[:15]
     return {
         "status": "ok",
         "generated_at": payload.get("generated_at"),
         "window": payload.get("window"),
         "coverage": payload.get("coverage") or {},
         "leaderboard": (payload.get("leaderboard") or [])[:10],
-        "today": (payload.get("today") or [])[:20],
+        "seat_view": seat_view,
+        "today": stock_view,
         "limitations": payload.get("limitations") or [],
     }
 
@@ -732,6 +1121,13 @@ def _review_ledger(review_date: str, limit: int = 12) -> Dict[str, Any]:
         return {"status": "pending", "reason": "账本读取失败", "rows": []}
 
     def _compact(row: Dict[str, Any]) -> Dict[str, Any]:
+        details = row.get("details") or []
+        try:
+            from src.services.stock_name_index import attach_names
+
+            attach_names(details)
+        except Exception:  # noqa: BLE001 - 名称缺失不影响账本
+            pass
         return {
             "label": row.get("label"),
             "bucket": row.get("bucket"),
@@ -742,6 +1138,9 @@ def _review_ledger(review_date: str, limit: int = 12) -> Dict[str, Any]:
             "ret3_win": (row.get("ret3") or {}).get("win"),
             "cold_ret3": (row.get("cold_ret3") or {}).get("mean"),
             "warm_ret3": (row.get("warm_ret3") or {}).get("mean"),
+            # 明细：具体是哪几只、什么时候进的、后来 T+1/T+3 多少
+            "details": details[:15],
+            "details_total": len(details),
         }
 
     rows = payload.get("rows") or []

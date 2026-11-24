@@ -33,6 +33,10 @@ DEFAULT_OUT = "data/strategy_review/observe"
 HORIZONS = (1, 3, 5, 10, 20)
 # 事件锚点到首个可用行情的最大容忍滞后（自然日）：覆盖长假，超出视为行情缺口
 ENTRY_MAX_LAG_DAYS = 10
+# 回撤/多周期计算最多用事件后前 N 根；最新价另有查询（不能被窗口截断）
+DRAWDOWN_MAX_BARS = 250
+# 只有这些质量算「本轮观察成功」；missing_price/unusable 允许同日补数后重跑
+SUCCESS_QUALITIES = ("complete", "partial")
 
 
 @dataclass
@@ -130,14 +134,35 @@ def _resolve_announce_hint(
     return None
 
 
-def _load_bars(conn: sqlite3.Connection, code: str, start: str, limit: int = 40) -> List[Tuple[str, float]]:
+def _close_expr(conn: sqlite3.Connection) -> str:
+    """有复权列就用复权价，老库没有这列自动退回原始价。"""
+    try:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(stock_daily)")}
+    except sqlite3.Error:
+        return "close"
+    return "coalesce(close_adj, close)" if "close_adj" in columns else "close"
+
+
+def _load_bars(
+    conn: sqlite3.Connection,
+    code: str,
+    start: str,
+    end: str,
+    limit: int = DRAWDOWN_MAX_BARS,
+) -> List[Tuple[str, float]]:
+    """取 ``[start, end]`` 区间行情（升序）。
+
+    ``end`` 必须是观察截止日：历史观察一旦读到截止日之后的行情，收益/回撤就是前视污染。
+    ``limit`` 只约束 T+n 与回撤的计算窗口，最新价请用 ``_load_latest_bar``。
+    """
+    close_expr = _close_expr(conn)
     rows = conn.execute(
-        """
-        SELECT date, close FROM stock_daily
-        WHERE code = ? AND date >= ? AND close IS NOT NULL
+        f"""
+        SELECT date, {close_expr} AS close FROM stock_daily
+        WHERE code = ? AND date >= ? AND date <= ? AND {close_expr} IS NOT NULL
         ORDER BY date ASC LIMIT ?
         """,
-        (code, start, limit),
+        (code, start, end, limit),
     ).fetchall()
     bars: List[Tuple[str, float]] = []
     for row in rows:
@@ -147,6 +172,27 @@ def _load_bars(conn: sqlite3.Connection, code: str, start: str, limit: int = 40)
         except (TypeError, ValueError):
             continue
     return bars
+
+
+def _load_latest_bar(
+    conn: sqlite3.Connection, code: str, end: str
+) -> Optional[Tuple[str, float]]:
+    """截止日之前最后一根行情（用于最新价/风险位置，不受计算窗口截断影响）。"""
+    close_expr = _close_expr(conn)
+    row = conn.execute(
+        f"""
+        SELECT date, {close_expr} AS close FROM stock_daily
+        WHERE code = ? AND date <= ? AND {close_expr} IS NOT NULL
+        ORDER BY date DESC LIMIT 1
+        """,
+        (code, end),
+    ).fetchone()
+    if not row:
+        return None
+    try:
+        return str(row[0])[:10], float(row[1])
+    except (TypeError, ValueError):
+        return None
 
 
 def compute_observation(
@@ -159,6 +205,8 @@ def compute_observation(
     bars: Sequence[Tuple[str, float]],
     as_of: date,
     announce_hint: Optional[str] = None,
+    latest_bar: Optional[Tuple[str, float]] = None,
+    bars_truncated: bool = False,
 ) -> Observation:
     announce_date, report_period, _kind = _parse_event_ref(event_ref)
     if not announce_date and announce_hint:
@@ -168,6 +216,14 @@ def compute_observation(
         limitation = "" if announce_date else "事件无当期公告日，锚点使用报告期末"
     anchor = _event_anchor_date(announce_date, report_period)
     quality = "complete" if announce_date else "partial"
+
+    # 第二层截断：即使调用方传进来的行情含截止日之后的数据，也不进入计算
+    cutoff = as_of.isoformat()
+    bars = [(day, close) for day, close in bars if day <= cutoff]
+    if bars_truncated and anchor:
+        limitation = ((limitation + "；") if limitation else "") + (
+            f"回撤与多周期只用事件后前 {DRAWDOWN_MAX_BARS} 根，最新价单独取"
+        )
 
     if not anchor:
         return Observation(
@@ -219,6 +275,7 @@ def compute_observation(
             stale_days = (as_of - date.fromisoformat(anchor)).days
         except ValueError:
             stale_days = None
+        stale_bar = latest_bar or usable[-1]
         return Observation(
             track_pk=track_pk,
             track_id=track_id,
@@ -230,8 +287,8 @@ def compute_observation(
             entry_close=None,
             returns_pct={},
             max_drawdown_pct=None,
-            last_date=usable[-1][0],
-            last_close=usable[-1][1],
+            last_date=stale_bar[0],
+            last_close=stale_bar[1],
             days_since_event=stale_days,
             quality="missing_price",
             limitation=f"事件后首个行情滞后 {lag_days} 天，无法做事件窗统计",
@@ -256,7 +313,7 @@ def compute_observation(
                 worst = min(worst, close / running_peak - 1)
         max_dd = round(worst * 100, 4)
 
-    last_date, last_close = usable[-1]
+    last_date, last_close = latest_bar or usable[-1]
     try:
         days_since = (as_of - date.fromisoformat(anchor)).days
     except ValueError:
@@ -281,23 +338,24 @@ def compute_observation(
     )
 
 
-def _already_observed(conn: sqlite3.Connection, track_pk: int, as_of: str) -> bool:
+def _observed_map(conn: sqlite3.Connection, as_of: str) -> Dict[int, str]:
+    """当日已有**成功**观察的案：track_pk -> quality。
+
+    ``missing_price`` / ``unusable`` 不算成功——缺数补进来之后，同一天还要能重跑，
+    否则水位被失败尝试推进，只能等下一次周期。
+    """
     rows = conn.execute(
         """
-        SELECT payload_json FROM research_track_events
-        WHERE track_pk = ? AND event_type = 'observe'
-        ORDER BY id DESC LIMIT 20
+        SELECT track_pk, quality FROM research_track_events
+        WHERE event_type = 'observe' AND json_extract(payload_json, '$.as_of') = ?
         """,
-        (track_pk,),
+        (as_of,),
     ).fetchall()
-    for (raw,) in rows:
-        try:
-            payload = json.loads(raw or "{}")
-        except (TypeError, ValueError):
-            continue
-        if str(payload.get("as_of") or "") == as_of:
-            return True
-    return False
+    done: Dict[int, str] = {}
+    for track_pk, quality in rows:
+        if str(quality or "") in SUCCESS_QUALITIES:
+            done[int(track_pk)] = str(quality)
+    return done
 
 
 QUIESCENT_CHECK_DAYS = 7
@@ -307,13 +365,15 @@ def select_tracks(
     conn: sqlite3.Connection,
     *,
     limit: int,
+    as_of: str,
     include_pending: bool = True,
     quiescent_before: Optional[str] = None,
-) -> List[Tuple[int, str, str, str, str, Optional[str]]]:
-    """选出要观察的案。
+) -> Tuple[List[Tuple[int, str, str, str, str, Optional[str]]], int]:
+    """选出本轮要观察的案，返回 ``(rows, skipped_already_observed)``。
 
-    ``tracking`` / ``pending`` 每轮都看；``quiescent``（逾期降频）只在
-    ``last_checked_at`` 早于 ``quiescent_before`` 时才看，即周查。
+    顺序：``tracking``/``pending`` 在前，``quiescent``（周查）在后；同一档内
+    「已到期」优先，再按最久没检查轮转。**先排除当日已成功的案，再取额**——
+    否则同一案会天天占满预算，其余案永远排不上。
     """
     statuses = ["tracking"]
     if include_pending:
@@ -326,19 +386,51 @@ def select_tracks(
             "(status = 'quiescent' AND (last_checked_at IS NULL OR last_checked_at <= ?))"
         )
         params.append(quiescent_before)
+    # 轮转按「最近一次尝试」而不是「最近一次成功」：缺行情的样本反复尝试
+    # 不应长期占满限额。事件表列可能因老库/测试库缺省，按实际列降级。
+    try:
+        event_columns = {row[1] for row in conn.execute("PRAGMA table_info(research_track_events)")}
+    except sqlite3.Error:
+        event_columns = set()
+    if "observed_at" in event_columns and "created_at" in event_columns:
+        attempt_expr = (
+            "coalesce((SELECT MAX(coalesce(e.observed_at, e.created_at)) "
+            "FROM research_track_events e WHERE e.track_pk = research_tracks.id "
+            "AND e.event_type = 'observe'), last_checked_at, '')"
+        )
+    elif "created_at" in event_columns:
+        attempt_expr = (
+            "coalesce((SELECT MAX(e.created_at) FROM research_track_events e "
+            "WHERE e.track_pk = research_tracks.id AND e.event_type = 'observe'), "
+            "last_checked_at, '')"
+        )
+    else:
+        attempt_expr = "coalesce(last_checked_at, '')"
+
     rows = conn.execute(
         f"""
         SELECT id, track_id, code, status, event_ref, next_review_at
         FROM research_tracks
         WHERE ({' OR '.join(clauses)})
           AND event_ref IS NOT NULL AND event_ref <> ''
-        ORDER BY (status = 'quiescent'), (next_review_at IS NULL), next_review_at ASC,
-                 (last_checked_at IS NULL), last_checked_at ASC, id ASC
-        LIMIT ?
+        ORDER BY (status = 'quiescent') ASC,
+                 (next_review_at IS NOT NULL AND date(next_review_at) <= ?) DESC,
+                 {attempt_expr} ASC,
+                 id ASC
         """,
-        (*params, limit),
+        (*params, as_of),
     ).fetchall()
-    return [(r[0], r[1], r[2], r[3], r[4], r[5]) for r in rows]
+    observed = _observed_map(conn, as_of)
+    picked: List[Tuple[int, str, str, str, str, Optional[str]]] = []
+    skipped = 0
+    for row in rows:
+        if int(row[0]) in observed:
+            skipped += 1
+            continue
+        picked.append((row[0], row[1], row[2], row[3], row[4], row[5]))
+        if len(picked) >= limit:
+            break
+    return picked, skipped
 
 
 def load_observations_from_db(db_path: Path, as_of: str) -> List[Dict[str, Any]]:
@@ -422,18 +514,14 @@ def run(
 
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
-        tracks = select_tracks(
+        tracks, skipped = select_tracks(
             conn,
             limit=limit,
+            as_of=as_of.isoformat(),
             quiescent_before=(as_of - timedelta(days=QUIESCENT_CHECK_DAYS)).isoformat(),
         )
         observations: List[Observation] = []
-        skipped = 0
         for pk, track_id, code, status, event_ref, _next_review in tracks:
-            as_of_text = as_of.isoformat()
-            if _already_observed(conn, pk, as_of_text):
-                skipped += 1
-                continue
             announce, report, kind = _parse_event_ref(event_ref)
             parts = event_ref.split(":")
             ref_code = parts[2] if len(parts) > 2 and parts[0] == "ev2" else ""
@@ -443,7 +531,14 @@ def run(
                     events_db, code=ref_code or code, report_period=report, kind=kind
                 )
             anchor = _event_anchor_date(announce or hint, report)
-            bars = _load_bars(conn, code, anchor) if anchor else []
+            cutoff = as_of.isoformat()
+            bars: List[Tuple[str, float]] = []
+            latest_bar: Optional[Tuple[str, float]] = None
+            truncated = False
+            if anchor:
+                bars = _load_bars(conn, code, anchor, cutoff)
+                truncated = len(bars) >= DRAWDOWN_MAX_BARS
+                latest_bar = _load_latest_bar(conn, code, cutoff)
             obs = compute_observation(
                 track_pk=pk,
                 track_id=track_id,
@@ -453,6 +548,8 @@ def run(
                 bars=bars,
                 as_of=as_of,
                 announce_hint=hint,
+                latest_bar=latest_bar,
+                bars_truncated=truncated,
             )
             if ref_code and _code_digits(ref_code) != _code_digits(code):
                 # 事件标的与跟踪标的不一致：保留观察值但降级，避免静默污染统计
@@ -467,7 +564,7 @@ def run(
 
     report = {
         "as_of": as_of.isoformat(),
-        "candidates": len(tracks),
+        "candidates": len(tracks) + skipped,
         "observed": len(observations),
         "skipped_already_observed": skipped,
         "budget_limit": limit,
@@ -526,10 +623,12 @@ def run(
                         now,
                     ),
                 )
-                conn.execute(
-                    "UPDATE research_tracks SET last_checked_at = ? WHERE id = ?",
-                    (now, obs.track_pk),
-                )
+                # 只有成功观察才推进水位：缺数/无锚点不算「查过了」，允许补数后重跑
+                if str(obs.quality) in SUCCESS_QUALITIES:
+                    conn.execute(
+                        "UPDATE research_tracks SET last_checked_at = ? WHERE id = ?",
+                        (now, obs.track_pk),
+                    )
             conn.commit()
         finally:
             conn.close()
@@ -553,13 +652,24 @@ def _write_report(
             existing = json.loads(json_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             existing = None
-    if not observations and existing and (existing.get("observations") or []):
-        # 同日重跑/空跑不得把已有结果覆盖成空报告（事件仍在库里，可 --rebuild-report 还原）
-        merged = dict(existing)
-        merged["skipped_already_observed"] = report.get("skipped_already_observed", 0)
-        merged["note"] = "本轮全部为同日重复观察，保留既有产物不覆盖"
-        json_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
-        return
+    previous_rows = list((existing or {}).get("observations") or [])
+    current_rows = list(report.get("observations") or [])
+    if previous_rows:
+        # 同日可能分批跑（limit 小）：按 track_pk 合并，本批同 key 覆盖旧值，其余保留，
+        # 不能整份覆盖掉前一批的结果
+        merged_by_track = {row.get("track_pk"): row for row in previous_rows}
+        for row in current_rows:
+            merged_by_track[row.get("track_pk")] = row
+        merged_rows = list(merged_by_track.values())
+        report["observations"] = merged_rows
+        # observed 保留「本轮实际观察数」，合并后的总量单列，避免重跑看起来又观察了一遍
+        report["merged_total"] = len(merged_rows)
+        report["note"] = f"同日合并：本批 {len(current_rows)} 条，累计 {len(merged_rows)} 条"
+    if not current_rows and previous_rows:
+        # 空跑仍要保留既有产物，但把合并后的说明写回去
+        report["observations"] = previous_rows
+        report["merged_total"] = len(previous_rows)
+        report["note"] = "本轮全部为同日重复观察，保留既有产物"
     (out_dir / "observe.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
     )

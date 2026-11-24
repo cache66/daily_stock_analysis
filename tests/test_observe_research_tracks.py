@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -42,8 +42,8 @@ def _seed(path: Path) -> None:
     conn.executescript(SCHEMA)
     refs = {
         "600000": "ev2:cn:600000:2025-12-31:forecast:2026-01-30",
-        # report 没有当期公告日
-        "600001": "ev2:cn:600001:2025-12-31:report:unknown_announce",
+        # 有公告日且锚点靠近行情：两个案都能成功观察，幂等才可比
+        "600001": "ev2:cn:600001:2025-12-31:quick_report:2026-02-02",
     }
     for idx, (code, ref) in enumerate(refs.items(), start=1):
         conn.execute(
@@ -264,6 +264,112 @@ def test_rebuild_report_from_events(tmp_path: Path) -> None:
     row = payload["observations"][0]
     # 扁平键与嵌套结构都要在，读层才不用猜
     assert row["ret5_pct"] == row["returns_pct"]["ret5_pct"]
+
+
+def _seed_one(conn, code: str, event_ref: str, due: str = "2026-02-05") -> None:
+    conn.execute(
+        "INSERT INTO research_tracks (track_id, code, status, event_ref, next_review_at)"
+        " VALUES (?, ?, 'tracking', ?, ?)",
+        (f"t-{code}", code, event_ref, due),
+    )
+
+
+def test_future_bars_are_not_used(tmp_path: Path) -> None:
+    """截止日之后已入库的行情不能参与计算（前视污染）。"""
+    db_path = tmp_path / "future.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(SCHEMA)
+    _seed_one(conn, "600001", "ev2:cn:600001:2025-12-31:forecast:2026-01-30")
+    for day, close in [
+        ("2026-02-02", 10.0),
+        ("2026-02-03", 11.0),
+        ("2026-02-04", 10.0),
+        ("2026-02-05", 13.0),  # 截止日之后
+        ("2026-02-09", 15.0),  # 截止日之后
+    ]:
+        conn.execute("INSERT INTO stock_daily (code, date, close) VALUES ('600001', ?, ?)", (day, close))
+    conn.commit()
+    conn.close()
+
+    report = observe.run(db_path=db_path, as_of=date(2026, 2, 4), limit=5, out_root=tmp_path / "out")
+    obs = report["observations"][0]
+    assert obs["last_date"] == "2026-02-04"
+    assert obs["last_close"] == 10.0
+    assert obs["ret1_pct"] == 10.0  # 11/10-1，只用 02-03
+    assert obs["ret3_pct"] is None  # 02-05 / 02-09 不该被看到
+
+
+def test_daily_limit_rotates_across_tracks(tmp_path: Path) -> None:
+    """限额先排除当日已完成再取额，并按最久没检查轮转，不能天天只观察同一个案。"""
+    db_path = tmp_path / "rotate.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(SCHEMA)
+    for idx in (1, 2, 3):
+        _seed_one(conn, f"60000{idx}", f"ev2:cn:60000{idx}:2025-12-31:forecast:2026-01-30")
+        for day in ("2026-02-02", "2026-02-03", "2026-02-04"):
+            conn.execute(
+                "INSERT INTO stock_daily (code, date, close) VALUES (?, ?, 10.0)",
+                (f"60000{idx}", day),
+            )
+    conn.commit()
+    conn.close()
+
+    seen = []
+    for day in (2, 3, 4):
+        report = observe.run(
+            db_path=db_path, as_of=date(2026, 2, day), limit=1, out_root=tmp_path / "out"
+        )
+        seen.extend(item["code"] for item in report["observations"])
+    assert sorted(seen) == ["600001", "600002", "600003"], seen
+
+
+def test_latest_close_is_not_truncated_by_window(tmp_path: Path) -> None:
+    """T+n 用计算窗口，最新价/最新日必须取截止日前最后一根。"""
+    db_path = tmp_path / "latest.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(SCHEMA)
+    _seed_one(conn, "600001", "ev2:cn:600001:2025-12-31:forecast:2026-01-05", due="2026-12-31")
+    start = date(2026, 1, 5)
+    for idx in range(60):
+        day = (start + timedelta(days=idx)).isoformat()
+        conn.execute(
+            "INSERT INTO stock_daily (code, date, close) VALUES ('600001', ?, ?)",
+            (day, 10.0 + idx * 0.1),
+        )
+    conn.commit()
+    latest = conn.execute("SELECT max(date), close FROM stock_daily WHERE code='600001'").fetchone()
+    conn.close()
+
+    report = observe.run(db_path=db_path, as_of=date(2026, 4, 24), limit=5, out_root=tmp_path / "out")
+    obs = report["observations"][0]
+    assert obs["last_date"] == latest[0], "最新日不能被 40/250 根窗口截断"
+    assert obs["last_close"] == pytest.approx(latest[1])
+
+
+def test_missing_price_does_not_advance_watermark(tmp_path: Path) -> None:
+    """失败观察（缺行情）不推进水位，补数后同一天可以重跑。"""
+    db_path = tmp_path / "retry.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(SCHEMA)
+    _seed_one(conn, "600001", "ev2:cn:600001:2025-12-31:forecast:2026-01-30")
+    conn.commit()
+
+    first = observe.run(db_path=db_path, as_of=date(2026, 2, 4), limit=5, out_root=tmp_path / "out")
+    assert first["observations"][0]["quality"] == "missing_price"
+    assert conn.execute("SELECT last_checked_at FROM research_tracks").fetchone()[0] is None
+    conn.close()
+
+    conn = sqlite3.connect(db_path)
+    for day, close in [("2026-02-03", 10.0), ("2026-02-04", 10.5)]:
+        conn.execute(
+            "INSERT INTO stock_daily (code, date, close) VALUES ('600001', ?, ?)", (day, close)
+        )
+    conn.commit()
+    conn.close()
+
+    second = observe.run(db_path=db_path, as_of=date(2026, 2, 4), limit=5, out_root=tmp_path / "out")
+    assert second["observed"] == 1, "补数后同一天应能重跑"
+    assert second["observations"][0]["quality"] == "complete"
 
 
 def test_run_is_idempotent(tmp_path: Path) -> None:

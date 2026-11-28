@@ -6,7 +6,7 @@
 
 | 我想要 | 先看 | 继续看 |
 | --- | --- | --- |
-| 按长线公司逻辑与多种短线方法持续研究 | [个人策略入口](个人策略文档/README.md) | [个人投研工作台重构方案](个人策略文档/个人投研工作台重构方案.md)（待评审：§3 稳定研究案/跨日观察，§5 每日双循环，§7 策略与判断积木，§8 现状与唯一施工建议） |
+| 使用每日复盘、查个人策略状态 | [每日复盘怎么玩](个人策略文档/日常/每日复盘怎么玩.md) | [策略状态目录](个人策略文档/个人策略目录.md)（按需查方法，不设必读链） |
 | AI 助手快速了解本工程 | [AI_INDEX](../AI_INDEX.md)（一页式：策略/脚本/产物/命令） | [AGENTS.md](../AGENTS.md) |
 | 快速了解项目能做什么 | [README](../README.md) | [完整配置与部署指南](full-guide.md) |
 | 第一次把项目跑起来 | [小白客户端安装与配置](beginner-client-setup.md) | [完整配置与部署指南](full-guide.md) |
@@ -14,7 +14,7 @@
 | 配置大模型渠道 | [LLM 配置指南](LLM_CONFIG_GUIDE.md) | [LLM 服务商配置指南](llm-providers.md)（含 xAI Grok 直连） |
 | 配置推送通知 | [通知能力基线](notifications.md) | [完整配置与部署指南](full-guide.md) |
 | 部署到服务器或云平台 | [部署指南](DEPLOY.md) | [云端 WebUI 部署](deploy-webui-cloud.md)、[Zeabur 部署](docker/zeabur-deployment.md) |
-| 使用 Bot / IM 接入 | [Bot 命令与接入](bot-command.md) | [Bot 平台配置](bot/)、[Grok Bot 集成](grok-bot-integration.md) |
+| 使用 Bot / IM 接入 | [Bot 命令与接入](bot-command.md) | [Bot 平台配置](bot)、[Grok Bot 集成](grok-bot-integration.md) |
 | 排查运行问题 | [FAQ](FAQ.md) | [更新日志](CHANGELOG.md) |
 | 处理数据源失败或降级 | [数据源稳定性与故障处理图示](data-source-stability.md) | [FAQ](FAQ.md) |
 | 参与开发或提交 PR | [贡献指南](CONTRIBUTING.md) | [API 规格](architecture/api_spec.json) |
@@ -47,7 +47,7 @@
 | 文档 | 内容 |
 | --- | --- |
 | [Bot 命令与接入](bot-command.md) | Bot 命令、Webhook、平台接入和回调说明 |
-| [Bot 平台配置](bot/) | 飞书、钉钉、Discord 等 Bot 配置截图和补充说明 |
+| [Bot 平台配置](bot) | 飞书、钉钉、Discord 等 Bot 配置截图和补充说明 |
 | [实时告警中心](alerts.md) | EventMonitor 基线、Web 规则管理、通知结果、冷却状态和 Phase 边界 |
 | [个股研究聚合 API](stock-profile-api.md) | 单一 stock-profile 契约、分块质量状态、代码归一与后续 Web 边界 |
 | [DecisionSignal 决策信号专题](decision-signals.md) | AI 建议池字段语义、API、Web 展示、告警/通知/组合风险联动、后验评估、脱敏、迁移与回滚 |
@@ -72,11 +72,11 @@
 | 文档 | 内容 |
 | --- | --- |
 | [API 规格](architecture/api_spec.json) | FastAPI OpenAPI 规格产物 |
-| [开源股票工程增量调研（2026-11-22）](architecture/open-source-survey-20261122.md) | 数据获取/存储是否可借鉴、本工程策略与「量化」的真实定位、算法取舍、AI+风控落地路线、star 归因与追加项目清单 |
-| [量化验证子系统](architecture/quant-research-architecture.md) | 按事件、条件计划、长期假设、横截面排序、模拟/真实账户分别评价；不替代持续研究或预设砍策略数量 |
-| [实施路线入口](architecture/implementation-roadmap.md) | 原 M0～M4 路线已收敛，唯一后续施工建议引用个人投研工作台重构方案；先跨日闭环，再扩方法与外部能力（待评审） |
-| [外部能力分层地图](architecture/external-capability-map-for-local-strategies.md) | 外部系统在数据/研究/回测/agent 各层的能力与避坑 |
-| [外部能力集成决策](architecture/external-capability-integration-decision.md) | 接什么、不接什么、接入顺序 |
+| [开源股票工程增量调研（2026-11-22）](个人策略文档/研究/开源研读/open-source-survey-20261122.md) | 数据获取/存储是否可借鉴、本工程策略与「量化」的真实定位、算法取舍、AI+风控落地路线、star 归因与追加项目清单 |
+| [量化验证子系统](个人策略文档/研究/开源研读/quant-research-architecture.md) | 按事件、条件计划、长期假设、横截面排序、模拟/真实账户分别评价；不替代持续研究或预设砍策略数量 |
+| [工作台现状与数据约定](个人策略文档/实现/个人投研工作台重构方案.md) | 已有入口、案 / 样本 / 事件、固定信息卡、日期和缺数边界；原规划已压缩，不作为施工计划 |
+| [外部能力分层地图](个人策略文档/研究/开源研读/external-capability-map-for-local-strategies.md) | 外部系统在数据/研究/回测/agent 各层的能力与避坑 |
+| [外部能力集成决策](个人策略文档/研究/开源研读/external-capability-integration-decision.md) | 接什么、不接什么、接入顺序 |
 | [贡献指南](CONTRIBUTING.md) | Issue、PR、测试、文档同步和协作要求 |
 
 ## 多语言

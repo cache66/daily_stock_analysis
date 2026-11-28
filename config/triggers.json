@@ -1,6 +1,15 @@
 {
-  "version": "2026-11-24.1",
+  "version": "2026-11-28.1",
   "_comment": "触发规则（主方案 §8.6.2）。超跌拆成两类 10 日级口径，不再用「40/60 日一路跌多少」：①crash_stall=短线急涨后急跌并止跌（先涨≥30%、峰后跌≥25%且≤10 日、最后一根小红/小跌不破谷底）；②slide_stall=长期跌太多后跌不动（40 日回撤≤-45%、20 日阴跌、且当日小K线止跌）。两类都要求流通市值小、换手活跃（机构股/大票反弹不动），市值缺失时整类跳过。",
+  "output": {
+    "_comment": "工作台 ⑩ 的输出控制（用户口径 2026-11-28：「走强没什么价值」「只看热榜这不到 100 只就够」）。skip 里的触发仍会统计到 counts，但不进清单；limit 控制单组最多展示多少只。ST/退市整理股在扫描阶段整组剔除，不受这里影响。",
+    "skip": [
+      "breakout_pending"
+    ],
+    "limit": {
+      "breakout": 20
+    }
+  },
   "board_by_prefix": {
     "chinext": [
       "300",
@@ -26,10 +35,21 @@
     ]
   },
   "stall": {
-    "_comment": "横盘/跌不动：至少 10 天，振幅小且不再创新低",
-    "min_days": 10,
+    "_comment": "横盘/跌不动：至少 10 天，振幅小且不再创新低；再剔除没弹性的（金融名 + 流通 >300 亿），换手只展示不卡",    "min_days": 10,
     "max_range_pct": 5.0,
-    "max_new_low_pct": 2.0
+    "max_new_low_pct": 2.0,
+    "nmc_yi_max": 300.0,
+    "turn20_pct_min": 0,
+    "exclude_name_keywords": [
+      "证券",
+      "银行",
+      "保险",
+      "信托",
+      "期货",
+      "基金"
+    ],
+    "_liquidity_note": "用户口径 2026-11-26：横盘里「证券、中国建筑这样」的是垃圾——大盘股/大金融横着不动是没弹性，不是蓄势。所以剔除金融名 + 流通 ≤300 亿。换手**不做硬过滤**：换手低反而说明筹码稳定，有人玩的时候一拉就起来（晚些时候用户补充）——只展示 20 日均换手，低于 chips_stable_turn20_pct（1%）标「筹码稳」。turn20_pct_min 设为 0 = 不设下限，需要过滤时改成正数即可。没有市值快照时只按关键词剔除，保持历史回填可用",
+    "chips_stable_turn20_pct": 1.0
   },
   "breakout": {
     "_comment": "走强要分层：大票/有业绩票量比+涨幅达标即可；其余票必须次日续强+大单，否则只算 one_day_pump 观察",
@@ -108,5 +128,62 @@
     "limit_down_pct": -9.5,
     "lhb_net_wan_floor": -5000.0,
     "_floor_note": "只靠机构席位达标时，榜单净买不能是大幅流出（> -5000 万），否则是资金在跑"
+  },
+  "wave_up": {
+    "_comment": "涨停波段（用户口径：像九阳股份 002242 / 冰山冷热 000530 的图形）——20 日内多次涨停、最近 5 日仍在涨停、放量、贴着 20 日新高，且每次涨停后的回调都不深（回调浅→再创新高）。不是买入信号，只是形态筛选；相似度=最近 20 个交易日单日收益曲线与模板的平均相关系数。",
+    "lookback_days": 20,
+    "limit_up_min": 3,
+    "recent_days": 5,
+    "recent_limit_up_min": 1,
+    "chg20_pct_min": 35.0,
+    "volume_expand_min": 1.3,
+    "near_high_pct_min": 93.0,
+    "pullback_after_limit_pct_max": -15.0,
+    "pullback_window_days": 5,
+    "template_codes": [
+      "002242",
+      "000530"
+    ],
+    "similarity_window_days": 20,
+    "exclude_st": true,
+    "stage_early_chg20_pct": 45.0,
+    "stage_early_limit_up_max": 3,
+    "stage_extended_chg20_pct": 80.0,
+    "stage_extended_limit_up_min": 6
+  },
+  "wave_pullback": {
+    "_comment": "涨停波段回踩观察（用户口径 2026-11-26：回踩不能太深，深了就完了）。前提是最近 10 个交易日内出现过「20 日内 ≥3 次涨停 + 一波 ≥35%」的波段峰；当前回踩 2%~8%、缩量 ≤0.8、守住 MA10 才观察。31 日回放：该口径 7 个信号（6 只），T+3 +6.55%、T+5 +2.57%（中位 +7.58%，基准 -1.71%/-2.98%），离散度很大、按票去重后接近持平；对照测试过 8%~12% 那一档，T+5 -15.70%（13 个信号），所以硬性收紧到 -8%，超过即作废。样本很小，只作观察，不是买点。",
+    "lookback_days": 20,
+    "limit_up_min": 3,
+    "chg_pct_min": 35.0,
+    "peak_age_max_days": 10,
+    "pullback_pct_max": -2.0,
+    "pullback_pct_min": -8.0,
+    "volume_window_days": 3,
+    "hold_ma10": true,
+    "exclude_st": true,
+    "volume_shrink_max": 0.8
+  },
+  "slow_climb": {
+    "_comment": "小涨连绵（用户口径 2026-11-26：九阳/冰山这种票的运作模式是「一直小涨」，不是靠连板；回调不超过 15%、且都很快收回；流通盘 40~300 亿，太小大资金玩不起来、太大拉不动；龙虎榜资金来回接力；熊市/大盘下跌时最好）。",
+    "lookback_days": 20,
+    "up_day_ratio_min": 0.55,
+    "median_abs_ret_max": 2.5,
+    "chg_pct_min": 3.0,
+    "chg_pct_max": null,
+    "stage_mid_pct": 15.0,
+    "stage_high_pct": 40.0,
+    "_chg_note": "用户口径 2026-11-26：涨幅不设上限，涨得多也列出来，用 stage（起步/中段/高位）标注，由用户自己判断",
+    "nmc_yi_min": 40.0,
+    "nmc_yi_max": 300.0,
+    "pullback_pct_max": -15.0,
+    "pullback_pct_relaxed_max": -22.0,
+    "recovery_days_max": 5,
+    "recovery_depth_min": 5.0,
+    "near_high_pct_min": 98.0,
+    "exclude_st": true,
+    "lhb_window_days": 20,
+    "lhb_relay_days_min": 3,
+    "_lhb_note": "窗口内同一游资营业部在多个交易日出现在买方（≥lhb_relay_days_min 天）算「资金来回接力」，用于排序与展示；不硬过滤，读不到席位缓存时自动降级"
   }
 }

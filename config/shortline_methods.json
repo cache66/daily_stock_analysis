@@ -123,7 +123,8 @@
     {
       "id": "lhb_seat",
       "name": "龙虎榜席位质量（观察）",
-      "enabled": true,
+      "enabled": false,
+      "disabled_reason": "2026-11-27 用户口径：席位=营业部，不代表游资身份，天天都有票命中、噪音大；改为「聚焦池」用龙虎榜净买做资金分，不再单独出方法清单",
       "producer": "sync_lhb + lhb_seat_stats（观察层）",
       "adapter": "lhb_seat",
       "question": "今天上榜的票里，买入席位近期质量是否明显更强？",

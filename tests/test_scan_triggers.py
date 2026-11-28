@@ -319,3 +319,453 @@ def test_backfill_writes_snapshots_with_origin(tmp_path: Path) -> None:
     assert payload["as_of"] == "2026-11-20"
     # 每日都在跌 → 超跌命中；因为只有 3 根 K 线，peak_drawdown 要求 >=5 根，不会误报
     assert report["summary"][-1]["as_of"] == "2026-11-20"
+
+
+def _wave_bars(
+    *,
+    pattern=None,
+    base_days=45,
+    base_close=10.0,
+    base_amount=1e8,
+    wave_amount=2e8,
+    break_day=None,
+    break_pct=-20.0,
+):
+    """构造「横盘 → 20 日多次涨停」的日线，用于涨停波段判定。"""
+    pattern = pattern or [10, 2, -2, 10, 1, -1, 1, 10, 1, -1, 1, 0.5, -1, 1, 0.5, 10, 0.5, 0.5, 0.5, 0.5]
+    closes = [base_close] * base_days
+    for index, change in enumerate(pattern):
+        if break_day is not None and index == break_day:
+            change = break_pct
+        closes.append(round(closes[-1] * (1 + change / 100.0), 4))
+    pct = [None] + [
+        round((closes[index] / closes[index - 1] - 1) * 100.0, 4) for index in range(1, len(closes))
+    ]
+    amounts = [base_amount] * base_days + [wave_amount] * len(pattern)
+    bars = _bars(closes, amounts=amounts, pct=pct)
+    for bar in bars:
+        bar["high"] = bar["close"]
+        bar["low"] = bar["close"]
+    return bars
+
+
+def test_wave_up_matches_repeated_limit_up_with_shallow_pullbacks(config) -> None:
+    """用户口径的图形：20 日内多次涨停 + 放量 + 贴着新高 + 涨停后回调浅。"""
+    bars = _wave_bars()
+    hit = st.detect_wave_up("600001", "main", bars, config["wave_up"])
+
+    assert hit is not None
+    assert hit["limit_up_days"] == 4
+    assert hit["recent_limit_up"] >= 1, "最近 5 日必须还在涨停"
+    assert hit["chg20_pct"] >= 35
+    assert hit["volume_expand"] >= 1.3
+    assert hit["close_to_high_pct"] >= 93
+    assert hit["worst_pullback_pct"] is not None and hit["worst_pullback_pct"] >= -15
+    assert hit["stage"] == "mid"
+
+
+def test_wave_up_rejects_limit_up_then_breakdown(config) -> None:
+    """有一次涨停后直接破位（-20%）就不是「回调浅、再创新高」的图形。"""
+    bars = _wave_bars(break_day=4, break_pct=-20.0)
+    assert st.detect_wave_up("600002", "main", bars, config["wave_up"]) is None
+
+
+def test_wave_up_requires_recent_limit_up(config) -> None:
+    """涨停都发生在窗口前半段、最近 5 日已经不动了 -> 不是当下的同型票。"""
+    pattern = [10, 2, -2, 10, 1, -1, 1, 10, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+    bars = _wave_bars(pattern=pattern)
+    assert st.detect_wave_up("600003", "main", bars, config["wave_up"]) is None
+
+
+def test_wave_up_excludes_template_codes(config) -> None:
+    """模板票（九阳/冰山）是参照物，不列入候选。"""
+    bars = _wave_bars()
+    template = config["wave_up"]["template_codes"][0]
+    assert st.detect_wave_up(template, "main", bars, config["wave_up"]) is None
+
+
+def test_wave_up_stage_reflects_distance_travelled(config) -> None:
+    bars = _wave_bars()
+    early_cfg = dict(config["wave_up"], limit_up_min=2, stage_early_chg20_pct=100.0,
+                     stage_early_limit_up_max=4, stage_extended_chg20_pct=500.0)
+    assert st.detect_wave_up("600004", "main", bars, early_cfg)["stage"] == "early"
+    extended_cfg = dict(config["wave_up"], stage_extended_chg20_pct=10.0)
+    assert st.detect_wave_up("600004", "main", bars, extended_cfg)["stage"] == "extended"
+
+
+def test_shape_correlation_and_template_average() -> None:
+    same = [0.01, -0.02, 0.03, 0.005]
+    assert st.shape_correlation(same, same) == pytest.approx(1.0)
+    assert st.shape_correlation(same, [-value for value in same]) == pytest.approx(-1.0)
+    assert st.shape_correlation([0.01] * 4, [0.01] * 4) is None, "无波动不算相似"
+    assert st.shape_correlation([0.01, 0.02], [0.01]) is None
+
+    template = st.template_returns(
+        {
+            "600001": _bars([10.0, 11.0, 12.0]),
+            "600002": _bars([10.0, 10.5, 11.0]),
+            "600003": _bars([10.0]),  # 历史不足，跳过
+        },
+        ["600001", "600002", "600003"],
+        window=2,
+    )
+    assert template is not None and len(template) == 2
+    assert template[0] == pytest.approx((0.1 + 0.05) / 2)
+
+
+def _pullback_bars(
+    *,
+    pullback_pct=-5.0,
+    pullback_days=4,
+    pullback_amount=0.4,
+    wave_amount=2e8,
+):
+    """横盘 → 4 次涨停（峰值）→ 回踩若干天，成交额按 peak 比例缩放。"""
+    wave = [10, 2, -2, 10, 1, -1, 1, 10, 1, -1, 1, 0.5, -1, 1, 0.5, 10, 0.5, 0.5, 0.5, 0.5]
+    closes = [10.0] * 45
+    for change in wave:
+        closes.append(round(closes[-1] * (1 + change / 100.0), 4))
+    peak = closes[-1]
+    target = peak * (1 + pullback_pct / 100.0)
+    for index in range(pullback_days):
+        closes.append(round(peak + (target - peak) * (index + 1) / pullback_days, 4))
+    pct = [None] + [
+        round((closes[index] / closes[index - 1] - 1) * 100.0, 4) for index in range(1, len(closes))
+    ]
+    amounts = [1e8] * 45 + [wave_amount] * len(wave) + [wave_amount * pullback_amount] * pullback_days
+    bars = _bars(closes, amounts=amounts, pct=pct)
+    for bar in bars:
+        bar["high"] = bar["close"]
+        bar["low"] = bar["close"]
+    return bars
+
+
+def test_wave_pullback_matches_shallow_shrinking_pullback(config) -> None:
+    """用户口径：回踩要浅、要缩量、守住 MA10，才算还能看。"""
+    bars = _pullback_bars(pullback_pct=-2.0, pullback_amount=0.4)
+    hit = st.detect_wave_pullback(bars, "main", config["wave_pullback"])
+
+    assert hit is not None
+    assert hit["pullback_pct"] == pytest.approx(-2.0, abs=0.1)
+    assert hit["volume_shrink"] <= 0.8
+    assert hit["peak_age_days"] == 4
+    assert hit["limit_up_days"] == 4
+    assert hit["invalid_price"] == pytest.approx(hit["peak_price"] * 0.92, abs=0.02)
+    assert hit["wave_gain_pct"] >= 35
+
+
+def test_wave_pullback_rejects_too_deep_pullback(config) -> None:
+    """回踩太深就作废（用户原话：不然就完了）；8%~12% 那一档回放最差，已收紧到 -8%。"""
+    assert st.detect_wave_pullback(_pullback_bars(pullback_pct=-9.0), "main", config["wave_pullback"]) is None
+    assert st.detect_wave_pullback(_pullback_bars(pullback_pct=-15.0), "main", config["wave_pullback"]) is None
+
+
+def test_wave_pullback_rejects_pullback_on_volume(config) -> None:
+    """回踩不缩量 = 出货，不是健康回踩。"""
+    bars = _pullback_bars(pullback_pct=-5.0, pullback_amount=1.2)
+    assert st.detect_wave_pullback(bars, "main", config["wave_pullback"]) is None
+
+
+def test_wave_pullback_rejects_break_below_ma10(config) -> None:
+    bars = _pullback_bars(pullback_pct=-7.5, pullback_amount=0.4)
+    closes = [bar["close"] for bar in bars]
+    assert closes[-1] < sum(closes[-10:]) / 10.0, "构造前提：收盘已跌破 MA10"
+    assert st.detect_wave_pullback(bars, "main", config["wave_pullback"]) is None
+
+
+def test_wave_pullback_expires_when_peak_too_old(config) -> None:
+    """峰值过去太久就不再看：回踩观察有时效。"""
+    bars = _pullback_bars(pullback_pct=-5.0, pullback_days=4)
+    # 再横 8 天：峰值距今 12 天，超过默认 10 天
+    closes = [bar["close"] for bar in bars]
+    extra = [closes[-1]] * 8
+    pct = [None] + [
+        round((extra[index] / (closes[-1] if index == 0 else extra[index - 1]) - 1) * 100.0, 4)
+        for index in range(len(extra))
+    ]
+    tail = _bars(closes + extra, amounts=[1e8] * (len(closes) + len(extra)), pct=[None] * len(closes) + pct[1:])
+    for bar in tail:
+        bar["high"] = bar["close"]
+        bar["low"] = bar["close"]
+    assert st.detect_wave_pullback(tail, "main", config["wave_pullback"]) is None
+
+
+def test_wave_signals_carry_sparkline_closes(config) -> None:
+    """列表里的迷你 K 线：取最近 30 个收盘价，缺值不补。"""
+    wave = st.detect_wave_up("600001", "main", _wave_bars(), config["wave_up"])
+    assert wave is not None and len(wave["spark"]) == st.SPARK_POINTS
+    assert all(isinstance(value, float) for value in wave["spark"])
+
+    pullback = st.detect_wave_pullback(_pullback_bars(pullback_pct=-2.0), "main", config["wave_pullback"])
+    assert pullback is not None and len(pullback["spark"]) == st.SPARK_POINTS
+
+
+def _climb_bars(
+    *,
+    base_days=45,
+    step=1.2,
+    climb_days=20,
+    pullback_pct=0.0,
+    pullback_days=2,
+    recover_days=2,
+):
+    """横盘 → 小涨 → （可选）浅回撤并快速收回，用于「小涨连绵」判定。"""
+    closes = [10.0] * base_days
+    for _ in range(climb_days):
+        closes.append(round(closes[-1] * (1 + step / 100.0), 4))
+    if pullback_pct:
+        peak = closes[-1]
+        target = peak * (1 - pullback_pct / 100.0)
+        for index in range(pullback_days):
+            closes.append(round(peak + (target - peak) * (index + 1) / pullback_days, 4))
+        for index in range(recover_days):
+            closes.append(round(target + (peak * 1.01 - target) * (index + 1) / recover_days, 4))
+    pct = [None] + [
+        round((closes[index] / closes[index - 1] - 1) * 100.0, 4) for index in range(1, len(closes))
+    ]
+    bars = _bars(closes, pct=pct)
+    for bar in bars:
+        bar["high"] = bar["close"]
+        bar["low"] = bar["close"]
+    return bars
+
+
+def test_slow_climb_matches_steady_small_rises(config) -> None:
+    bars = _climb_bars(pullback_pct=6.0, recover_days=2)
+    hit = st.detect_slow_climb(bars, config["slow_climb"], cap=100.0)
+
+    assert hit is not None
+    assert hit["grade"] == "A"
+    assert hit["phase"] == "climbing"
+    assert hit["up_day_ratio"] >= 0.55
+    assert hit["median_abs_ret"] <= 2.5
+    assert hit["max_pullback_pct"] == pytest.approx(-6.0, abs=0.3)
+    assert hit["recovery_days"] <= 5
+    assert len(hit["spark"]) == st.SPARK_POINTS
+
+
+def test_slow_climb_grade_b_allows_bigger_but_fast_recovery(config) -> None:
+    """冰山那种「回调大一点」：-18% 但在 5 个交易日内收回，记 B 档。"""
+    bars = _climb_bars(pullback_pct=18.0, pullback_days=3, recover_days=4)
+    hit = st.detect_slow_climb(bars, config["slow_climb"], cap=60.0)
+    assert hit is not None and hit["grade"] == "B"
+
+
+def test_slow_climb_rejects_too_deep_or_slow_recovery(config) -> None:
+    assert st.detect_slow_climb(
+        _climb_bars(pullback_pct=26.0, pullback_days=3, recover_days=3), config["slow_climb"], cap=60.0
+    ) is None, "回撤超过 22% 作废"
+    assert st.detect_slow_climb(
+        _climb_bars(pullback_pct=6.0, recover_days=8), config["slow_climb"], cap=60.0
+    ) is None, "收回超过 5 个交易日作废"
+
+
+def test_slow_climb_enforces_float_cap_band(config) -> None:
+    bars = _climb_bars()
+    assert st.detect_slow_climb(bars, config["slow_climb"], cap=30.0) is None, "小于 40 亿不列"
+    assert st.detect_slow_climb(bars, config["slow_climb"], cap=400.0) is None, "大于 300 亿不列"
+    assert st.detect_slow_climb(bars, config["slow_climb"], cap=None) is None, "没有市值不猜"
+
+
+def test_slow_climb_rejects_big_daily_swings(config) -> None:
+    """名字叫小涨：单日波动太大就不是这种运作模式。"""
+    closes = [10.0] * 45
+    for index in range(20):
+        closes.append(round(closes[-1] * (1.06 if index % 2 == 0 else 0.95), 4))
+    pct = [None] + [
+        round((closes[index] / closes[index - 1] - 1) * 100.0, 4) for index in range(1, len(closes))
+    ]
+    bars = _bars(closes, pct=pct)
+    for bar in bars:
+        bar["high"] = bar["close"]
+        bar["low"] = bar["close"]
+    assert st.detect_slow_climb(bars, config["slow_climb"], cap=100.0) is None
+
+
+HOT_SEAT = "国泰海通证券股份有限公司南京太平南路证券营业部"
+RETAIL_SEAT = "东方财富证券股份有限公司拉萨金融城南环路证券营业部"
+
+
+def _write_lhb_day(root: Path, day: str, net_buy: float, seats: list) -> None:
+    events = {"as_of": day, "events": [{"code": "000521", "net_buy": net_buy}]}
+    (root / f"events_{day}.json").write_text(json.dumps(events), encoding="utf-8")
+    (root / f"seats_{day}.json").write_text(json.dumps({"seats": seats}), encoding="utf-8")
+
+
+def test_load_lhb_flow_tracks_repeated_hot_seat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """龙虎榜「资金来回接力」= 同一游资营业部多日出现在买方，机构/港资/东财席位分开算。"""
+    lhb_dir = tmp_path / "lhb"
+    lhb_dir.mkdir()
+    for day, net in (("20261118", 1e8), ("20261119", 5e7), ("20261120", 3e7)):
+        _write_lhb_day(
+            lhb_dir,
+            day,
+            net,
+            [
+                {"code": "000521", "side": "buy", "agency": HOT_SEAT, "net": net},
+                {"code": "000521", "side": "buy", "agency": RETAIL_SEAT, "net": 1e7},
+                {"code": "000521", "side": "buy", "agency": "深股通专用", "net": 2e7},
+                {"code": "000521", "side": "buy", "agency": "机构专用", "net": 1e7},
+                {"code": "000521", "side": "sell", "agency": HOT_SEAT, "net": -9e8},
+            ],
+        )
+    monkeypatch.setattr(st, "LHB_DIR", lhb_dir)
+
+    flow = st.load_lhb_flow("2026-11-20", 20)["000521"]
+    assert flow["seat"] == HOT_SEAT
+    assert flow["seat_days"] == 3, "同一营业部 3 天出现在买方"
+    assert flow["seat_net_wan"] == pytest.approx(18000.0, abs=0.01), "卖方记录不参与接力合计"
+    assert flow["north_wan"] == pytest.approx(6000.0, abs=0.01)
+    assert flow["inst_wan"] == pytest.approx(3000.0, abs=0.01)
+    assert flow["retail_days"] == 3, "东财（拉萨系）单独记天数，不算接力"
+    assert flow["days"] == 3
+
+
+def test_load_lhb_flow_ignores_hot_seats_that_only_sold(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lhb_dir = tmp_path / "lhb"
+    lhb_dir.mkdir()
+    for day in ("20261119", "20261120"):
+        _write_lhb_day(
+            lhb_dir,
+            day,
+            -2e7,
+            [
+                {"code": "000521", "side": "buy", "agency": HOT_SEAT, "net": -5e7},
+                {"code": "000521", "side": "buy", "agency": "开源证券股份有限公司西安西大街证券营业部", "net": 2e7},
+            ],
+        )
+    monkeypatch.setattr(st, "LHB_DIR", lhb_dir)
+
+    flow = st.load_lhb_flow("2026-11-20", 20)["000521"]
+    assert flow["seat"] == "开源证券股份有限公司西安西大街证券营业部", "只买过一次且净买为正的才排进来"
+    assert flow["seat_days"] == 2
+
+
+def test_seat_helpers_classify_and_shorten() -> None:
+    assert st._seat_kind("机构专用") == "inst"
+    assert st._seat_kind("沪股通专用") == "north"
+    assert st._seat_kind(RETAIL_SEAT) == "retail"
+    assert st._seat_kind(HOT_SEAT) == "hot"
+    assert st._seat_kind("") == ""
+    assert st._short_seat(HOT_SEAT) == "国泰海通证券南京太平南路"
+    assert st._short_seat(None) is None
+
+
+def test_slow_climb_carries_lhb_relay_fields(config) -> None:
+    bars = _climb_bars()
+    flow = {
+        "days": 6,
+        "net_wan": 8000.0,
+        "inst_wan": 3000.0,
+        "north_wan": 1200.0,
+        "seat": "国信证券股份有限公司浙江互联网分公司",
+        "seat_days": 5,
+        "seat_net_wan": 2600.0,
+        "retail_days": 2,
+    }
+    hit = st.detect_slow_climb(bars, config["slow_climb"], cap=100.0, lhb=flow)
+
+    assert hit is not None
+    assert hit["lhb_seat_short"] == "国信证券浙江互联网分公司"
+    assert hit["lhb_seat_days"] == 5
+    assert hit["lhb_north_wan"] == pytest.approx(1200.0)
+    assert hit["lhb_retail_days"] == 2
+
+
+def test_slow_climb_sort_prefers_relay_over_bigger_gain() -> None:
+    relay = {"code": "000521", "grade": "A", "lhb_seat_days": 4, "lhb_net_wan": 5000.0, "chg20_pct": 12.0}
+    no_relay = {"code": "000158", "grade": "A", "lhb_seat_days": 1, "lhb_net_wan": 16000.0, "chg20_pct": 29.0}
+    sold = {"code": "002584", "grade": "A", "lhb_seat_days": 0, "lhb_net_wan": -32000.0, "chg20_pct": 21.0}
+
+    ordered = sorted([no_relay, sold, relay], key=lambda item: st.slow_climb_sort_key(item, 3))
+    assert [item["code"] for item in ordered] == ["000521", "000158", "002584"]
+
+
+def test_stall_liquidity_gate_drops_finance_and_big_caps(config) -> None:
+    """用户口径：横盘里「证券、中国建筑这样」的是垃圾——大金融/大盘央企横着不动没弹性。"""
+    cfg = config["stall"]
+    amounts = [6e8] * 20  # 20 日均额 6 亿
+
+    assert st.stall_liquidity_gate(cfg, "华泰证券", 1200.0, amounts) is None, "证券直接剔除"
+    assert st.stall_liquidity_gate(cfg, "兴业银行", 300.0, amounts) is None, "银行直接剔除"
+    assert st.stall_liquidity_gate(cfg, "中国建筑", 1900.0, amounts) is None, "流通 1900 亿不列"
+
+    ok = st.stall_liquidity_gate(cfg, "招商南油", 167.0, amounts)
+    assert ok is not None
+    assert ok["nmc_yi"] == pytest.approx(167.0)
+    assert ok["turn20_pct"] == pytest.approx(6e8 / (167.0 * 1e8) * 100, abs=0.01)
+    assert ok["chips_stable"] is False
+
+
+def test_stall_liquidity_gate_keeps_low_turnover_but_marks_chips_stable(config) -> None:
+    """用户口径：换手低不等于坏——筹码稳定，有人玩的时候一拉就起来，所以只标不卡。"""
+    cfg = config["stall"]
+    thin = [2.0e7] * 20  # 20 日均额 2000 万，流通 200 亿 → 换手 0.1%
+    ok = st.stall_liquidity_gate(cfg, "某某股份", 200.0, thin)
+    assert ok is not None, "低换手不再硬过滤"
+    assert ok["chips_stable"] is True
+    assert ok["turn20_pct"] == pytest.approx(0.1, abs=0.01)
+
+    # 需要时可以自己开下限（turn20_pct_min > 0）
+    strict = dict(cfg, turn20_pct_min=1.0)
+    assert st.stall_liquidity_gate(strict, "某某股份", 200.0, thin) is None
+    # 没有市值快照时只做关键词剔除，保持历史回填可用
+    assert st.stall_liquidity_gate(cfg, "某某股份", None, thin, cap_available=False) is not None
+
+
+def _steady_climb(total_pct: float, days: int = 20, spike_days: int = 0) -> list:
+    """稳步上涨；spike_days 给前几天放大涨幅，用来在「单日波动小」的前提下把累计涨幅做高。"""
+    spike = (1 + total_pct / 100.0) ** (1.0 / days) - 1.0
+    if spike_days:
+        rest = days - spike_days
+        spike = 0.09
+        residual = (1 + total_pct / 100.0) / ((1 + spike) ** spike_days)
+        small = residual ** (1.0 / rest) - 1.0
+    else:
+        small = spike
+    closes = [10.0] * 45
+    for index in range(days):
+        step = spike if index < spike_days else small
+        closes.append(round(closes[-1] * (1 + step), 4))
+    pct = [None] + [
+        round((closes[index] / closes[index - 1] - 1) * 100.0, 4) for index in range(1, len(closes))
+    ]
+    bars = _bars(closes, pct=pct)
+    for bar in bars:
+        bar["high"] = bar["close"]
+        bar["low"] = bar["close"]
+    return bars
+
+
+def test_slow_climb_has_no_upper_gain_cap(config) -> None:
+    """用户口径：涨多了也照样列，用 stage 标阶段，取舍由用户判断。"""
+    hit = st.detect_slow_climb(
+        _steady_climb(76.0, spike_days=4), config["slow_climb"], cap=100.0
+    )
+
+    assert hit is not None, "20 日 +70% 以上的上涨也要列出来（旧口径 40% 上限会漏掉）"
+    assert hit["chg20_pct"] >= 70.0
+    assert hit["stage"] == "extended"
+
+
+def test_slow_climb_stage_buckets(config) -> None:
+    early = st.detect_slow_climb(_steady_climb(10.0), config["slow_climb"], cap=100.0)
+    mid = st.detect_slow_climb(_steady_climb(25.0), config["slow_climb"], cap=100.0)
+
+    assert early is not None and early["stage"] == "early"
+    assert mid is not None and mid["stage"] == "mid"
+
+
+def test_slow_climb_still_rejects_volatile_runs(config) -> None:
+    """不设涨幅上限 ≠ 放弃「小涨」：波动大的加速段依然不算。"""
+    closes = [10.0] * 45
+    for index in range(20):
+        closes.append(round(closes[-1] * (1.05 if index % 2 == 0 else 0.96), 4))
+    pct = [None] + [
+        round((closes[index] / closes[index - 1] - 1) * 100.0, 4) for index in range(1, len(closes))
+    ]
+    bars = _bars(closes, pct=pct)
+    for bar in bars:
+        bar["high"] = bar["close"]
+        bar["low"] = bar["close"]
+    assert st.detect_slow_climb(bars, config["slow_climb"], cap=100.0) is None

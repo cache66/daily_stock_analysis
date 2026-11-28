@@ -40,6 +40,32 @@ def test_label_prefers_bucket_label() -> None:
     assert ledger._label_of("hundred_day_high") == "百日新高"
 
 
+def _samples(n: int):
+    return [
+        {
+            "source": "hundred_day_high",
+            "code": f"60{index:04d}",
+            "signal_date": "2026-11-20",
+            "ret1": 0.01,
+            "ret3": 0.02,
+            "ret5": 0.03,
+        }
+        for index in range(n)
+    ]
+
+
+def test_aggregate_details_keep_all_by_default() -> None:
+    """账本明细默认不截断：界面要能看到全部样本（用户 2026-11-26 反馈）。"""
+    rows = ledger._aggregate(_samples(35), {})
+    assert rows[0]["n"] == 35
+    assert len(rows[0]["details"]) == 35
+
+
+def test_aggregate_details_limit_is_optional() -> None:
+    rows = ledger._aggregate(_samples(35), {}, detail_limit=10)
+    assert len(rows[0]["details"]) == 10
+
+
 def _payload(**overrides):
     base = {
         "as_of": "2026-11-20",

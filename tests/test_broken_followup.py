@@ -149,3 +149,63 @@ def test_day_return_is_single_day_not_cumulative() -> None:
     assert fu.day_return(t2, base) == pytest.approx(-0.01, abs=1e-6)
     assert fu.day_return(None, base) is None
     assert fu.day_return(t1, None) is None
+
+
+def test_track_progress_expires_after_window_without_rise() -> None:
+    """观察窗口内没有像样反弹：满 5 个交易日就到期，不再观察。"""
+    dates = ["2026-11-17", "2026-11-18", "2026-11-19", "2026-11-20", "2026-11-23", "2026-11-24"]
+    series = [{"date": day, "day_ret": 0.005, "cum_ret": 0.005 * (index + 1)} for index, day in enumerate(dates[1:])]
+    track = fu.track_progress(dates[0], dates[-1], dates, series)
+    assert track["elapsed_days"] == 5
+    assert track["status"] == "expired" and track["expired"] is True
+    assert track["triggered"] is False
+    assert "可以不再观察" in track["reason"]
+
+
+def test_track_progress_marks_triggered_and_watching() -> None:
+    dates = ["2026-11-20", "2026-11-23", "2026-11-24"]
+    triggered = fu.track_progress(
+        dates[0], dates[-1], dates, [{"date": dates[1], "day_ret": 0.06, "cum_ret": 0.06}]
+    )
+    assert triggered["status"] == "triggered" and triggered["expired"] is False
+    assert "像样反弹" in triggered["reason"]
+
+    # 急跌后的 3.8% 反抽不算「像样反弹」：只有单日 ≥5% 或累计 ≥3% 才算
+    dead_cat = fu.track_progress(
+        dates[0], dates[-1], dates,
+        [
+            {"date": dates[1], "day_ret": -0.08, "cum_ret": -0.08},
+            {"date": dates[2], "day_ret": 0.038, "cum_ret": -0.046},
+        ],
+    )
+    assert dead_cat["status"] == "watching" and dead_cat["triggered"] is False
+
+    watching = fu.track_progress(
+        dates[1], dates[-1], dates, [{"date": dates[2], "day_ret": 0.004, "cum_ret": 0.004}]
+    )
+    assert watching["status"] == "watching"
+    assert watching["days_left"] == fu.OBSERVE_WINDOW_DAYS - 1
+
+    pending = fu.track_progress(dates[-1], dates[-1], dates, [])
+    assert pending["status"] == "pending" and pending["elapsed_days"] == 0
+
+    # 有后续交易日但没有收盘数据（停牌/数据缺失）时不猜走势，也不当成到期
+    no_data = fu.track_progress(dates[0], dates[-1], dates, [])
+    assert no_data["status"] == "no_data" and no_data["expired"] is False
+
+
+def test_expired_rows_are_counted_in_summary(monkeypatch, tmp_path) -> None:
+    dates = ["2026-11-17", "2026-11-18", "2026-11-19", "2026-11-20", "2026-11-23", "2026-11-24"]
+    pools = {"2026-11-17": [{"code": "600010", "name": "没人回来", "amount": 6e8, "break_count": 1}]}
+    closes = [10.0, 10.05, 10.0, 10.02, 10.01, 10.03]
+    flows = {"600010": {day: {"close": close} for day, close in zip(dates, closes)}}
+    _stub(monkeypatch, tmp_path, dates=dates, pools=pools, flows=flows)
+
+    payload = fu.build_broken_followup("2026-11-24", days=6, per_day=5, with_ticks=False)
+    row = payload["groups"][0]["rows"][0]
+
+    assert row["followup"]["track"]["status"] == "expired"
+    assert [point["date"] for point in row["followup"]["series"]] == dates[1:]
+    assert payload["summary"]["expired"] == 1
+    assert payload["summary"]["watching"] == 0
+    assert payload["groups"][0]["expired_count"] == 1

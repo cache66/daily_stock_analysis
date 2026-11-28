@@ -1,0 +1,929 @@
+# -*- coding: utf-8 -*-
+"""今日热榜：东财人气榜 + 飙升榜 + 个股热度关键词 + AI 归纳「为什么热」。
+
+用户口径（2026-11-27）：
+「东方财富有热板，就是最热的股票……你添加一下关于几个热板的显示到每日复盘，
+同时要知道为啥热，也就是 ai 分析」。
+
+三层数据：
+
+1. **人气榜**（`stock_hot_rank_em`）：东财 App 上被看得最多的 100 只，代表散户注意力；
+2. **飙升榜**（`stock_hot_up_em`）：排名较昨日提升最多的 100 只，代表**新进注意力**
+   ——比人气榜更早，往往是当天/次日盘面的先行指标；
+3. **热度关键词**（`stock_hot_keyword_em`，逐只）：东财给每只票绑定的概念标签与热度值，
+   直接回答「为什么这只票被搜」——例如华胜天成 → 算力 4272 / 信创 1633。
+
+热度关键词贵在**客观**（是平台给的标签+热度，不是模型编的）；AI 只做归纳与排序，
+不臆造原因。重复上榜、排名跃迁、热度关键词集中度三类信号一起看。
+
+产物：``data/cache/hot_board/hot_<YYYYMMDD>.json``（同日重跑覆盖，幂等）。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+CACHE_DIR = PROJECT_ROOT / "data" / "cache" / "hot_board"
+SCHEMA = 1
+DEFAULT_TOP = 15
+KEYWORD_TOP = 2
+
+
+def _cache_path(as_of: str) -> Path:
+    return CACHE_DIR / f"hot_{as_of.replace('-', '')}.json"
+
+
+def _env_int(name: str, default: int, *, minimum: int = 1, maximum: int = 100) -> int:
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = int(float(str(raw).strip()))
+    except (TypeError, ValueError):
+        return default
+    return min(maximum, max(minimum, value))
+
+
+def normalize_code(value: Any) -> str:
+    """``SZ002242`` / ``002242`` / ``sz002242`` → ``002242``。"""
+    text = str(value or "").strip().upper()
+    if len(text) > 6 and text[:2] in ("SZ", "SH", "BJ"):
+        text = text[2:]
+    return text.zfill(6) if text.isdigit() else text
+
+
+def _num(value: Any) -> Optional[float]:
+    try:
+        import math
+
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+# ---------------------------------------------------------------- 取数
+
+
+def load_hot_rank() -> List[Dict[str, Any]]:
+    """东财人气榜（被看得最多的 100 只）。"""
+    import akshare as ak
+
+    from data_provider.akshare_fetcher import akshare_call_with_timeout_retry
+
+    frame = akshare_call_with_timeout_retry(
+        ak.stock_hot_rank_em, timeout=30.0, call_name="ak.stock_hot_rank_em", attempts=2
+    )
+    rows: List[Dict[str, Any]] = []
+    for _, row in frame.iterrows():
+        code = normalize_code(row.get("代码"))
+        if not code:
+            continue
+        rows.append(
+            {
+                "code": code,
+                "name": str(row.get("股票名称") or "").strip(),
+                "rank": int(_num(row.get("当前排名")) or 0),
+                "price": _num(row.get("最新价")),
+                "change_pct": _num(row.get("涨跌幅")),
+            }
+        )
+    return rows
+
+
+def load_hot_up() -> List[Dict[str, Any]]:
+    """东财飙升榜（排名较昨日提升最多）：比人气榜更早的新进注意力。"""
+    import akshare as ak
+
+    from data_provider.akshare_fetcher import akshare_call_with_timeout_retry
+
+    frame = akshare_call_with_timeout_retry(
+        ak.stock_hot_up_em, timeout=30.0, call_name="ak.stock_hot_up_em", attempts=2
+    )
+    rows: List[Dict[str, Any]] = []
+    for _, row in frame.iterrows():
+        code = normalize_code(row.get("代码"))
+        if not code:
+            continue
+        rows.append(
+            {
+                "code": code,
+                "name": str(row.get("股票名称") or "").strip(),
+                "rank": int(_num(row.get("当前排名")) or 0),
+                "rank_jump": int(_num(row.get("排名较昨日变动")) or 0),
+                "price": _num(row.get("最新价")),
+                "change_pct": _num(row.get("涨跌幅")),
+            }
+        )
+    return rows
+
+
+def load_hot_keywords(code: str, *, top: int = KEYWORD_TOP) -> List[Dict[str, Any]]:
+    """某只票的热度关键词（概念名 + 热度值）：直接回答「为什么它在热榜」。"""
+    import akshare as ak
+
+    market = "SH" if code.startswith(("6", "9")) else ("BJ" if code.startswith(("4", "8")) else "SZ")
+    try:
+        frame = ak.stock_hot_keyword_em(symbol=f"{market}{code}")
+    except Exception:  # noqa: BLE001 - 单只失败不影响整张榜
+        return []
+    if frame is None or len(frame) == 0:
+        return []
+    if "热度" in frame.columns:
+        frame = frame.sort_values("热度", ascending=False)
+    rows: List[Dict[str, Any]] = []
+    for _, row in frame.head(max(1, top)).iterrows():
+        concept = str(row.get("概念名称") or "").strip()
+        if not concept:
+            continue
+        rows.append({"concept": concept, "heat": int(_num(row.get("热度")) or 0)})
+    return rows
+
+
+# ---------------------------------------------------------------- 组装
+
+
+def build_hot_board(
+    as_of: str,
+    *,
+    top: int = DEFAULT_TOP,
+    keyword_top: int = KEYWORD_TOP,
+    fetch_keywords: bool = True,
+) -> Dict[str, Any]:
+    """合并人气榜 + 飙升榜，补热度关键词，给出「重复上榜 / 排名跃迁」交叉信号。
+
+    纯数据层：不调 LLM。AI 归纳由 ``enrich_with_ai`` 单独完成，便于测试与降级。
+    """
+    failures: List[str] = []
+    rank_rows: List[Dict[str, Any]] = []
+    up_rows: List[Dict[str, Any]] = []
+    try:
+        rank_rows = load_hot_rank()
+    except Exception as exc:  # noqa: BLE001 - 单源失败仍可出飙升榜
+        failures.append(f"人气榜: {type(exc).__name__}: {str(exc)[:80]}")
+    try:
+        up_rows = load_hot_up()
+    except Exception as exc:  # noqa: BLE001
+        failures.append(f"飙升榜: {type(exc).__name__}: {str(exc)[:80]}")
+
+    merged: Dict[str, Dict[str, Any]] = {}
+    for row in rank_rows:
+        merged[row["code"]] = {**row, "up_rank": None, "rank_jump": None}
+    for row in up_rows:
+        existing = merged.get(row["code"])
+        if existing:
+            existing["up_rank"] = row["rank"]
+            existing["rank_jump"] = row["rank_jump"]
+        else:
+            merged[row["code"]] = {**row, "rank": None}
+
+    for row in merged.values():
+        row["in_rank"] = bool(row.get("rank"))
+        row["in_up"] = bool(row.get("up_rank"))
+        # 两个榜都在 = 存量注意力 + 新进注意力同时命中，信号最强
+        row["both"] = row["in_rank"] and row["in_up"]
+
+    # 两个榜几乎不重叠（实测重叠仅 1 只）：各取各的前 N，并列展示，
+    # 不能用「人气榜前 N + 飙升榜补位」否则会把飙升榜的新票全部丢掉
+    rank_pool = sorted(
+        (row for row in merged.values() if row.get("rank")), key=lambda row: row["rank"]
+    )[: max(1, top)]
+    # 人气榜：主榜（rows），逐只补热度关键词
+    picked: List[Dict[str, Any]] = []
+    for row in rank_pool:
+        picked.append(
+            {
+                **row,
+                "board": "rank",
+                "keywords": load_hot_keywords(row["code"], top=keyword_top) if fetch_keywords else [],
+            }
+        )
+    # 飙升榜：单独一组，直接用原始飙升榜按“排名提升”排序。
+    # 不能走 merged 去重——飙升榜前 100 里约 99 只同时也在人气榜前 100 内，
+    # 一旦按 code 去重就只剩 1 只（2026-11-27 实测）。
+    rank_by_code = {row["code"]: row for row in rank_rows}
+    up_list: List[Dict[str, Any]] = []
+    for row in sorted(up_rows, key=lambda item: -int(item.get("rank_jump") or 0))[: max(1, top)]:
+        base = rank_by_code.get(row["code"]) or {}
+        up_list.append(
+            {
+                **row,
+                "rank": base.get("rank"),
+                "both": bool(base),
+                "board": "up",
+                "keywords": load_hot_keywords(row["code"], top=keyword_top) if fetch_keywords else [],
+            }
+        )
+
+    # 概念集中度：两榜合计指向同一概念的次数越多 → 越是今天的真主线
+    concept_counts: Dict[str, int] = {}
+    for row in picked + up_list:
+        for keyword in row.get("keywords") or []:
+            concept = keyword["concept"]
+            concept_counts[concept] = concept_counts.get(concept, 0) + 1
+    hot_concepts = sorted(concept_counts.items(), key=lambda kv: -kv[1])[:8]
+
+    return {
+        "schema": SCHEMA,
+        "as_of": as_of,
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "status": "ok" if (picked or up_list) else "limited",
+        "failures": failures,
+        "source": "eastmoney_hot_rank",
+        "rows": picked,
+        "up_rows": up_list,
+        "hot_concepts": [{"concept": name, "count": count} for name, count in hot_concepts],
+        "coverage": {
+            "rank_rows": len(rank_rows),
+            "up_rows": len(up_rows),
+            "picked": len(picked),
+            "up_picked": len(up_list),
+            "both": sum(1 for row in picked if row.get("both")),
+        },
+        "limitations": [
+            "东财人气榜是 App 内「被看次数」排名，不是持仓，也不是资金流；"
+            "顽主杯（淘股吧实盘赛）的持仓明细需登录，本仓库不抓取",
+            "飙升榜是「较昨日排名提升」，可能受单条新闻或大 V 一句话放大，需人工确认",
+            "热度关键词是东财给个股绑定的概念标签 + 热度值，不是官方涨因说明",
+            "两榜分开读：人气榜=存量注意力（多为已在连板/大市值热度股），"
+            "飙升榜=当天突然被搜（小票/新题材，常见北交所、科创板）",
+        ],
+    }
+
+
+def save_hot_board(as_of: str, payload: Dict[str, Any]) -> Path:
+    path = _cache_path(as_of)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def load_hot_board(as_of: str) -> Optional[Dict[str, Any]]:
+    path = _cache_path(as_of)
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("schema") != SCHEMA:
+        return None
+    return payload
+
+
+def latest_hot_board(as_of: str) -> Optional[Dict[str, Any]]:
+    """不晚于 as_of 的最近一份（历史页面绝不读未来数据）。"""
+    if not CACHE_DIR.is_dir():
+        return None
+    compact = as_of.replace("-", "")
+    candidates = sorted(
+        path for path in CACHE_DIR.glob("hot_*.json") if path.stem.replace("hot_", "") <= compact
+    )
+    for path in reversed(candidates):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(payload, dict) and payload.get("schema") == SCHEMA:
+            return payload
+    return None
+
+
+# ---------------------------------------------------------------- AI 归纳
+
+
+AI_PROMPT = """你在帮 A 股短线交易者读今天的东方财富热榜。数据是客观的：人气榜排名（被看次数）、飙升榜排名（较昨日提升）、以及东财给每只票绑定的概念标签与热度值。
+
+数据分两组，必须分开读：
+- 人气榜 = 存量注意力（被看次数排名，多为已在连板/大市值的票）；
+- 飙升榜 = 当天排名跃迁（突然被搜，多为小票/新题材，常见北交所、科创板）。
+两榜几乎不重叠，这是正常现象，不要说「某榜数据缺失」。
+
+任务：
+1. 用一句话说清今天的主线（哪个概念在两榜合计里出现最多），并说明注意力是集中在人气榜（延续）还是飙升榜（新启动）；
+2. 从两组里挑 3~5 只最值得盯的票，写明它属于哪组、榜内位置，以及概念标签说明什么；
+3. 指出 1 个反方风险（热度已高、涨幅已大、概念拥挤）。
+
+硬规则：
+- 不许编造概念、公告、业绩、事件，只能用我给的概念标签和涨跌幅；
+- 不许把「没有飙升榜数据」当成数据缺失，只能说该组为空；
+- 不许给买卖点、目标价、仓位建议；
+- 中文，总长 300 字以内，用 3 段：主线 / 值得盯 / 风险。
+
+只输出正文，不要 JSON，不要标题外的寒暄。"""
+
+
+def build_ai_prompt(payload: Dict[str, Any], *, limit: int = 12) -> str:
+    def pack(row: Dict[str, Any], board: str) -> Dict[str, Any]:
+        return {
+            "榜单": board,
+            "code": row.get("code"),
+            "name": row.get("name"),
+            "涨跌幅": row.get("change_pct"),
+            "榜内排名": row.get("rank") if board == "人气榜" else row.get("up_rank"),
+            "较昨日排名提升": row.get("rank_jump"),
+            "概念标签": [f"{k['concept']}({k['heat']})" for k in row.get("keywords") or []],
+        }
+
+    rank_rows = [pack(row, "人气榜") for row in (payload.get("rows") or [])[:limit]]
+    up_rows = [pack(row, "飙升榜") for row in (payload.get("up_rows") or [])[:limit]]
+    concepts = payload.get("hot_concepts") or []
+    return (
+        AI_PROMPT
+        + f"\n\n交易日：{payload.get('as_of')}\n概念集中度（两榜合计）："
+        + json.dumps(concepts, ensure_ascii=False)
+        + "\n人气榜（存量注意力）：\n"
+        + json.dumps(rank_rows, ensure_ascii=False)
+        + "\n飙升榜（当天排名跃迁，新进注意力）：\n"
+        + json.dumps(up_rows, ensure_ascii=False)
+    )
+
+
+def attach_summary(payload: Dict[str, Any], summary: Optional[str]) -> Dict[str, Any]:
+    """把 AI 归纳写进快照；为空时保留数据、标注 ``summary_status``，不编内容。"""
+    text = str(summary or "").strip()
+    return {
+        **payload,
+        "ai_summary": text or None,
+        "summary_status": "ok" if text else "missing",
+        "summary_generated_at": datetime.now().isoformat(timespec="seconds") if text else None,
+    }
+
+
+# ---------------------------------------------------------------- 逐只「为什么热」
+#
+# 用户口径（2026-11-28）：「AI 说为什么热好像不是很详细……四川长虹我就是不知道为啥，
+# 常山北明热我知道，是国产替代、华为概念」。
+#
+# 结论：光给个总述没用，要**逐只**说清「今天发生了什么」。所以这里先从本地已有产物
+# 里攒客观证据（概念标签 / 涨停炸板与首封时间 / 近 5 日涨幅 / 相关快讯标题 /
+# 龙虎榜净买），再用一次 LLM 把证据压成一句话；LLM 失败就退回证据原文，绝不编。
+
+REASON_PROMPT = """你在给 A 股短线交易者逐只解释「这只票今天为什么被搜」。
+
+每句话必须同时包含两块信息：
+1. 【今天的事实】今天最直接的触发：涨停/涨幅、龙虎榜净买、快讯标题、近 5 日涨幅（有哪个写哪个）；
+2. 【概念标签】东财给它绑定的最主要 1~2 个概念，例如「信创」「军民融合」「算力」。
+   用户就是靠这个概念标签理解「为什么热」的（例：常山北明 = 信创/国产软件）。
+
+硬规则：
+- 只能用我给的事实，禁止编造公告、业绩、订单、政策、机构观点；
+- 没有消息就直接写「暂无消息」，不要用「市场关注」「资金青睐」这类空话；
+- 每只 ≤ 30 个汉字，中文标点；
+- 只输出 JSON 数组，不要解释文字：
+[{"code": "600839", "why": "…"}, …]"""
+
+
+def _load_review_snapshot(as_of: str) -> Dict[str, Any]:
+    """当日复盘快照（涨停/炸板，含首封时间与连板数）；读不到返回空。"""
+    try:
+        from src.services.market_review_service import _load_cache
+
+        return _load_cache(as_of) or {}
+    except Exception:  # noqa: BLE001 - 证据缺失不影响热榜
+        return {}
+
+
+def _load_news_items(as_of: str) -> List[Dict[str, Any]]:
+    try:
+        from scripts.fetch_market_news import load_news
+
+        return list((load_news(as_of, fallback_latest=True) or {}).get("items") or [])
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _load_lhb_events(as_of: str) -> Dict[str, Dict[str, Any]]:
+    """当日龙虎榜**个股级**净买与上榜原因（``data/cache/lhb/events_<date>.json``）。
+
+    不用席位表累加：同一笔成交会同时出现在买方席与卖方席，累加会重复计算。
+    """
+    path = PROJECT_ROOT / "data" / "cache" / "lhb" / f"events_{as_of.replace('-', '')}.json"
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    result: Dict[str, Dict[str, Any]] = {}
+    for row in payload.get("events") or []:
+        code = str(row.get("code") or "")
+        if code:
+            result[code] = {
+                "net_buy": float(row.get("net_buy") or 0.0),
+                "reason": str(row.get("reason") or ""),
+            }
+    return result
+
+
+def _load_ret5(as_of: str, codes: List[str]) -> Dict[str, Dict[str, Any]]:
+    """近 5 / 20 日涨幅（本地行情库，只查这几只，很快）。"""
+    if not codes:
+        return {}
+    import sqlite3
+
+    db_path = PROJECT_ROOT / "data" / "stock_analysis.db"
+    if not db_path.is_file():
+        return {}
+    placeholders = ",".join("?" for _ in codes)
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return {}
+    try:
+        rows = conn.execute(
+            f"""
+            with w as (
+              select code, date, coalesce(close_adj, close) as close,
+                     row_number() over (partition by code order by date desc) as rn
+              from stock_daily
+              where date <= ? and code in ({placeholders})
+            )
+            select code,
+                   max(case when rn=1 then close end),
+                   max(case when rn=6 then close end),
+                   max(case when rn=21 then close end)
+            from w group by code
+            """,
+            (as_of, *codes),
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    finally:
+        conn.close()
+    result: Dict[str, Dict[str, Any]] = {}
+    for code, last, five, twenty in rows:
+        if not last or not five:
+            continue
+        result[str(code)] = {
+            "ret5": round((last / five - 1) * 100, 2) if five else None,
+            "ret20": round((last / twenty - 1) * 100, 2) if twenty else None,
+        }
+    return result
+
+
+def _fmt_seal(row: Dict[str, Any]) -> str:
+    """涨停/炸板行 → 「首封 09:35 · 3 连板」这种可核对的描述。"""
+    parts: List[str] = []
+    seal = row.get("first_seal") or row.get("seal_time")
+    if seal:
+        parts.append(f"首封 {str(seal)[:5]}")
+    boards = row.get("boards") or row.get("consecutive_boards")
+    if boards:
+        parts.append(f"{int(boards)} 连板")
+    if row.get("break_time"):
+        parts.append(f"炸于 {str(row['break_time'])[:5]}")
+    return " · ".join(parts)
+
+
+def collect_evidence(rows: List[Dict[str, Any]], *, as_of: str) -> None:
+    """给每只票补客观证据（就地写 row['evidence'] 与 row['why_fallback']）。
+
+    证据只来自本地已有产物：复盘快照（涨停/炸板）、快讯、龙虎榜、行情库。
+    任何一项缺失都只是少一条证据，不影响其它。
+    """
+    review = _load_review_snapshot(as_of)
+    news_items = _load_news_items(as_of)
+    lhb_events = _load_lhb_events(as_of)
+    codes = [str(row.get("code")) for row in rows if row.get("code")]
+    rets = _load_ret5(as_of, codes)
+
+    limit_up = {str(row.get("code")): row for row in (review.get("limit_up") or []) if row.get("code")}
+    broken = {str(row.get("code")): row for row in (review.get("broken") or []) if row.get("code")}
+
+    for row in rows:
+        code = str(row.get("code") or "")
+        name = str(row.get("name") or "")
+        evidence: Dict[str, Any] = {}
+        why: List[str] = []
+
+        if code in limit_up:
+            detail = _fmt_seal(limit_up[code])
+            evidence["limit_up"] = detail or "涨停"
+            why.append(f"今天涨停（{detail}）" if detail else "今天涨停")
+        elif code in broken:
+            detail = _fmt_seal(broken[code])
+            evidence["broken"] = detail or "炸板"
+            why.append(f"今天炸板（{detail}）" if detail else "今天炸板")
+        else:
+            # 盘中复盘快照还没生成时，用榜单自带的涨幅反推「是不是涨停」，
+            # 这是热榜最直接的「为什么被搜」——四川长虹那种就是涨停带起来的。
+            change = _num(row.get("change_pct"))
+            limit = 19.8 if code.startswith(("300", "301", "688")) else 9.8
+            if change is not None and change >= limit:
+                evidence["limit_up"] = f"涨停 {change:+.2f}%"
+                why.append(f"今日涨停 {change:+.2f}%")
+            elif change is not None and abs(change) >= 5:
+                evidence["surge"] = change
+                why.append(f"今日 {change:+.2f}%")
+
+        ret = rets.get(code) or {}
+        if ret:
+            evidence["ret5"] = ret.get("ret5")
+            evidence["ret20"] = ret.get("ret20")
+            if (ret.get("ret5") or 0) >= 8:
+                why.append(f"近 5 日 {ret['ret5']:+.1f}%")
+
+        if code in lhb_events:
+            event = lhb_events[code]
+            net = event.get("net_buy") or 0.0
+            evidence["lhb_net_wan"] = round(net / 1e4, 0)
+            if event.get("reason"):
+                evidence["lhb_reason"] = event["reason"]
+            why.append(f"龙虎榜净买 {net / 1e4:+.0f} 万")
+
+        titles: List[str] = []
+        if name and len(name) >= 2:
+            for item in news_items:
+                text = f"{item.get('title') or ''} {item.get('summary') or ''}"
+                if name in text or (code and code in text):
+                    titles.append(str(item.get("title") or "").strip())
+                if len(titles) >= 2:
+                    break
+        if titles:
+            evidence["news"] = titles
+            why.append(f"消息：{titles[0][:24]}")
+
+        keywords = [f"{k['concept']}({k['heat']})" for k in (row.get("keywords") or [])]
+        if keywords:
+            evidence["concepts"] = keywords
+            # 概念标签就是「为什么热」的主体证据：常山北明 → 信创/国产软件，
+            # 四川长虹 → 军民融合/信创。始终挂在原因里，不要因为已经有涨幅就省掉。
+            why.append("概念 " + "、".join(keywords[:2]))
+        if not why:
+            why.append("东财未给概念标签，也没有消息，只说明今天被搜得多")
+
+        row["evidence"] = evidence
+        row["why_fallback"] = "；".join(why)[:90]
+
+
+def build_reason_prompt(rows: List[Dict[str, Any]], *, limit: int = 12) -> str:
+    packed = [
+        {
+            "code": row.get("code"),
+            "name": row.get("name"),
+            "涨幅": row.get("change_pct"),
+            "概念标签": (row.get("evidence") or {}).get("concepts") or [],
+            "涨停/炸板": (row.get("evidence") or {}).get("limit_up")
+            or (row.get("evidence") or {}).get("broken"),
+            "近5日涨幅": (row.get("evidence") or {}).get("ret5"),
+            "龙虎榜净买万元": (row.get("evidence") or {}).get("lhb_net_wan"),
+            "龙虎榜上榜原因": (row.get("evidence") or {}).get("lhb_reason"),
+            "相关快讯": (row.get("evidence") or {}).get("news") or [],
+        }
+        for row in rows[:limit]
+    ]
+    return REASON_PROMPT + "\n\n证据：\n" + json.dumps(packed, ensure_ascii=False)
+
+
+def parse_reasons(text: str) -> Dict[str, str]:
+    """从 LLM 输出里抠出 {code: why}；解析失败返回空（调用方退回证据原文）。"""
+    raw = str(text or "").strip()
+    start = raw.find("[")
+    end = raw.rfind("]")
+    if start < 0 or end <= start:
+        return {}
+    try:
+        data = json.loads(raw[start : end + 1])
+    except json.JSONDecodeError:
+        return {}
+    result: Dict[str, str] = {}
+    for item in data if isinstance(data, list) else []:
+        if not isinstance(item, dict):
+            continue
+        code = normalize_code(item.get("code"))
+        why = str(item.get("why") or "").strip()
+        if code and why:
+            result[code] = why[:60]
+    return result
+
+
+def attach_reasons(payload: Dict[str, Any], reasons: Optional[Dict[str, str]]) -> Dict[str, Any]:
+    """把逐只「为什么热」写回 rows / up_rows；LLM 缺失时用证据原文兜底。"""
+    reasons = reasons or {}
+    for key in ("rows", "up_rows"):
+        for row in payload.get(key) or []:
+            code = str(row.get("code") or "")
+            row["why"] = reasons.get(code) or row.get("why_fallback")
+            row["why_src"] = "ai" if code in reasons else ("evidence" if row.get("why") else None)
+    return {
+        **payload,
+        "reason_status": "ok" if reasons else "missing",
+        "reason_generated_at": datetime.now().isoformat(timespec="seconds") if reasons else None,
+    }
+
+
+def generate_reasons(
+    rows: List[Dict[str, Any]],
+    *,
+    batch: int = 8,
+    generate: Optional[Any] = None,
+) -> Dict[str, str]:
+    """分批让 LLM 写「为什么热」，返回 {code: 一句话}。
+
+    一次性喂 24 只时模型会返回空（实测 deepseek-v4-flash），所以按 ``batch`` 切块；
+    任何一块失败都只是那几只退回证据原文，不影响其它块。
+    """
+    if not rows:
+        return {}
+    writer = generate
+    if writer is None:
+        from src.analyzer import GeminiAnalyzer
+
+        analyzer = GeminiAnalyzer()
+        writer = lambda prompt: analyzer.generate_text(prompt, max_tokens=2000, temperature=0.2)  # noqa: E731
+
+    reasons: Dict[str, str] = {}
+    for start in range(0, len(rows), max(1, batch)):
+        chunk = rows[start : start + max(1, batch)]
+        try:
+            text = writer(build_reason_prompt(chunk, limit=len(chunk)))
+        except Exception:  # noqa: BLE001 - 单批失败不影响其它批
+            continue
+        reasons.update(parse_reasons(str(text or "")))
+    return reasons
+
+
+# ---------------------------------------------------------------- 政策 / 外部催化
+#
+# 用户口径（2026-11-28）：「你还少了一点，为啥国产最近热……要从最近国家政策上来看，
+# 是不是最近国家或者地区要大力发展国产替代，同时是不是外网限制算力卡。这样涨的逻辑
+# 就很通了，有时候上涨都是外界信息催化的」。
+#
+# 所以热榜除了「逐只为什么热」，还要一段**板块级的催化说明**：为什么这一整条线在热。
+# 证据来自本地已有的两类快讯（政策/产业快讯 + 市场快讯）近 N 天窗口，按政策/外部限制
+# 关键词筛出来后交给 LLM 归纳；没有证据就直说没有，不许编政策。
+
+CATALYST_WORDS = (
+    # 国内政策
+    "国常会", "国务院", "政治局", "中央经济", "发改委", "工信部", "科技部", "财政部",
+    "央行", "证监会", "国资委", "十五五", "规划", "专项", "试点", "指导意见", "行动方案",
+    "补贴", "税收优惠", "国产替代", "自主可控", "信创", "首台套", "国产化", "支持",
+    # 外部限制
+    "出口管制", "限制出口", "制裁", "实体清单", "关税", "断供", "禁售", "禁令",
+    "美国", "荷兰", "日本", "欧盟", "台积电", "英伟达", "GPU", "算力卡", "HBM",
+    "光刻", "先进制程", "供应链",
+    # 产业景气
+    "订单", "招标", "中标", "涨价", "提价", "供不应求", "缺口", "扩产", "量产",
+)
+
+# 政策 / 外部限制类：热榜解释最需要的「催化」，排在前面
+POLICY_WORDS = (
+    "国常会", "国务院", "政治局", "中央经济", "发改委", "工信部", "科技部", "财政部",
+    "央行", "证监会", "国资委", "十五五", "规划", "指导意见", "行动方案", "补贴",
+    "税收优惠", "国产替代", "自主可控", "信创", "首台套", "国产化", "替代",
+    "出口管制", "限制出口", "制裁", "实体清单", "关税", "断供", "禁售", "禁令",
+    "反制", "管制清单", "芯片法案", "AI芯片", "算力卡", "HBM", "光刻机",
+)
+
+# 产业景气类：算力订单、扩产这类，属于「需求/供给」证据
+INDUSTRY_WORDS = ("订单", "招标", "中标", "涨价", "提价", "供不应求", "缺口", "扩产", "量产")
+
+# 外部限制类：措辞很活（「出口管制」「限制对华AI芯片出口」「禁令」都算），
+# 所以除了固定词，还要看「出口 + 限制/管制/禁止」这种组合。
+EXTERNAL_WORDS = (
+    "出口管制", "限制出口", "出口限制", "制裁", "实体清单", "关税", "断供",
+    "禁售", "禁令", "反倾销", "对华限制", "长臂管辖",
+)
+
+
+# 科技/成长主线词：用来判断一条政策/外部新闻是不是真与今天的主线沾边
+TECH_WORDS = (
+    "芯片", "半导体", "算力", "AI", "人工智能", "光刻", "GPU", "HBM", "存储",
+    "通信", "5G", "6G", "软件", "信创", "国产", "自主可控", "数据中心", "服务器",
+    "机器人", "军工", "创新药", "新能源", "锂电", "光伏", "储能",
+)
+
+# 强政策词：这类宏观新闻默认保留（即使不直接提主线），弱宏观（央行/财政数据等）不强留
+STRONG_POLICY_WORDS = (
+    "国常会", "国务院", "政治局", "中央经济", "十五五", "发改委", "工信部",
+    "科技部", "证监会", "国资委", "规划", "指导意见", "行动方案", "自主可控",
+)
+
+
+def _catalyst_kind(text: str) -> str:
+    """给政策/产业新闻打标签：外部限制 > 政策 > 产业 > 其它。"""
+    if any(word in text for word in EXTERNAL_WORDS):
+        return "外部"
+    if "出口" in text and any(word in text for word in ("限制", "管制", "禁止")):
+        return "外部"
+    if any(word in text for word in POLICY_WORDS):
+        return "政策"
+    if any(word in text for word in INDUSTRY_WORDS):
+        return "产业"
+    return "其它"
+
+
+MACRO_PROMPT = """你是 A 股宏观—产业映射的分析师。任务：解释**今天热榜主线为什么热**，
+要从政策与外部事件讲，而不是只重复概念标签。
+
+输入有两块：
+1. 今天热榜的概念集中度（哪些概念出现最多）；
+2. 近几天的政策 / 产业 / 外部限制类新闻标题（带日期）。
+
+请输出 3~5 条要点（每条一句话，尽量短）：
+- 第一条说清「主线是什么」（引用概念集中度）；
+- 中间几条说清「催化来自哪」：国内政策（部委/会议/规划/补贴）、外部限制（出口管制/制裁/
+  断供/关税）、产业景气（订单/涨价/供不应求），每条必须引用我给到的新闻标题里的事实；
+- 最后一条说风险或「催化剂是否已被price in」。
+
+硬规则：
+- 只能引用我给到的新闻标题里出现的事实，禁止补充你不知道的政策名称、文号、金额；
+- 如果新闻里没有对应证据，直接写「近 N 天没有找到明确政策催化」，不许编；
+- 不给个股买卖点、目标价、仓位建议；
+- 中文，150 字以内，分条输出，用「- 」开头。"""
+
+
+def _flash_items(date_str: str) -> List[Dict[str, Any]]:
+    """政策/产业快讯（`news_flash_service` 的当日产物，带 evaluation）。"""
+    try:
+        from src.services.news_flash_service import load_daily
+
+        return list((load_daily(date_str) or {}).get("items") or [])
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _recent_dates(as_of: str, days: int) -> List[str]:
+    """as_of 往前数 days 个自然日（含当日），倒序。"""
+    from datetime import date as _date
+    from datetime import timedelta
+
+    try:
+        anchor = _date.fromisoformat(as_of)
+    except (TypeError, ValueError):
+        anchor = _date.today()
+    return [(anchor - timedelta(days=offset)).isoformat() for offset in range(0, max(1, days))]
+
+
+def collect_catalysts(
+    as_of: str,
+    *,
+    days: int = 10,
+    limit: int = 40,
+    concepts: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """近 N 天政策/产业/外部限制类新闻（政策类排前，去重后按类别+时间排序）。
+
+    三类来源：
+    - 政策快讯（``news_flash``，有 evaluation，可带力度）；
+    - 市场快讯（东财 + 同花顺，覆盖面广）；
+    - **新浪全球直播**（``fetch_market_news.load_global_items``）：出口管制、制裁、
+      关税这类外部消息常常不带「A股」字样，只有这个源能捞到。
+
+    只保留命中 ``CATALYST_WORDS`` 的条目，并标 ``kind``：
+    ``政策``/``外部``（优先级最高）、``产业``（订单/涨价/扩产）。
+    """
+    seen: set = set()
+    out: List[Dict[str, Any]] = []
+
+    def push_item(item: Dict[str, Any], fallback_date: str) -> None:
+        title = str(item.get("title") or "").strip()
+        if not title or title in seen:
+            return
+        text = f"{title} {item.get('summary') or ''}"
+        if not any(word in text for word in CATALYST_WORDS):
+            return
+        seen.add(title)
+        kind = _catalyst_kind(text)
+        # 与主线无关的稿子不值得占证据位：外部/产业类必须沾科技词或命中概念；
+        # 政策类只保留强政策（国常会/部委/规划），央行数据、大额存单这类过滤掉。
+        topic_relevant = any(str(word) in text for word in (concepts or []) if str(word).strip()) or any(
+            word in text for word in TECH_WORDS
+        )
+        if kind != "政策" and not topic_relevant:
+            return
+        if kind == "政策" and not topic_relevant and not any(word in text for word in STRONG_POLICY_WORDS):
+            return
+        evaluation = item.get("evaluation") or {}
+        out.append(
+            {
+                "date": str(item.get("published_at") or fallback_date)[:10],
+                "title": title,
+                "kind": kind,
+                "source": item.get("source") or "",
+                "relevant": topic_relevant,
+                "sectors": evaluation.get("sectors") or [],
+                "strength": evaluation.get("strength"),
+            }
+        )
+
+    # 全球直播只有最近一小段（带 90 分钟文件缓存），放在最前面判断，避免被日循环截断
+    try:
+        from scripts.fetch_market_news import load_global_items
+
+        for item in load_global_items(as_of) or []:
+            push_item(item, as_of)
+    except Exception:  # noqa: BLE001 - 全球源失败不影响其它来源
+        pass
+
+    for date_str in _recent_dates(as_of, days):
+        items = _flash_items(date_str)
+        try:
+            from scripts.fetch_market_news import load_news
+
+            items += list((load_news(date_str) or {}).get("items") or [])
+        except Exception:  # noqa: BLE001
+            pass
+        for item in items:
+            push_item(item, date_str)
+        if len(out) >= limit:
+            break
+
+    order = {"政策": 0, "外部": 0, "产业": 1, "其它": 2}
+    # 先按时间倒序，再「沾主线概念 → 政策/外部 → 其它」分组（稳定排序）
+    out.sort(key=lambda row: row["date"], reverse=True)
+    out.sort(key=lambda row: order.get(row["kind"], 9))
+    out.sort(key=lambda row: 0 if row.get("relevant") else 1)
+    return out[:limit]
+
+
+def build_macro_prompt(payload: Dict[str, Any], catalysts: List[Dict[str, Any]]) -> str:
+    concepts = payload.get("hot_concepts") or []
+    concept_text = "、".join(f"{item['concept']}×{item['count']}" for item in concepts[:6]) or "无"
+    lines = "\n".join(f"- [{row.get('kind') or '其它'}] {row['date']} {row['title']}" for row in catalysts[:30])
+    return (
+        MACRO_PROMPT
+        + f"\n\n交易日：{payload.get('as_of')}"
+        + f"\n概念集中度（热榜两榜合计）：{concept_text}"
+        + f"\n\n近几天政策/产业/外部限制新闻（共 {len(catalysts)} 条，政策与外部排在前，其次是产业）：\n"
+        + (lines or "（没有抓到相关政策/产业新闻）")
+    )
+
+
+def attach_macro(
+    payload: Dict[str, Any],
+    note: Optional[str],
+    catalysts: Optional[List[Dict[str, Any]]] = None,
+    *,
+    src: Optional[str] = None,
+) -> Dict[str, Any]:
+    """写入板块级催化说明；没有就标 missing，并保留证据供页面折叠查看。"""
+    text = str(note or "").strip()
+    # 只展示前 12 条（已按「沾主线概念 → 政策/外部 → 产业」排好），总数单独给，
+    # 避免把央行利率、大额存单这类无关政策稿一次性铺满卡片。
+    evidence = (catalysts or [])[:12]
+    return {
+        **payload,
+        "macro_note": text or None,
+        "macro_status": "ok" if text else "missing",
+        "macro_src": (src or "ai") if text else "missing",
+        "macro_evidence": evidence,
+        "macro_evidence_total": len(catalysts or []),
+    }
+
+
+def _fallback_macro(payload: Dict[str, Any], catalysts: List[Dict[str, Any]]) -> str:
+    """LLM 失败时的确定性兜底：直接按 政策 / 产业 / 外部 罗列抓到的标题事实。
+
+    这样即使模型返回空，卡片也不会只剩「没生成」——用户仍能看到这周到底有什么消息。
+    """
+    concepts = payload.get("hot_concepts") or []
+    concept_text = "、".join(f"{item['concept']}×{item['count']}" for item in concepts[:5]) or "无"
+    lines = [f"- 主线：{concept_text}"]
+
+    def pick(kind: str, n: int = 2) -> List[Dict[str, Any]]:
+        return [row for row in catalysts if row.get("kind") == kind][:n]
+
+    for kind, label in (("政策", "政策"), ("产业", "产业"), ("外部", "外部")):
+        rows = pick(kind)
+        if rows:
+            lines.append(f"- {label}：" + "；".join(f"{row['date']} {row['title'][:28]}" for row in rows))
+        elif kind == "外部":
+            lines.append("- 外部：近几天没有找到明确的出口管制/制裁/断供新闻")
+    lines.append("- 提示：以上只是抓到的标题事实，不含涨跌判断；催化剂是否已被 price in 要看个股位置")
+    return "\n".join(lines)
+
+
+def generate_macro(payload: Dict[str, Any], *, generate: Optional[Any] = None) -> tuple:
+    """生成「为什么这条线在热」的催化说明，返回 (说明文本, 证据列表, 来源)。
+
+    来源取值：``ai``（LLM 归纳）/ ``evidence``（LLM 失败，用抓到的标题事实兜底）/
+    ``missing``（连证据都没有）。LLM 空返回很常见（deepseek 偶发），所以重试一次再兜底。
+    """
+    concepts = [str(item.get("concept") or "") for item in (payload.get("hot_concepts") or [])[:6]]
+    catalysts = collect_catalysts(str(payload.get("as_of") or ""), concepts=concepts)
+    if not catalysts:
+        return "", [], "missing"
+    writer = generate
+    if writer is None:
+        from src.analyzer import GeminiAnalyzer
+
+        analyzer = GeminiAnalyzer()
+        writer = lambda prompt: analyzer.generate_text(prompt, max_tokens=1200, temperature=0.3)  # noqa: E731
+    prompt = build_macro_prompt(payload, catalysts)
+    for _attempt in range(2):
+        try:
+            text = str(writer(prompt) or "").strip()
+        except Exception:  # noqa: BLE001 - 催化说明失败不影响热榜数据
+            text = ""
+        if text:
+            return text, catalysts, "ai"
+    return _fallback_macro(payload, catalysts), catalysts, "evidence"

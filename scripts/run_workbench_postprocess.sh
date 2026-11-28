@@ -91,6 +91,14 @@ run_step cards scripts/build_experience_cards.py --as-of "$board_date" || true
 run_step board scripts/build_today_board.py --date "$board_date" || true
 # 复盘缓存（东财涨停/炸板池）：失败只降级为日线近似，不阻塞后续步骤
 run_step review scripts/build_market_review.py --date "$board_date" || true
+# 今日热榜（东财人气/飙升榜 + 热度关键词 + AI 归纳）：只出注意力，不选票
+run_step hot_board scripts/build_hot_board.py --as-of "$board_date" || true
+# 聚焦池（注意力 × 资金 × 结构，10~15 只）：依赖 hot_board 与 review
+run_step focus_pool scripts/build_focus_pool.py --as-of "$board_date" || true
+# ⑧ 强势票（近 5 日涨幅，读本地行情库）：依赖行情同步与 review 打标
+run_step strong_watch scripts/build_strong_watch.py --as-of "$board_date" || true
+# 炸板窗口（③ 卡片要看的首封后跌破时间与炸板瞬间成交额）：只补缺失，失败不阻断
+run_step break_windows scripts/fill_break_windows.py --date "$board_date" || true
 # 当日快讯（东财/同花顺/新浪）：单源失败不阻断首页
 run_step news scripts/fetch_market_news.py --date "$board_date" || true
 # 数据源体检（只记录可用性/降级，不阻断链路）
@@ -114,6 +122,8 @@ run_step ledger scripts/build_review_ledger.py --as-of "$board_date" || true
 run_step weekly scripts/build_weekly_review.py --as-of "$board_date" || true
 # 首页缓存预热：让浏览器冷启动直接命中 data/cache/workbench
 run_step home scripts/build_workbench_home.py --date "$board_date" || true
+# 炸板后跟踪（独立页面）：逐只拉资金流/炸板时段，现算很慢，夜间先落缓存
+run_step broken_followup scripts/build_broken_followup.py --date "$board_date" || true
 if (( sync_rc == 0 && regime_rc == 0 && stats_rc == 0 )); then
   run_step preview scripts/build_workbench_preview.py --date "$board_date" || true
 else

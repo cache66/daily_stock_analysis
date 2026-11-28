@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -100,7 +101,12 @@ def _fetch_ths(limit: int) -> List[Dict[str, Any]]:
     return rows
 
 
-def _fetch_sina(limit: int) -> List[Dict[str, Any]]:
+def _fetch_sina_raw(limit: int) -> List[Dict[str, Any]]:
+    """新浪全球直播**原始**条目（不做 A 股相关性过滤）。
+
+    政策/外部催化（出口管制、制裁、关税这类）经常不带「A股/沪指」字样，
+    用 ``_is_market_relevant`` 先筛一遍会把它们丢掉，所以单独开放原始接口。
+    """
     import akshare as ak
 
     frame = _call(ak.stock_info_global_sina)
@@ -108,7 +114,7 @@ def _fetch_sina(limit: int) -> List[Dict[str, Any]]:
     for _, row in frame.head(limit).iterrows():
         published = _published(row.get("时间"))
         content = _text(row.get("内容"))
-        if not _is_market_relevant(content):
+        if not content:
             continue
         rows.append(
             {
@@ -122,6 +128,49 @@ def _fetch_sina(limit: int) -> List[Dict[str, Any]]:
             }
         )
     return rows
+
+
+def _fetch_sina(limit: int) -> List[Dict[str, Any]]:
+    return [row for row in _fetch_sina_raw(limit) if _is_market_relevant(row.get("summary") or "")]
+
+
+def load_global_items(
+    as_of: str,
+    *,
+    max_age_minutes: int = 90,
+    limit: int = 120,
+) -> List[Dict[str, Any]]:
+    """近一段时间的全球直播条目（带磁盘缓存，默认 90 分钟内不重抓）。
+
+    用户口径（2026-11-28）：「不需要那么及时，几分钟的差距、旧的新闻都可以更迟一点」，
+    所以这里用文件缓存兜底：热榜刷新再频繁也不会反复打新浪接口。
+    """
+    path = CACHE_DIR / f"global_{str(as_of).replace('-', '')}.json"
+    if path.is_file():
+        try:
+            cached = json.loads(path.read_text(encoding="utf-8"))
+            age_min = (time.time() - float(cached.get("_ts") or 0)) / 60
+            if age_min <= max_age_minutes and cached.get("items"):
+                return list(cached["items"])
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            pass
+    try:
+        items = _fetch_sina_raw(limit)
+    except Exception:  # noqa: BLE001 - 抓不到就用旧缓存（可能为空）
+        try:
+            cached = json.loads(path.read_text(encoding="utf-8"))
+            return list(cached.get("items") or [])
+        except (OSError, json.JSONDecodeError):
+            return []
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        path.write_text(
+            json.dumps({"_ts": time.time(), "as_of": as_of, "items": items}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+    return items
 
 
 # A 股/国内财经专属词（用于相关性分层；不是"财经通用词"，避免把海外财报也误判成 A 股）
@@ -295,8 +344,17 @@ def save_news(as_of: str, payload: Dict[str, Any]) -> Path:
     return path
 
 
-def load_news(as_of: str) -> Optional[Dict[str, Any]]:
+def load_news(as_of: str, *, fallback_latest: bool = False) -> Optional[Dict[str, Any]]:
+    """读当日快讯快照。
+
+    ``fallback_latest=True`` 时，当日没有就退到最近一份（按文件名日期倒序）。
+    复盘日可能是上一个交易日（例如周末看周五的复盘），而快讯是「现在」的，
+    没有回退会导致手动刷新后依然读不到刚抓到的条目。
+    """
     path = cache_path(as_of)
+    if not path.is_file() and fallback_latest:
+        candidates = sorted(CACHE_DIR.glob("news_*.json"), reverse=True)
+        path = candidates[0] if candidates else path
     if not path.is_file():
         return None
     try:

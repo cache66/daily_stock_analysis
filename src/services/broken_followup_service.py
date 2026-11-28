@@ -15,6 +15,7 @@
 口径：
 - 「主力」= 超大单 + 大单；「散户」= 中单 + 小单；
 - 「修复」= 炸板日之后的最高收盘价重新站上炸板日收盘价；「已站稳」= 最新收盘价站上；
+- 观察窗口 5 个交易日：窗口内没有一次「单日 ≥3%」或「累计 ≥3%」的反弹就标记「不再观察」；
 - 判定标签只描述事实组合，不构成买卖建议。
 """
 
@@ -32,13 +33,34 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CACHE_DIR = PROJECT_ROOT / "data" / "cache" / "broken_followup"
 FLOW_DIR = PROJECT_ROOT / "data" / "cache" / "fund_flow_hist"
 CLOSES_DIR = PROJECT_ROOT / "data" / "cache" / "daily_closes"
-FOLLOWUP_SCHEMA = 8
+FOLLOWUP_SCHEMA = 11
 FLOW_SCHEMA = 1
 CLOSES_SCHEMA = 1
+
+# 炸板后的观察窗口：满 N 个交易日仍然没有一次像样反弹，就标记「不再观察」
+OBSERVE_WINDOW_DAYS = 5
+# 「像样反弹」的口径：窗口内任一日涨幅 ≥5%（资金强攻），或相对炸板日收盘累计涨 ≥3%（真的修复）
+TRACK_TRIGGER_DAY_RET = 0.05
+TRACK_TRIGGER_CUM_RET = 0.03
+DEFAULT_LOOKBACK_DAYS = 10
+DEFAULT_PER_DAY = 8
 
 
 def _cache_path(as_of: str, days: int, per_day: int) -> Path:
     return CACHE_DIR / f"followup_{as_of.replace('-', '')}_{days}d_{per_day}.json"
+
+
+def cached_followup(
+    as_of: str,
+    *,
+    days: int = DEFAULT_LOOKBACK_DAYS,
+    per_day: int = DEFAULT_PER_DAY,
+) -> Optional[Dict[str, Any]]:
+    """只读磁盘缓存（首页摘要用，不触发任何取数）。"""
+    payload = _load_json(_cache_path(as_of, days, per_day))
+    if payload and payload.get("schema") == FOLLOWUP_SCHEMA:
+        return payload
+    return None
 
 
 def _load_json(path: Path) -> Optional[Dict[str, Any]]:
@@ -79,30 +101,9 @@ def _num(value: Any) -> Optional[float]:
 
 def _avg_amount(codes: List[str], before_date: str, window: int = 20) -> Dict[str, float]:
     """事件日之前 window 个交易日的平均成交额（不含事件日，避免前视）。"""
-    from sqlalchemy import text
+    from src.services.amount_baseline import average_amount
 
-    from src.storage import DatabaseManager
-
-    if not codes:
-        return {}
-    db = DatabaseManager.get_instance()
-    placeholders = ",".join(f":c{i}" for i in range(len(codes)))
-    params: Dict[str, Any] = {f"c{i}": code for i, code in enumerate(codes)}
-    params["d"] = before_date
-    with db.session_scope() as session:
-        rows = session.execute(
-            text(
-                f"select code, date, amount from stock_daily "
-                f"where code in ({placeholders}) and date < :d order by code, date desc"
-            ),
-            params,
-        ).fetchall()
-    buckets: Dict[str, List[float]] = {}
-    for code, _day, amount in rows:
-        values = buckets.setdefault(str(code), [])
-        if len(values) < window and amount:
-            values.append(float(amount))
-    return {code: sum(values) / len(values) for code, values in buckets.items() if values}
+    return average_amount(codes, before_date, window=window)
 
 
 def _flow_cache_candidates(code: str, as_of: str) -> List[Path]:
@@ -191,6 +192,74 @@ def day_return(value: Optional[float], prev: Optional[float]) -> Optional[float]
     return round(value / prev - 1, 4)
 
 
+def _elapsed_trading_days(break_date: str, as_of: str, dates: List[str]) -> int:
+    """炸板日到 as_of 之间的交易日数（as_of 当天记 0）。"""
+    index = {day: position for position, day in enumerate(dates)}
+    if break_date not in index or as_of not in index:
+        return 0
+    return max(0, index[as_of] - index[break_date])
+
+
+def track_progress(
+    break_date: str,
+    as_of: str,
+    dates: List[str],
+    series: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """炸板后走势与「还要不要继续观察」。
+
+    用户口径（2026-11-24）：观察窗口内一直没有像样反弹，就不必再盯。
+    「像样反弹」= 任一日单日涨幅 ≥ 5%，或相对炸板日收盘累计涨 ≥ 3%；
+    满 ``OBSERVE_WINDOW_DAYS`` 个交易日仍未出现则标记 ``expired``（不再观察）。
+    """
+    day_values = [row["day_ret"] for row in series if row.get("day_ret") is not None]
+    cum_values = [row["cum_ret"] for row in series if row.get("cum_ret") is not None]
+    max_day_ret = max(day_values) if day_values else None
+    max_cum_ret = max(cum_values) if cum_values else None
+    triggered_day = max_day_ret is not None and max_day_ret >= TRACK_TRIGGER_DAY_RET
+    triggered_cum = max_cum_ret is not None and max_cum_ret >= TRACK_TRIGGER_CUM_RET
+    triggered = triggered_day or triggered_cum
+    elapsed = _elapsed_trading_days(break_date, as_of, dates)
+
+    if elapsed <= 0:
+        status = "pending"
+        reason = "当天炸板，还没有后续交易日可供判断"
+    elif not series:
+        status = "no_data"
+        reason = "后续交易日没有收盘数据（停牌或数据源缺失），不猜走势也不判断到期"
+    elif triggered:
+        status = "triggered"
+        if triggered_day and triggered_cum:
+            reason = f"最高单日 {max_day_ret * 100:.1f}%，累计最高 {max_cum_ret * 100:.1f}%"
+        elif triggered_day:
+            reason = f"最高单日 {max_day_ret * 100:.1f}%"
+        else:
+            reason = f"相对炸板日收盘累计最高 {max_cum_ret * 100:.1f}%"
+        reason = f"窗口内出现过像样反弹：{reason}"
+    elif elapsed < OBSERVE_WINDOW_DAYS:
+        status = "watching"
+        reason = f"还差 {OBSERVE_WINDOW_DAYS - elapsed} 个交易日到观察窗口结束"
+    else:
+        status = "expired"
+        peak = f"{max_day_ret * 100:.1f}%" if max_day_ret is not None else "数据不足"
+        reason = (
+            f"{elapsed} 个交易日没有一次 ≥{TRACK_TRIGGER_DAY_RET * 100:.0f}% 的反弹"
+            f"（最高单日 {peak}），也没有站回炸板日收盘，可以不再观察"
+        )
+
+    return {
+        "window_days": OBSERVE_WINDOW_DAYS,
+        "elapsed_days": elapsed,
+        "days_left": max(0, OBSERVE_WINDOW_DAYS - elapsed),
+        "max_day_ret": max_day_ret,
+        "max_cum_ret": max_cum_ret,
+        "triggered": triggered,
+        "expired": status == "expired",
+        "status": status,
+        "reason": reason,
+    }
+
+
 def _label(
     main: Optional[float],
     retail: Optional[float],
@@ -224,8 +293,8 @@ def _label(
 def build_broken_followup(
     as_of: str,
     *,
-    days: int = 5,
-    per_day: int = 8,
+    days: int = DEFAULT_LOOKBACK_DAYS,
+    per_day: int = DEFAULT_PER_DAY,
     refresh: bool = False,
     with_ticks: bool = True,
     tick_limit: int = 12,
@@ -251,7 +320,7 @@ def build_broken_followup(
             "limitations": [],
         }
 
-    # 1) 每个交易日的炸板事件（按成交额取前 per_day 只）
+    # 1) 每个交易日的炸板事件：先按成交额预筛一批，再按模型分数留前 per_day 只
     events: List[Dict[str, Any]] = []
     for day in dates:
         try:
@@ -347,6 +416,19 @@ def build_broken_followup(
 
         recovered = bool(max_close and base_close and max_close >= base_close)
         held = bool(latest and base_close and latest >= base_close)
+        series: List[Dict[str, Any]] = []
+        previous_close = base_close
+        for day, close in closes:
+            series.append(
+                {
+                    "date": day,
+                    "close": round(close, 3),
+                    "day_ret": day_ret(close, previous_close),
+                    "cum_ret": ret(close),
+                }
+            )
+            previous_close = close
+        track = track_progress(item["break_date"], as_of, dates, series)
         main = base.get("main")
         main_ratio = base.get("main_ratio")
         fund_source = "eastmoney" if base else "none"
@@ -399,6 +481,7 @@ def build_broken_followup(
                 },
                 "followup": {
                     "days": [day for day, _ in closes],
+                    "series": series,
                     "t1_close": t1,
                     "t2_close": t2,
                     "latest_close": latest,
@@ -409,8 +492,10 @@ def build_broken_followup(
                     "t2_day_ret": day_ret(t2, t1),
                     "latest_ret": ret(latest),
                     "max_close": max_close,
+                    "max_day_ret": track["max_day_ret"],
                     "recovered": recovered,
                     "held": held,
+                    "track": track,
                 },
                 "label": _label(main, retail, recovered, held, bool(closes), fund_source),
                 "amount_ratio": amount_ratio,
@@ -479,6 +564,7 @@ def build_broken_followup(
                 "break_date": day,
                 "count": len(rows),
                 "big_amount": sum(1 for row in rows if (row.get("amount") or 0) >= 5e8),
+                "expired_count": sum(1 for row in rows if row["followup"]["track"]["expired"]),
                 "rows": rows,
             }
         )
@@ -514,6 +600,11 @@ def build_broken_followup(
     ]
 
     total = sum(len(group["rows"]) for group in ordered_groups)
+    all_rows = [row for group in ordered_groups for row in group["rows"]]
+    track_counts: Dict[str, int] = {}
+    for row in all_rows:
+        status = row["followup"]["track"]["status"]
+        track_counts[status] = track_counts.get(status, 0) + 1
     payload = {
         "schema": FOLLOWUP_SCHEMA,
         "as_of": as_of,
@@ -536,6 +627,13 @@ def build_broken_followup(
             "grades": grades,
             "repeat_touch": repeat,
             "first_touch": max(0, total - repeat),
+            "track_status": track_counts,
+            "watching": sum(
+                count for status, count in track_counts.items() if status in ("watching", "triggered")
+            ),
+            "triggered": track_counts.get("triggered", 0),
+            "expired": track_counts.get("expired", 0),
+            "no_data": track_counts.get("no_data", 0),
         },
         "watchlist": watchlist,
         "hot_industries": hot_industries,
@@ -546,6 +644,9 @@ def build_broken_followup(
             "东财当日资金缺失时，当日炸板票改用同花顺「主动买卖净额」兜底（字段 funds.source=ths，"
             "口径与东财分档不同，判定写作「资金净买/净卖」）",
             "「修复」= 炸板日之后最高收盘重新站上炸板日收盘；「已站稳」= 最新收盘站上炸板日收盘，仅描述事实",
+            f"观察窗口 {OBSERVE_WINDOW_DAYS} 个交易日：窗口内任一日涨幅 ≥{TRACK_TRIGGER_DAY_RET * 100:.0f}%"
+            f" 或相对炸板日收盘累计 ≥{TRACK_TRIGGER_CUM_RET * 100:.0f}% 记「已触发」，都没出现则到期标记「不再观察」",
+            "逐日走势用日收盘计算；停牌或缺数据的日子不会补 0，序列里缺就缺",
             "炸板时段 = 首封之后、价格低于涨停价的区间；历史用 5 分钟线近似（无买卖方向），当日用 3 秒分笔",
             "炸板日之前没有更早的收盘序列时，T+1/T+2 可能为空（停牌或数据缺失）",
             "逐笔买/卖笔数只有最近交易日可取，只出现在当日炸板的票上",

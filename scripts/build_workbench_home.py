@@ -36,14 +36,14 @@ def main() -> int:
         "review_as_of": payload.get("review_as_of"),
         "market": (payload.get("market") or {}).get("evidence"),
         "review": (payload.get("sections") or {}).get("market_review", {}).get("summary"),
-        "broken": (payload.get("sections") or {}).get("broken_followup", {}).get("summary"),
+        "broken": (payload.get("sections") or {}).get("broken_followup_brief", {}).get("summary"),
         "methods": len(((payload.get("sections") or {}).get("shortline") or [])),
     }
     if args.do_print:
         print(json.dumps(payload, ensure_ascii=False, indent=2)[:2000])
     print(f"[workbench-home] as_of={summary['as_of']} review={summary['review_as_of']}")
     print(f"  复盘: {summary['review']}")
-    print(f"  炸板跟踪: {summary['broken']}")
+    print(f"  炸板跟踪摘要（独立页面预热见 scripts/build_broken_followup.py）: {summary['broken']}")
     print(f"  方法数: {summary['methods']}")
     return 0
 

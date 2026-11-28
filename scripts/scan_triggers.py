@@ -2,15 +2,23 @@
 # -*- coding: utf-8 -*-
 """每日全量触发扫描（主方案 §8.6.3）：把「今天有哪几只值得看」一次性刷出来。
 
-触发分四类（阈值见 ``config/triggers.json``）：
+触发分类（阈值见 ``config/triggers.json``）：
 
 - ``crash_stall``：**短线急涨后急跌并止跌**（先涨 ≥30%、峰后跌 ≥25% 且 ≤10 个交易日、
   最后一根小红/小跌且不破谷底）。这是「10 日级超跌」，不是「40 日一路跌」。
 - ``slide_stall``：**长期跌太多后跌不动**（40 日回撤 ≤ -45%、20 日阴跌、当日小 K 线止跌）；
   只有小盘 + 高换手才列——大盘/机构股跌得再多也弹不动。
-- ``stall``：横盘/跌不动（≥10 天、区间振幅 ≤5%、近 3 日没再创新低）
+- ``stall``：横盘/跌不动（≥10 天、区间振幅 ≤5%、近 3 日没再创新低），且要求「能动」：
+  剔除券商/银行/保险等金融名，流通 ≤300 亿且 20 日均换手 ≥1%（大盘央企/大金融横着不动是没弹性）
 - ``breakout``：量比 + 涨幅达标，且过质量门（大票或有业绩事件）
 - ``breakout_pending``：量比 + 涨幅达标但没过质量门 → 只有次日续强 + 大单才算数
+- ``flow_dip``：资金逆势接（大跌中龙虎榜净买/机构专用净买）——观察池，不是买点
+- ``slow_climb``：**小涨连绵**（用户口径：九阳/冰山那种「一直小涨」的运作模式）——20 日上涨占比 ≥55%、
+  单日波动 ≤2.5%、累计涨幅 ≥3%（**不设上限**，涨多了照样列，用 ``stage`` 标起步/中段/高位让用户自己判断）、
+  MA10≥MA20、每次 ≥5% 回撤 5 日内收回、流通市值 40~300 亿；龙虎榜只展示，标注大盘环境。
+- ``wave_up``：**涨停波段**（旧口径，已从工作台下线，保留代码待清理）——20 日内多次涨停、
+  最近 5 日仍在涨停、放量、贴着 20 日新高，且每次涨停后的回调都不深；
+  ``shape_sim`` 是近 20 日单日收益曲线与模板的平均相关系数，只用于排序。
 
 两类超跌都要「盘子小 + 换手活跃」，靠 ``data/cache/market_cap`` 的流通市值快照过滤；
 没有快照时这两类整体跳过并写进 ``limitations``（不猜、不放宽）。
@@ -61,7 +69,29 @@ INDEX_CODES = {
     "899050",
 }
 
-TRIGGER_ORDER = ("breakout", "breakout_pending", "flow_dip", "crash_stall", "slide_stall", "stall")
+TRIGGER_ORDER = (
+    "slow_climb", "breakout", "breakout_pending", "flow_dip", "crash_stall", "slide_stall",
+    "wave_pullback", "wave_up", "stall",
+)
+
+# 龙虎榜席位分类：港资通道、机构专用、东财（拉萨系以量化/散户为主）各算一类，
+# 剩下的营业部才算「游资席位」，用来判断是不是同一批资金在来回接力。
+NORTH_SEAT_KEYWORDS = ("沪股通专用", "深股通专用")
+INST_SEAT_KEYWORD = "机构专用"
+
+# 默认不进清单的触发（可用 config/triggers.json 的 output.skip 覆盖）：
+# breakout_pending 是「单日量比达标但没过质量门」，次日要续强+大单才算数——
+# 实测一天 700+ 只，列出来只会淹掉真正要看的东西；走强本身也只保留前 20 只。
+DEFAULT_SKIP_OUTPUT = ("breakout_pending",)
+RETAIL_SEAT_KEYWORDS = ("东方财富证券",)
+
+# 涨停判定用交易所涨跌幅规则（不是「涨幅很大」）：主板 10%、创业/科创 20%、北交所 30%。
+# 留 0.5 个点容差是因为 pct_chg 有四舍五入（9.95 也可能是涨停）。
+LIMIT_UP_PCT_BY_BOARD = {"main": 9.5, "chinext": 19.5, "star": 19.5, "bse": 29.5}
+# 涨停波段相似度的默认模板（用户口径：九阳股份 / 冰山冷热 的图形）
+DEFAULT_WAVE_TEMPLATES = ("002242", "000530")
+MIN_WAVE_BARS = 61  # 量能要 20 日均额 / 60 日均额，至少 61 根
+SPARK_POINTS = 30  # 列表里的迷你 K 线点数（收盘价）
 
 
 def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
@@ -82,6 +112,16 @@ def _stock_name(code: str) -> str:
         except Exception:  # noqa: BLE001 - 名称缺失不影响扫描
             _NAME_CACHE = {}
     return _NAME_CACHE.get(str(code), "")
+
+
+def _is_st_name(name: Any) -> bool:
+    """ST / *ST / 退市整理股：用户口径「⑩ 整个扫描都剔除 st」。
+
+    名称索引里 ST 一定带 ``ST`` 前缀（如 ``*ST 长生``），退市整理期带 ``退``；
+    名称取不到时返回 False（不误杀，但会在 limitations 里写明名称缺失）。
+    """
+    text = str(name or "").upper().replace(" ", "")
+    return "ST" in text or "退" in text
 
 
 def classify_board(code: str, config: Optional[Dict[str, Any]] = None) -> Optional[str]:
@@ -111,11 +151,79 @@ def peak_drawdown(closes: Sequence[float], lookback: int) -> Tuple[Optional[floa
     return round(drawdown, 2), days
 
 
+SEAT_NOISE_TOKENS = ("股份有限公司", "有限责任公司", "有限公司", "证券营业部", "营业部")
+
+
+def _short_seat(agency: object) -> Optional[str]:
+    """席位简称：去掉公司后缀与「证券营业部」，方便在列表里一眼看清是哪路资金。"""
+    name = str(agency or "").strip()
+    if not name:
+        return None
+    for token in SEAT_NOISE_TOKENS:
+        name = name.replace(token, "")
+    return name or None
+
+
+def _seat_kind(agency: object) -> str:
+    """把龙虎榜席位分成 inst / north / retail / hot 四类，只有 hot 算游资接力。"""
+    name = str(agency or "")
+    if not name:
+        return ""
+    if INST_SEAT_KEYWORD in name:
+        return "inst"
+    if any(keyword in name for keyword in NORTH_SEAT_KEYWORDS):
+        return "north"
+    if any(keyword in name for keyword in RETAIL_SEAT_KEYWORDS):
+        return "retail"
+    return "hot"
+
+
+def _empty_flow_item(day: str) -> Dict[str, Any]:
+    return {
+        "net_wan": 0.0,
+        "inst_wan": 0.0,
+        "north_wan": 0.0,
+        "days": 0,
+        "last_date": day,
+        "hot_seats": {},
+        "retail_days": set(),
+        "seat": None,
+        "seat_days": 0,
+        "seat_net_wan": 0.0,
+    }
+
+
+def _finalize_flow(flow: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """把逐日席位明细收敛成「接力席位」：出现天数最多、且净买为正的那个游资营业部。"""
+    for item in flow.values():
+        best: Optional[Tuple[Tuple[int, float], str, int, float]] = None
+        for agency, day_nets in (item.get("hot_seats") or {}).items():
+            days = len(day_nets)
+            net_wan = round(sum(day_nets.values()), 0)
+            if net_wan <= 0:
+                continue
+            rank = (days, net_wan)
+            if best is None or rank > best[0]:
+                best = (rank, agency, days, net_wan)
+        item["seat"] = best[1] if best else None
+        item["seat_days"] = best[2] if best else 0
+        item["seat_net_wan"] = best[3] if best else 0.0
+        item["retail_days"] = len(item.pop("retail_days", set()) or ())
+        item["hot_seats"] = {
+            agency: len(day_nets) for agency, day_nets in (item.get("hot_seats") or {}).items()
+        }
+        for key in ("net_wan", "inst_wan", "north_wan", "seat_net_wan"):
+            item[key] = round(float(item.get(key) or 0.0), 0)
+    return flow
+
+
 def load_lhb_flow(as_of: str, window: int = 10) -> Dict[str, Dict[str, Any]]:
-    """近 ``window`` 个交易日的龙虎榜资金：榜单净买 / 机构专用净买 / 上榜天数。
+    """近 ``window`` 个交易日的龙虎榜资金：榜单净买 / 机构净买 / 港资净买 / 接力席位。
 
     用户口径：下跌过程中「量化/机构在买」比单看跌幅更值钱（凡拓数创 11-17 就是
-    机构专用净买 5,863 万、当天还跌 13.9%）。读不到龙虎榜缓存就返回空，不阻断扫描。
+    机构专用净买 5,863 万、当天还跌 13.9%）；小涨连绵还要看「一直有资金来回接力」，
+    所以额外统计同一游资营业部在多个交易日反复出现在买方的次数（``seat_days``）。
+    读不到龙虎榜缓存就返回空，不阻断扫描。
     """
     if not LHB_DIR.is_dir():
         return {}
@@ -141,9 +249,7 @@ def load_lhb_flow(as_of: str, window: int = 10) -> Dict[str, Dict[str, Any]]:
             if code and (code not in best or abs(net) > abs(best[code])):
                 best[code] = net
         for code, net in best.items():
-            item = flow.setdefault(
-                code, {"net_wan": 0.0, "inst_wan": 0.0, "days": 0, "last_date": day}
-            )
+            item = flow.setdefault(code, _empty_flow_item(day))
             item["net_wan"] += net / 10000.0
             item["days"] += 1
             item["last_date"] = max(item["last_date"], day)
@@ -156,18 +262,27 @@ def load_lhb_flow(as_of: str, window: int = 10) -> Dict[str, Dict[str, Any]]:
         except (OSError, json.JSONDecodeError):
             continue
         for seat in seats:
-            if seat.get("side") != "buy" or "机构专用" not in str(seat.get("agency") or ""):
+            if seat.get("side") != "buy":
                 continue
             code = str(seat.get("code") or "")
+            kind = _seat_kind(seat.get("agency"))
+            if not code or not kind:
+                continue
             try:
                 net = float(seat.get("net") or 0.0)
             except (TypeError, ValueError):
                 continue
-            item = flow.setdefault(
-                code, {"net_wan": 0.0, "inst_wan": 0.0, "days": 0, "last_date": day}
-            )
-            item["inst_wan"] += net / 10000.0
-    return flow
+            item = flow.setdefault(code, _empty_flow_item(day))
+            if kind == "inst":
+                item["inst_wan"] += net / 10000.0
+            elif kind == "north":
+                item["north_wan"] += net / 10000.0
+            elif kind == "retail":
+                item["retail_days"].add(day)
+            elif net > 0:  # 游资营业部：只记净买，净卖的可能是同一批资金在派发
+                slot = item["hot_seats"].setdefault(str(seat.get("agency")), {})
+                slot[day] = slot.get(day, 0.0) + net / 10000.0
+    return _finalize_flow(flow)
 
 
 def detect_event_risk(
@@ -482,6 +597,46 @@ def detect_slide_stall(
     }
 
 
+def stall_liquidity_gate(
+    cfg: Dict[str, Any],
+    name: object,
+    cap: Optional[float],
+    amounts: Sequence[float],
+    *,
+    cap_available: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """横盘跌不动的「能不能动」闸门：剔没弹性的票，换手只展示不硬卡。
+
+    用户口径（2026-11-26）：「横盘跌不动 剔除证券和中国建筑这样的，他们都是垃圾」——
+    大金融、大盘央企横着不动是没弹性，不是蓄势；但「换手低」不等于坏：换手低说明筹码稳定，
+    有人玩的时候一拉就起来，所以只展示 20 日均换手，低于 ``chips_stable_turn20_pct`` 标「筹码稳」。
+    判定顺序：名字命中金融关键词直接剔除 → 有市值快照时要求流通 ≤``nmc_yi_max``（默认 300 亿）
+    → ``turn20_pct_min`` > 0 时才做换手下限（默认 0 = 不设限）。没有市值快照时只做关键词剔除，
+    保持历史回填可用。
+    """
+    label = str(name or "")
+    keywords = tuple(cfg.get("exclude_name_keywords") or ())
+    if label and any(keyword in label for keyword in keywords):
+        return None
+    recent = [value for value in amounts[-20:] if value]
+    if not recent:
+        return None
+    amt20 = sum(recent) / len(recent)
+    extras: Dict[str, Any] = {"amt20_wan": round(amt20 / 10000.0)}
+    if not cap_available or not cap:
+        return extras
+    if cap > float(cfg.get("nmc_yi_max") or 300.0):
+        return None
+    turn20 = amt20 / (cap * 1e8) * 100.0
+    turn20_min = float(cfg.get("turn20_pct_min") or 0.0)
+    if turn20_min > 0 and turn20 < turn20_min:
+        return None
+    extras["nmc_yi"] = round(cap, 1)
+    extras["turn20_pct"] = round(turn20, 2)
+    extras["chips_stable"] = turn20 < float(cfg.get("chips_stable_turn20_pct") or 1.0)
+    return extras
+
+
 def detect_stall(closes: Sequence[float], lows: Sequence[float], cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """横盘/跌不动：最近 ``min_days`` 天振幅小，且近 3 日没再创新低。"""
     days = int(cfg.get("min_days") or 10)
@@ -529,6 +684,533 @@ def detect_breakout(bars: Sequence[Dict[str, Any]], cfg: Dict[str, Any]) -> Opti
     return {"volume_ratio": round(float(ratio), 2), "chg_pct": round(float(chg), 2)}
 
 
+def daily_returns(closes: Sequence[float], window: int) -> Optional[List[float]]:
+    """最近 ``window`` 个交易日的单日收益（需要 window+1 根收盘）。"""
+    if len(closes) < window + 1:
+        return None
+    values: List[float] = []
+    for index in range(len(closes) - window, len(closes)):
+        previous = closes[index - 1]
+        values.append(closes[index] / previous - 1.0 if previous else 0.0)
+    return values
+
+
+def shape_correlation(left: Sequence[float], right: Sequence[float]) -> Optional[float]:
+    """两条单日收益曲线的皮尔逊相关（-1~1）；任一侧无波动时返回 None（不猜）。"""
+    if not left or not right or len(left) != len(right):
+        return None
+    size = float(len(left))
+    mean_left = sum(left) / size
+    mean_right = sum(right) / size
+    var_left = sum((value - mean_left) ** 2 for value in left)
+    var_right = sum((value - mean_right) ** 2 for value in right)
+    if var_left <= 0 or var_right <= 0:
+        return None
+    cov = sum((left[index] - mean_left) * (right[index] - mean_right) for index in range(len(left)))
+    return cov / (var_left**0.5 * var_right**0.5)
+
+
+def template_returns(
+    bars_by_code: Dict[str, List[Dict[str, Any]]], codes: Sequence[str], window: int
+) -> Optional[List[float]]:
+    """模板票近 ``window`` 日单日收益的平均曲线（多模板取均值，缺模板就少用几个）。"""
+    curves: List[List[float]] = []
+    for code in codes:
+        bars = bars_by_code.get(str(code)) or []
+        closes = [bar.get("close") or 0.0 for bar in bars]
+        curve = daily_returns(closes, window)
+        if curve:
+            curves.append(curve)
+    if not curves:
+        return None
+    return [sum(curve[index] for curve in curves) / len(curves) for index in range(window)]
+
+
+def _limit_up_indexes(
+    bars: Sequence[Dict[str, Any]], board: str, lookback: int
+) -> List[int]:
+    """近 ``lookback`` 个交易日里收盘涨停的位置（0 = 窗口第一天）。"""
+    threshold = LIMIT_UP_PCT_BY_BOARD.get(board, 9.5)
+    # 多取一根做前收，窗口第一天的 pct_chg 缺失时也能自己算
+    window = list(bars[-(lookback + 1):])
+    indexes: List[int] = []
+    for index in range(1, len(window)):
+        bar = window[index]
+        change = bar.get("pct_chg")
+        if change is None:
+            prev_close = window[index - 1].get("close")
+            close = bar.get("close")
+            change = (close / prev_close - 1.0) * 100.0 if prev_close and close else None
+        if change is not None and float(change) >= threshold:
+            indexes.append(index - 1)
+    return indexes
+
+
+def detect_wave_up(
+    code: str,
+    board: str,
+    bars: Sequence[Dict[str, Any]],
+    cfg: Dict[str, Any],
+    template: Optional[Sequence[float]] = None,
+) -> Optional[Dict[str, Any]]:
+    """涨停波段（类九阳股份 / 冰山冷热）：多次涨停 + 放量 + 贴近新高 + 涨停后回调不深。
+
+    用户口径（2026-11-26）：「图形上像九阳、冰山那种」——不是单日大涨，而是
+    一波里反复涨停、每次回调都很快收回、价格一直在 20 日新高附近；
+    几次涨停后就一路走弱/破位的不算。
+    """
+    if code in {str(item) for item in (cfg.get("template_codes") or DEFAULT_WAVE_TEMPLATES)}:
+        return None  # 模板票自己是参照物，不进候选
+    lookback = int(cfg.get("lookback_days") or 20)
+    if len(bars) < max(MIN_WAVE_BARS, lookback + 1):
+        return None
+    closes = [bar.get("close") or 0.0 for bar in bars]
+    amounts = [bar.get("amount") or 0.0 for bar in bars]
+    if not closes[-1] or not closes[-lookback - 1]:
+        return None
+
+    limit_indexes = _limit_up_indexes(bars, board, lookback)
+    if len(limit_indexes) < int(cfg.get("limit_up_min") or 3):
+        return None
+    recent_days = int(cfg.get("recent_days") or 5)
+    recent_hits = sum(1 for index in limit_indexes if index >= lookback - recent_days)
+    if recent_hits < int(cfg.get("recent_limit_up_min") or 1):
+        return None
+
+    chg20_pct = (closes[-1] / closes[-lookback - 1] - 1.0) * 100.0
+    if chg20_pct < float(cfg.get("chg20_pct_min") or 35.0):
+        return None
+
+    recent_amounts = [value for value in amounts[-lookback:] if value]
+    base_amounts = [value for value in amounts[-60:] if value]
+    if not recent_amounts or not base_amounts:
+        return None
+    avg20 = sum(recent_amounts) / len(recent_amounts)
+    avg60 = sum(base_amounts) / len(base_amounts)
+    volume_expand = avg20 / avg60 if avg60 else 0.0
+    if volume_expand < float(cfg.get("volume_expand_min") or 1.3):
+        return None
+
+    peak = max(closes[-lookback:])
+    close_to_high_pct = closes[-1] / peak * 100.0 if peak else 0.0
+    if close_to_high_pct < float(cfg.get("near_high_pct_min") or 93.0):
+        return None
+
+    pullback_window = int(cfg.get("pullback_window_days") or 5)
+    pullback_floor = float(cfg.get("pullback_after_limit_pct_max") or -15.0) / 100.0
+    worst_pullback: Optional[float] = None
+    total = len(closes)
+    for index in limit_indexes:
+        position = total - lookback + index
+        base = closes[position]
+        later = [value for value in closes[position + 1 : position + 1 + pullback_window] if value]
+        if not base or not later:
+            continue
+        drawdown = min(later) / base - 1.0
+        worst_pullback = drawdown if worst_pullback is None else min(worst_pullback, drawdown)
+        if drawdown < pullback_floor:
+            return None  # 有一次涨停后直接破位 -> 不是「回调浅、再创新高」的图形
+
+    similarity = None
+    window = int(cfg.get("similarity_window_days") or 20)
+    if template is not None:
+        curve = daily_returns(closes, window)
+        if curve:
+            raw = shape_correlation(curve, template)
+            similarity = round(raw, 3) if raw is not None else None
+
+    # 阶段只描述「已经走了多远」，帮助判断是刚起步还是已经很高（不是买卖建议）
+    if (
+        chg20_pct >= float(cfg.get("stage_extended_chg20_pct") or 80.0)
+        or len(limit_indexes) >= int(cfg.get("stage_extended_limit_up_min") or 6)
+    ):
+        stage = "extended"
+    elif (
+        chg20_pct <= float(cfg.get("stage_early_chg20_pct") or 45.0)
+        and len(limit_indexes) <= int(cfg.get("stage_early_limit_up_max") or 3)
+    ):
+        stage = "early"
+    else:
+        stage = "mid"
+
+    return {
+        "limit_up_days": len(limit_indexes),
+        "recent_limit_up": recent_hits,
+        "chg20_pct": round(chg20_pct, 2),
+        "volume_expand": round(volume_expand, 2),
+        "close_to_high_pct": round(close_to_high_pct, 1),
+        "worst_pullback_pct": round(worst_pullback * 100.0, 1) if worst_pullback is not None else None,
+        "shape_sim": similarity,
+        "stage": stage,
+        "spark": [round(value, 2) for value in closes[-SPARK_POINTS:] if value],
+    }
+
+
+def _wave_peak(
+    bars: Sequence[Dict[str, Any]], board: str, cfg: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """最近 ``lookback_days`` 日内最高的收盘价作为波段峰，并校验峰前这波是「多次涨停 + 涨幅够」。
+
+    回踩观察必须锚定在「峰」上：峰之后才开始算回踩，不能拿当前窗口重新数涨停。
+    """
+    lookback = int(cfg.get("lookback_days") or 20)
+    if len(bars) < lookback + 5:
+        return None
+    closes = [bar.get("close") or 0.0 for bar in bars]
+    window = closes[-lookback:]
+    peak = max(window)
+    if peak <= 0:
+        return None
+    peak_index = len(closes) - lookback + window.index(peak)
+    start = max(0, peak_index - lookback + 1)
+    # 多带一根前一交易日：窗口第一天往往就是第一个涨停，不带上它会少算一个板
+    segment = list(bars[max(0, start - 1) : peak_index + 1])
+    if len(segment) < 5:
+        return None
+    limit_indexes = _limit_up_indexes(segment, board, len(segment))
+    if len(limit_indexes) < int(cfg.get("limit_up_min") or 3):
+        return None
+    # 波段起点用窗口前一天收盘：窗口第一天往往就是第一个涨停，用它当基准会少算一个板
+    base_close = bars[start - 1].get("close") if start > 0 else segment[0].get("close")
+    if not base_close:
+        return None
+    gain = (peak / base_close - 1.0) * 100.0
+    if gain < float(cfg.get("chg_pct_min") or 35.0):
+        return None
+    return {
+        "peak": peak,
+        "peak_index": peak_index,
+        "peak_date": bars[peak_index].get("date"),
+        "limit_up_days": len(limit_indexes),
+        "wave_gain_pct": round(gain, 1),
+    }
+
+
+def detect_wave_pullback(
+    bars: Sequence[Dict[str, Any]], board: str, cfg: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """涨停波段后的**浅回踩**观察（用户口径：回踩不能太深，深了就完了）。
+
+    - 前提：最近 ``peak_age_max_days`` 日内出现过「多次涨停 + ≥35%」的波段峰；
+    - 当前回踩 2%~12%，跌破 MA10 或回踩超 12% 直接作废（不列）；
+    - 缩量：近 3 日均额 ÷ 峰值 5 日均额 ≤0.9（浅回踩）/ ≤0.8（8%~12% 的回踩）；
+    - ``grade=preferred`` 是证据相对更好的那一档，仍然只是观察，不是买点。
+    """
+    if len(bars) < MIN_WAVE_BARS:
+        return None
+    wave = _wave_peak(bars, board, cfg)
+    if not wave:
+        return None
+    closes = [bar.get("close") or 0.0 for bar in bars]
+    amounts = [bar.get("amount") or 0.0 for bar in bars]
+    peak_index = int(wave["peak_index"])
+    age = len(bars) - 1 - peak_index
+    if age > int(cfg.get("peak_age_max_days") or 10):
+        return None
+    pullback_pct = (closes[-1] / wave["peak"] - 1.0) * 100.0
+    upper = float(cfg.get("pullback_pct_max") or -2.0)
+    lower = float(cfg.get("pullback_pct_min") or -12.0)
+    if not (upper >= pullback_pct >= lower):
+        return None  # 还在高位（不是回踩）或回踩太深（作废）
+
+    ma10 = sum(closes[-10:]) / 10.0
+    if bool(cfg.get("hold_ma10", True)) and closes[-1] < ma10:
+        return None
+
+    window = int(cfg.get("volume_window_days") or 3)
+    recent_amounts = [value for value in amounts[-window:] if value]
+    peak_amounts = [
+        value
+        for value in amounts[max(0, peak_index - 4) : peak_index + 1]
+        if value
+    ]
+    if not recent_amounts or not peak_amounts:
+        return None
+    volume_shrink = (sum(recent_amounts) / len(recent_amounts)) / (
+        sum(peak_amounts) / len(peak_amounts)
+    )
+
+    if volume_shrink > float(cfg.get("volume_shrink_max") or 0.8):
+        return None  # 回踩不缩量 = 出货，不是健康回踩
+
+    return {
+        "peak_date": wave["peak_date"],
+        "peak_price": round(wave["peak"], 2),
+        "peak_age_days": age,
+        "pullback_pct": round(pullback_pct, 2),
+        "volume_shrink": round(volume_shrink, 2),
+        "ma10": round(ma10, 2),
+        "limit_up_days": wave["limit_up_days"],
+        "wave_gain_pct": wave["wave_gain_pct"],
+        "invalid_price": round(wave["peak"] * (1 + lower / 100.0), 2),
+        "spark": [round(value, 2) for value in closes[-SPARK_POINTS:] if value],
+    }
+
+
+def _pullback_cycles(
+    closes: Sequence[float], *, depth_min: float = 0.05
+) -> List[Dict[str, Any]]:
+    """把一段走势拆成「回撤—收回」周期，用来判断是不是「回调很快收回来」。
+
+    ``days`` = 从谷底到重新站上前高的交易日数；没收回的周期 ``recovered=False``。
+    """
+    cycles: List[Dict[str, Any]] = []
+    peak = closes[0]
+    trough: Optional[float] = None
+    trough_index = 0
+    for index in range(1, len(closes)):
+        value = closes[index]
+        if value >= peak:
+            if trough is not None:
+                cycles.append(
+                    {
+                        "peak": peak,
+                        "trough": trough,
+                        "depth_pct": (trough / peak - 1.0) * 100.0,
+                        "days": index - trough_index,
+                        "recovered": True,
+                    }
+                )
+                trough = None
+            peak = value
+        else:
+            if trough is None and value <= peak * (1.0 - depth_min):
+                trough = value
+                trough_index = index
+            elif trough is not None and value < trough:
+                trough = value
+                trough_index = index
+    if trough is not None:
+        cycles.append(
+            {
+                "peak": peak,
+                "trough": trough,
+                "depth_pct": (trough / peak - 1.0) * 100.0,
+                "days": len(closes) - 1 - trough_index,
+                "recovered": False,
+            }
+        )
+    return cycles
+
+
+def slow_climb_sort_key(item: Dict[str, Any], relay_days_min: int = 3) -> Tuple[Any, ...]:
+    """小涨连绵排序：A 档 → 资金接力（同一游资席位多日出现）→ 净买为正 → 上榜天数 → 20 日涨幅。
+
+    「资金来回接力」是用户口径里最关键的一条，所以排在涨幅前面：接力中的票即使涨得少，
+    也比单纯图形像但没人接的票更值得看。
+    """
+    return (
+        0 if item.get("grade") == "A" else 1,
+        0 if (item.get("lhb_seat_days") or 0) >= int(relay_days_min) else 1,
+        -(item.get("lhb_seat_days") or 0),
+        0 if (item.get("lhb_net_wan") or 0.0) > 0 else 1,
+        -(item.get("lhb_days") or 0),
+        -(item.get("chg20_pct") or 0.0),
+        item.get("code") or "",
+    )
+
+
+def detect_slow_climb(
+    bars: Sequence[Dict[str, Any]],
+    cfg: Dict[str, Any],
+    *,
+    cap: Optional[float],
+    lhb: Optional[Dict[str, Any]] = None,
+    market_ret20_pct: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """小涨连绵（用户口径：九阳/冰山这种「一直小涨」的运作模式）。
+
+    - 近 ``lookback_days`` 日：上涨天数占比 ≥55%、单日波动中位数 ≤2.5%、累计涨幅 ≥3%
+      （**不设上限**：涨得多了照样列，用 ``stage`` 标阶段，让用户自己判断）；
+    - 收盘 ≥ MA10 ≥ MA20（沿均线往上走）；
+    - 窗口内每次 ≥5% 的回撤都必须在 ``recovery_days_max`` 个交易日内收回；
+      最大回撤 ≤15% 记 A 档，15%~22% 但快速收回记 B 档（冰山就是「回调大一点」的那类）；
+    - 流通市值 40~300 亿（太小大资金玩不起来，太大拉不动）；
+    - 龙虎榜上榜次数/净买只做展示（用户口径：看资金有没有来回接力），不硬卡。
+    """
+    lookback = int(cfg.get("lookback_days") or 20)
+    if len(bars) < max(MIN_WAVE_BARS, lookback + 1):
+        return None
+    closes = [bar.get("close") or 0.0 for bar in bars]
+    amounts = [bar.get("amount") or 0.0 for bar in bars]
+    window = closes[-lookback - 1 :]
+    if not window[0] or any(value <= 0 for value in window):
+        return None
+
+    returns = [window[index] / window[index - 1] - 1.0 for index in range(1, len(window))]
+    up_ratio = sum(1 for value in returns if value > 0) / len(returns)
+    median_abs = float(sorted(abs(value) for value in returns)[len(returns) // 2]) * 100.0
+    chg_pct = (window[-1] / window[0] - 1.0) * 100.0
+    if up_ratio < float(cfg.get("up_day_ratio_min") or 0.55):
+        return None
+    if median_abs > float(cfg.get("median_abs_ret_max") or 2.5):
+        return None
+    chg_min = float(cfg.get("chg_pct_min") or 3.0)
+    chg_max = cfg.get("chg_pct_max")  # None / 0 = 不设上限
+    if chg_pct < chg_min or (chg_max and chg_pct > float(chg_max)):
+        return None
+
+    ma10 = sum(closes[-10:]) / 10.0
+    ma20 = sum(closes[-20:]) / 20.0
+    if closes[-1] < ma10 or ma10 < ma20:
+        return None
+
+    depth_min = float(cfg.get("recovery_depth_min") or 5.0) / 100.0
+    cycles = _pullback_cycles(window, depth_min=depth_min)
+    recovery_max = int(cfg.get("recovery_days_max") or 5)
+    slow_cycles = [cycle for cycle in cycles if cycle["days"] > recovery_max]
+    if slow_cycles or any(not cycle["recovered"] for cycle in cycles):
+        return None
+    worst_depth = min((cycle["depth_pct"] for cycle in cycles), default=0.0)
+    hard_floor = float(cfg.get("pullback_pct_max") or -15.0)
+    relaxed_floor = float(cfg.get("pullback_pct_relaxed_max") or -22.0)
+    if worst_depth < relaxed_floor:
+        return None
+    grade = "A" if worst_depth >= hard_floor else "B"
+
+    if cap is None:
+        return None
+    if not (float(cfg.get("nmc_yi_min") or 40.0) <= cap <= float(cfg.get("nmc_yi_max") or 300.0)):
+        return None
+
+    high = max(window)
+    from_high = (closes[-1] / high - 1.0) * 100.0
+    near_high = float(cfg.get("near_high_pct_min") or 98.0)
+    phase = "climbing" if closes[-1] >= high * near_high / 100.0 else "pullback"
+
+    # 涨到哪了：只标阶段不做取舍（用户口径「可以涨，展示出来我自己判断」）
+    stage_mid = float(cfg.get("stage_mid_pct") or 15.0)
+    stage_high = float(cfg.get("stage_high_pct") or 40.0)
+    if chg_pct < stage_mid:
+        stage = "early"
+    elif chg_pct < stage_high:
+        stage = "mid"
+    else:
+        stage = "extended"
+
+    recent_amounts = [value for value in amounts[-lookback:] if value]
+    base_amounts = [value for value in amounts[-60:] if value]
+    vol_ratio = (
+        (sum(recent_amounts) / len(recent_amounts)) / (sum(base_amounts) / len(base_amounts))
+        if recent_amounts and base_amounts
+        else None
+    )
+    lhb = lhb or {}
+    return {
+        "up_day_ratio": round(up_ratio, 3),
+        "median_abs_ret": round(median_abs, 2),
+        "chg20_pct": round(chg_pct, 1),
+        "max_pullback_pct": round(worst_depth, 1),
+        "recovery_days": max((cycle["days"] for cycle in cycles), default=0),
+        "ma10": round(ma10, 2),
+        "ma20": round(ma20, 2),
+        "from_high_pct": round(from_high, 1),
+        "phase": phase,
+        "stage": stage,
+        "grade": grade,
+        "nmc_yi": round(cap, 1),
+        "vol_ratio20_60": round(vol_ratio, 2) if vol_ratio else None,
+        "lhb_days": int(lhb.get("days") or 0),
+        "lhb_net_wan": round(float(lhb.get("net_wan") or 0.0), 0),
+        "lhb_inst_wan": round(float(lhb.get("inst_wan") or 0.0), 0),
+        "lhb_north_wan": round(float(lhb.get("north_wan") or 0.0), 0),
+        "lhb_seat": lhb.get("seat"),
+        "lhb_seat_short": _short_seat(lhb.get("seat")),
+        "lhb_seat_days": int(lhb.get("seat_days") or 0),
+        "lhb_seat_net_wan": round(float(lhb.get("seat_net_wan") or 0.0), 0),
+        "lhb_retail_days": int(lhb.get("retail_days") or 0),
+        "market_ret20_pct": round(market_ret20_pct, 1) if market_ret20_pct is not None else None,
+        "market_weak": (market_ret20_pct is not None and market_ret20_pct < 0),
+        "spark": [round(value, 2) for value in closes[-SPARK_POINTS:] if value],
+    }
+
+
+def build_reason(item: Dict[str, Any]) -> str:
+    """给每条触发写一句「为什么被列出来」，参数都用可核对的数字。
+
+    用户口径（2026-11-28）：「走强（大票/有业绩）等没有什么价值，也没有说什么原因，
+    就一句走强啥的」——所以每条都要说清触发条件本身，而不是只给标签。
+    """
+    trigger = str(item.get("trigger") or "")
+    cap = item.get("nmc_yi")
+    cap_text = f"流通 {cap} 亿" if cap else ""
+
+    if trigger in ("breakout", "breakout_pending"):
+        parts = [
+            f"量比 {item.get('volume_ratio')}",
+            f"涨 {item.get('chg_pct')}%",
+        ]
+        if item.get("amt20_wan"):
+            parts.append(f"20 日均额 {item['amt20_wan']} 万")
+        if item.get("earnings_event"):
+            parts.append("近 30 天有业绩事件")
+        if item.get("chg20_pct") is not None:
+            parts.append(f"20 日 {item['chg20_pct']:+.1f}%")
+        if item.get("gap_high20_pct") is not None:
+            parts.append(f"距 20 日高点 {item['gap_high20_pct']:+.1f}%")
+        if trigger == "breakout_pending":
+            parts.append("未过大票/业绩门，需次日续强+大单才升级")
+        return "；".join(parts)
+
+    if trigger == "stall":
+        parts = [f"振幅 {item.get('range_pct')}%"]
+        if cap_text:
+            parts.append(cap_text)
+        if item.get("turn20_pct") is not None:
+            parts.append(f"20 日均换手 {item['turn20_pct']}%" + ("（筹码稳）" if item.get("chips_stable") else ""))
+        return "；".join(parts)
+
+    if trigger == "slow_climb":
+        parts = [f"20 日 {item.get('chg20_pct')}%"]
+        ratio = item.get("up_day_ratio")
+        if ratio is not None:
+            # up_day_ratio 是 0~1 的占比（20 日窗口），换成「涨了几天」更好读
+            parts.append(f"上涨 {round(float(ratio) * 20)}/20 天")
+        if item.get("max_pullback_pct") is not None:
+            parts.append(f"最大回撤 {item['max_pullback_pct']}%（{item.get('recovery_days') or 0} 日收回）")
+        if cap_text:
+            parts.append(cap_text)
+        return "；".join(parts)
+
+    if trigger == "crash_stall":
+        return (
+            f"起涨 +{item.get('run_up_pct')}% → 峰后 {item.get('drop_pct')}%（{item.get('drop_days')} 日）"
+            f"；昨 {_fmt_money(item.get('stall_pct'))}%；{cap_text}"
+        ).strip("；")
+
+    if trigger == "slide_stall":
+        return (
+            f"40 日 {item.get('drawdown_pct')}%；20 日 {item.get('chg20_pct')}%"
+            f"；阴跌 {item.get('up_days20')}/20；{cap_text}"
+        ).strip("；")
+
+    if trigger == "flow_dip":
+        return (
+            f"起涨 +{item.get('run_up_pct')}% → 跌 {item.get('drop_pct')}%（{item.get('drop_days')} 日）"
+            f"；榜净 {_fmt_wan(item.get('lhb_net_wan'))}；机构 {_fmt_wan(item.get('lhb_inst_wan'))}"
+            f"；{item.get('lhb_days')} 次上榜"
+        )
+
+    return ""
+
+
+def _fmt_wan(value: Any) -> str:
+    """把「万元」量级转成好读的字符串（≥1 亿就用亿）。"""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    return f"{number / 10000:.2f} 亿" if abs(number) >= 10000 else f"{number:.0f} 万"
+
+
+def _fmt_money(value: Any) -> str:
+    """百分比带正负号（止跌日涨跌幅）。"""
+    try:
+        return f"{float(value):+.2f}"
+    except (TypeError, ValueError):
+        return "—"
+
+
 def quality_tier(
     amounts: Sequence[float], config: Dict[str, Any], has_earnings_event: bool
 ) -> str:
@@ -554,12 +1236,17 @@ def evaluate(
     cap_available: bool = True,
     flow: Optional[Dict[str, Any]] = None,
     event_risk: Optional[str] = None,
+    wave_template: Optional[Sequence[float]] = None,
+    market_ret20_pct: Optional[float] = None,
+    slow_flow: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """对一只票跑全部触发，返回命中项（可能 0 条或多条）。
 
     ``cap`` 是流通市值（亿元），``cap_available=False`` 表示没有市值快照；
     两类超跌触发都要求「盘子小 + 换手活跃」，没有市值就不判定（返回空，不猜）。
     ``severe_line`` 是当日 40 日回撤分布的相对极值线（如 5% 分位），只用来标 extreme。
+    ``wave_template`` 是模板票（九阳/冰山）近 N 日单日收益均线，用于涨停波段的图形相似度。
+    ``flow`` 是 10 日龙虎榜资金（超跌类用），``slow_flow`` 是更长窗口的同口径资金（小涨连绵用）。
     """
     if not bars:
         return []
@@ -601,19 +1288,65 @@ def evaluate(
 
     stall = detect_stall(closes, lows, config.get("stall") or {})
     if stall:
-        signals.append(dict(base, trigger="stall", **stall))
+        gate = stall_liquidity_gate(
+            config.get("stall") or {},
+            base.get("name"),
+            cap,
+            amounts,
+            cap_available=cap_available,
+        )
+        if gate:
+            signals.append(dict(base, trigger="stall", **stall, **gate))
+
+    slow_cfg = config.get("slow_climb") or {}
+    slow_exclude_st = bool(slow_cfg.get("exclude_st", True))
+    if not (slow_exclude_st and st_risk) and not event_risk:
+        slow = detect_slow_climb(
+            bars, slow_cfg, cap=cap, lhb=slow_flow or flow, market_ret20_pct=market_ret20_pct
+        )
+        if slow:
+            signals.append(dict(base, trigger="slow_climb", **slow))
+
+    wave_cfg = config.get("wave_up") or {}
+    wave_exclude_st = bool(wave_cfg.get("exclude_st", True))
+    if not (wave_exclude_st and st_risk) and not event_risk:
+        wave = detect_wave_up(code, board, bars, wave_cfg, wave_template)
+        if wave:
+            signals.append(dict(base, trigger="wave_up", **wave))
+        pullback_cfg = config.get("wave_pullback") or {}
+        if bool(pullback_cfg.get("exclude_st", True)) and st_risk:
+            pass
+        else:
+            pullback = detect_wave_pullback(bars, board, pullback_cfg)
+            if pullback:
+                signals.append(dict(base, trigger="wave_pullback", **pullback))
 
     breakout = detect_breakout(bars, config.get("breakout") or {})
     if breakout:
         tier = quality_tier(amounts, config, code in set(earnings_codes))
         recent = [value for value in amounts[-20:] if value]
         avg_wan = round((sum(recent) / len(recent)) / 10000.0, 0) if recent else None
+        # 「走强」要能自己解释清楚：加近 20 日涨幅、离 20 日高点的距离、有没有业绩事件
+        chg20 = (
+            round((closes[-1] / closes[-21] - 1.0) * 100.0, 1)
+            if len(closes) >= 21 and closes[-21]
+            else None
+        )
+        high20 = max([value for value in closes[-20:] if value], default=None)
+        gap_high20 = (
+            round((closes[-1] / high20 - 1.0) * 100.0, 1)
+            if high20 and closes[-1]
+            else None
+        )
         signals.append(
             dict(
                 base,
                 trigger="breakout" if tier == "strong" else "breakout_pending",
                 quality=tier,
                 amt20_wan=avg_wan,
+                chg20_pct=chg20,
+                gap_high20_pct=gap_high20,
+                earnings_event=bool(code in set(earnings_codes)),
                 **breakout,
             )
         )
@@ -735,12 +1468,28 @@ def scan(
     crash_cfg = cfg.get("crash_stall") or {}
     slide_lookback = int(slide_cfg.get("lookback_days") or 40)
     crash_lookback = int(crash_cfg.get("peak_lookback_days") or 20)
-    stall_days = int((cfg.get("stall") or {}).get("min_days") or 10)
-    window = max(slide_lookback + 6, crash_lookback + 16, stall_days, 25) + 3
+    stall_cfg = cfg.get("stall") or {}
+    stall_days = int(stall_cfg.get("min_days") or 10)
+    stall_range_max = stall_cfg.get("max_range_pct") or 5.0
+    stall_cap_max = stall_cfg.get("nmc_yi_max") or 300.0
+    stall_stable_turn = stall_cfg.get("chips_stable_turn20_pct") or 1.0
+    wave_cfg = cfg.get("wave_up") or {}
+    wave_pullback_cfg = cfg.get("wave_pullback") or {}
+    wave_lookback = int(
+        max(
+            int(wave_cfg.get("lookback_days") or 20),
+            int(wave_pullback_cfg.get("lookback_days") or 20),
+        )
+    )
+    window = max(slide_lookback + 6, crash_lookback + 16, stall_days, wave_lookback + 8, MIN_WAVE_BARS) + 3
 
     cap_rows, cap_date = _load_market_cap(as_of)
     cap_available = bool(cap_rows)
     flow_map = load_lhb_flow(as_of, int((cfg.get("flow_dip") or {}).get("lhb_window_days") or 10))
+    # 小涨连绵看的是「有没有资金一直在接力」，用更长窗口；窗口内没有龙虎榜缓存的交易日会自动跳过
+    slow_cfg = cfg.get("slow_climb") or {}
+    slow_flow_map = load_lhb_flow(as_of, int(slow_cfg.get("lhb_window_days") or 20))
+    slow_relay_days_min = int(slow_cfg.get("lhb_relay_days_min") or 3)
     news_checked = 0
 
     started = time.time()
@@ -764,7 +1513,20 @@ def scan(
         current[code] = bars
 
     severe_line = _severe_line(current, slide_lookback, cfg)
+    wave_templates = [
+        str(item) for item in (wave_cfg.get("template_codes") or DEFAULT_WAVE_TEMPLATES)
+    ]
+    wave_template = template_returns(
+        bars_by_code,
+        wave_templates,
+        int(wave_cfg.get("similarity_window_days") or 20),
+    )
+    market_ret20_pct = None
+    index_bars = bars_by_code.get("000300") or []
+    if len(index_bars) >= 21 and index_bars[-21].get("close"):
+        market_ret20_pct = (index_bars[-1].get("close") / index_bars[-21]["close"] - 1.0) * 100.0
     event_skipped = 0
+    st_skipped = 0
     for code, bars in current.items():
         cap = market_cap.nmc_yi(cap_rows, code) if cap_available else None
         event_risk = detect_event_risk(bars, cfg.get("flow_dip") or {})
@@ -777,12 +1539,19 @@ def scan(
             event_skipped += 1
         flow = flow_map.get(code)
         for signal in evaluate(
-            code, bars, cfg, earnings_codes, severe_line, cap, cap_available, flow, event_risk
+            code, bars, cfg, earnings_codes, severe_line, cap, cap_available, flow, event_risk,
+            wave_template=wave_template, market_ret20_pct=market_ret20_pct,
+            slow_flow=slow_flow_map.get(code),
         ):
             bucket = buckets.setdefault(signal["trigger"], [])
+            # 用户口径（2026-11-28）：⑩ 整个扫描都剔除 ST / 退市整理股，
+            # 不只是超跌两类（原先只有 crash_stall 的 exclude_st 生效）
+            if _is_st_name(signal.get("name")):
+                st_skipped += 1
+                continue
             bucket.append(signal)
 
-    def _sort_key(item: Dict[str, Any]) -> Tuple[float, str]:
+    def _sort_key(item: Dict[str, Any]) -> Tuple[Any, ...]:
         trigger = item["trigger"]
         if trigger == "flow_dip":
             return (0, -((item.get("lhb_inst_wan") or 0.0) * 2 + (item.get("lhb_net_wan") or 0.0)), item["code"])
@@ -796,16 +1565,44 @@ def scan(
             return (extreme, item.get("drawdown_pct") or 0.0, item["code"])
         if trigger == "stall":
             return (0, -(item.get("range_pct") or 0.0), item["code"])
+        if trigger == "slow_climb":
+            return slow_climb_sort_key(item, slow_relay_days_min)
+        if trigger == "wave_pullback":
+            # 回踩越浅越靠前（缩量已在判定里卡过）
+            return (0, round(item.get("pullback_pct") or 0.0, 2), item["code"])
+        if trigger == "wave_up":
+            # 先按图形相似度，再按 20 日涨幅（相似度缺失时退化为涨幅）
+            return (
+                0,
+                -round(item.get("shape_sim") or 0.0, 3),
+                -(item.get("chg20_pct") or 0.0),
+                item["code"],
+            )
         return (0, -(item.get("volume_ratio") or 0.0), item["code"])
 
     top: Dict[str, List[Dict[str, Any]]] = {}
     counts: Dict[str, int] = {}
+    # 输出控制（用户口径 2026-11-28：「走强没什么价值」「只看热榜这不到 100 只就够」）：
+    # - skip：命中了也不进清单（典型是 breakout_pending：单日量比不构成结论，721 只没法看）；
+    # - limit：单组最多展示多少只（走强 148 只，压到 20 只）。
+    output_cfg = cfg.get("output") or {}
+    skip_groups = {str(name) for name in (output_cfg.get("skip") or DEFAULT_SKIP_OUTPUT)}
+    group_limits = dict(output_cfg.get("limit") or {})
     for name, items in buckets.items():
         items.sort(key=_sort_key)
         counts[name] = len(items)
-        top[name] = items[: max(1, limit_per_trigger)]
+        for item in items:
+            # 每条都说清「为什么被列出来」，页面直接展示，不再只给个「走强」标签
+            item["why"] = build_reason(item)
+        if name in skip_groups:
+            top[name] = []
+            continue
+        limit = int(group_limits.get(name) or limit_per_trigger)
+        top[name] = items[: max(1, limit)]
 
     limitations: List[str] = []
+    if st_skipped:
+        limitations.append(f"{st_skipped} 条命中来自 ST/退市整理股，按用户口径已整组剔除")
     if stale:
         limitations.append(f"{stale} 只停牌/退市（末日不及扫描基准日）已跳过，不参与形态判定")
     if flow_map:
@@ -822,6 +1619,13 @@ def scan(
         )
     else:
         limitations.append("缺龙虎榜缓存：现金流（flow_dip）与「×资金」交叉标记整体跳过")
+    if slow_flow_map:
+        seat_days = len(list(LHB_DIR.glob("seats_*.json")))
+        limitations.append(
+            f"小涨连绵的「资金接力」用最近 {int((cfg.get('slow_climb') or {}).get('lhb_window_days') or 20)} "
+            f"个交易日龙虎榜席位（席位缓存仅 {seat_days} 天）：同一游资营业部 ≥"
+            f"{slow_relay_days_min} 天出现在买方算接力，只影响排序与展示，不硬过滤"
+        )
     if event_skipped:
         limitations.append(
             f"{event_skipped} 只连续跌停/一字跌停或命中负面新闻关键词，按「事件型下跌」排除（这类不博反弹）"
@@ -841,7 +1645,75 @@ def scan(
         )
     if not earnings_codes:
         limitations.append("未读到业绩事件库：质量门只按 20 日均额判大票")
+    limitations.append(
+        f"stall（横盘跌不动）= ≥{stall_days} 天振幅 ≤{stall_range_max}%、近 3 日不再创新低；"
+        f"再要求能动：剔除 证券/银行/保险/信托/期货/基金 等金融名、流通 ≤{stall_cap_max} 亿"
+        f"（用户口径：大金融/大盘央企横着不动是没弹性）；20 日均换手只展示不卡，"
+        f"低于 {stall_stable_turn}% 标「筹码稳」（换手低=筹码稳，一拉就起来）"
+    )
     limitations.append("breakout_pending 必须次日复核（续强 + 大单）才算走强；单日量比不构成结论")
+    skipped = [name for name in (cfg.get("output") or {}).get("skip", DEFAULT_SKIP_OUTPUT)]
+    if skipped:
+        detail = "、".join(f"{name} {counts.get(name, 0)} 只" for name in skipped)
+        limitations.append(
+            f"按用户口径不进清单：{detail}（次日续强+大单由脚本自动复核，不需要人工点确认）"
+        )
+    if cap_available:
+        limitations.append(
+            "slow_climb（小涨连绵，用户口径「九阳/冰山那种一直小涨」）= 20 日内上涨天数 ≥55%、"
+            "单日波动中位数 ≤2.5%、累计涨幅 ≥3%（不设上限，涨多了标「高位」，取舍由用户判断）、"
+            "沿 MA10≥MA20 上行、每次 ≥5% 回撤都在 5 日内收回、"
+            "最大回撤 ≤15%（A 档）或 ≤22% 且快速收回（B 档，冰山这类）、流通市值 40~300 亿；"
+            "龙虎榜次数/净买只做展示（看资金有没有来回接力），不硬卡"
+        )
+        limitations.append(
+            "slow_climb 只看「图形 + 盘子」：160 个交易日回放（2,231 个信号 / 565 只）T+5 -1.05%、"
+            "T+10 -1.79%、T+20 -2.19%（全市场 -0.08%/-0.32%/-2.35%）；大盘 20 日下跌时 T+20 -2.03%"
+            "（全市场 -3.09%）相对好一些，但 T+5/T+10 仍落后——只能当观察清单，不是买点"
+        )
+    else:
+        limitations.append(
+            "缺流通市值快照：slow_climb（40~300 亿）整体跳过（先跑 scripts/fetch_market_cap.py）"
+        )
+    limitations.append(
+        f"wave_up（涨停波段，类九阳/冰山）= {wave_lookback} 日内 ≥{wave_cfg.get('limit_up_min') or 3} 次收盘涨停 + "
+        f"最近 {wave_cfg.get('recent_days') or 5} 日仍在涨停 + {wave_lookback} 日涨幅 ≥{wave_cfg.get('chg20_pct_min') or 35}% + "
+        f"20/60 日均额 ≥{wave_cfg.get('volume_expand_min') or 1.3}x + 收盘 ≥{wave_lookback} 日最高收盘的 "
+        f"{wave_cfg.get('near_high_pct_min') or 93}% + 每次涨停后 {wave_cfg.get('pullback_window_days') or 5} 日回撤不深于 "
+        f"{wave_cfg.get('pullback_after_limit_pct_max') or -15}%（回调浅、再创新高）；模板票本身不列入候选"
+    )
+    if wave_template is None:
+        limitations.append(
+            f"缺模板票（{','.join(wave_templates)}）行情：wave_up 只按规则列出，不做图形相似度排序"
+        )
+    else:
+        limitations.append(
+            f"wave_up 的图形相似度 = 近 {wave_cfg.get('similarity_window_days') or 20} 个交易日单日收益曲线与模板均线的相关系数，"
+            "只回答「图形像不像」，不含题材/基本面，也不是买入信号"
+        )
+    limitations.append(
+        f"wave_pullback（回踩观察）= 最近 {wave_pullback_cfg.get('peak_age_max_days') or 10} 日内出现过"
+        f"「{wave_pullback_cfg.get('lookback_days') or 20} 日 ≥{wave_pullback_cfg.get('limit_up_min') or 3} 次涨停 + "
+        f"一波 ≥{wave_pullback_cfg.get('chg_pct_min') or 35}%」的波段峰，当前回踩 "
+        f"{abs(wave_pullback_cfg.get('pullback_pct_max') or -2):.0f}%~"
+        f"{abs(wave_pullback_cfg.get('pullback_pct_min') or -12):.0f}%、缩量 ≤{wave_pullback_cfg.get('volume_shrink_max') or 0.8}、守住 MA10；"
+        f"回踩超过 {abs(wave_pullback_cfg.get('pullback_pct_min') or -12):.0f}% 或跌破 MA10 直接作废"
+    )
+    limitations.append(
+        "wave_pullback 回放（31 个交易日）：该口径 7 个信号（6 只），T+3 +6.55%、T+5 +2.57%"
+        "（中位 +7.58%，基准 -1.71%/-2.98%），但离散度大、按票去重后接近持平；"
+        "对照测试过 8%~12% 那一档 T+5 -15.70%，所以硬性收紧到 -8%；样本很小，只作观察，不是买点"
+    )
+    limitations.append(
+        "wave_up 相似度回放（70 个观测日 / 35.8 万个样本）：全市场层面 sim 越高后续略好"
+        "（sim 0.6+ 的 T+20 +2.63%，sim<0 的 T+20 -2.95%），但同型票内部不单调"
+        "（sim 0.4+ 的 T+20 -3.59%），更像市场 beta 代理，不能当胜率因子，只用于排序展示"
+    )
+    limitations.append(
+        "wave_up 阶段（起步/中段/高位）只看 20 日涨幅与涨停次数，不代表上涨空间；"
+        "31 个交易日回放（2026-10-15~11-26）这类图形 T+1 +0.10%、T+3 -3.33%、T+5 -8.94%"
+        "（全市场基准 -0.57%/-1.71%/-2.98%），追高不如等回踩确认"
+    )
 
     return {
         "as_of": as_of,

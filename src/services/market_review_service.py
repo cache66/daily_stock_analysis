@@ -9,7 +9,9 @@
 - 涨停/炸板/跌停以交易所与东方财富口径为准；本地近似只看收盘与最高价；
 - 「封板率」= 涨停家数 ÷ (涨停 + 炸板)，不区分首板/连板；
 - 连板梯队按 `连板数` 分桶；`连板数=1` 为首板；
-- 板块涨停分布按涨停池的「所属行业」，与本地行业分类可能不一致，展示两处来源。
+- 板块涨停分布按涨停池的「所属行业」，与本地行业分类可能不一致，展示两处来源；
+- 涨停榜按「主动性」排序：封板时间越早、放量越明显、成交额占流通市值越高越靠前，
+  首板额外加权；这是当天盘面强度的排序工具，不是买入信号。
 """
 
 from __future__ import annotations
@@ -20,8 +22,24 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from src.services.amount_baseline import average_amount
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CACHE_DIR = PROJECT_ROOT / "data" / "cache" / "market_review"
+
+# 主动性打分：只描述「当天封得早不早、量放没放、换手够不够」，不是买卖结论
+AMOUNT_RATIO_WINDOW = 5  # 量比基准：事件日之前 5 个交易日均额
+AMOUNT_RATIO_FULL_SCORE = 3.0  # 5 日均额 3 倍记满分
+FLOAT_TURNOVER_FULL_SCORE = 0.15  # 成交额占流通市值 15% 记满分
+TRADING_MINUTES_BEFORE_NOON = 120  # 09:30-11:30
+TRADING_MINUTES_AFTERNOON_START = 120  # 13:00 折算成「开盘后第 120 分钟」
+TRADING_DAY_MINUTES = 240  # 09:30 封板记满分，15:00 封板记 0
+INITIATIVE_WEIGHTS = {
+    "amount_ratio": 0.40,
+    "float_turnover": 0.30,
+    "seal_time": 0.20,
+    "first_board": 0.10,
+}
 
 
 def _stamp(day: str) -> str:
@@ -124,6 +142,8 @@ LIMIT_FIELDS = {
     "change_pct": "涨跌幅",
     "price": "最新价",
     "amount": "成交额",
+    "turnover": "换手率",
+    "float_mv": "流通市值",
     "seal_amount": "封板资金",
     "first_seal": "首次封板时间",
     "break_count": "炸板次数",
@@ -252,6 +272,152 @@ def _industry_distribution(items: List[Dict[str, Any]], key: str) -> List[Dict[s
         {"industry": name, "count": count, "share": round(count / total, 4)}
         for name, count in sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[:8]
     ]
+
+
+def _num(value: Any) -> Optional[float]:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _clamp01(value: float) -> float:
+    return max(0.0, min(1.0, value))
+
+
+def seal_elapsed_minutes(value: Any) -> Optional[int]:
+    """首次封板时间 → 开盘后第几分钟（09:25 集合竞价与 09:30 都记 0）。
+
+    越早封板说明主动性越强；解析不出来返回 None（该分项不计入打分，不当作 0）。
+    """
+    text = seal_time(value)
+    if not text or ":" not in text:
+        return None
+    try:
+        hour, minute = (int(part) for part in text.split(":")[:2])
+    except (TypeError, ValueError):
+        return None
+    minutes = hour * 60 + minute
+    open_minutes = 9 * 60 + 30
+    if minutes <= open_minutes:
+        return 0
+    if minutes <= 11 * 60 + 30:
+        return minutes - open_minutes
+    if minutes < 13 * 60:
+        return TRADING_MINUTES_BEFORE_NOON  # 午间休市成交归上午收盘
+    elapsed = TRADING_MINUTES_AFTERNOON_START + (minutes - 13 * 60)
+    return max(0, min(TRADING_DAY_MINUTES, elapsed))
+
+
+def initiative_of(row: Dict[str, Any], avg_amount: Optional[float]) -> Dict[str, Any]:
+    """涨停当天「主动性」打分（0-100）与可解释理由。
+
+    分项：5 日均额量比 40% + 成交额占流通市值 30% + 封板时间 20% + 首板 10%。
+    缺数据的项不计入分母并在 ``missing`` 里写明，不按 0 分处理。
+    """
+    boards = int(_num(row.get("boards")) or 1)
+    first_board = boards <= 1
+    seal_minutes = seal_elapsed_minutes(row.get("first_seal"))
+    amount = _num(row.get("amount"))
+    float_mv = _num(row.get("float_mv"))
+    amount_ratio = amount / avg_amount if amount and avg_amount else None
+    float_turnover = amount / float_mv if amount and float_mv else None
+
+    subs: Dict[str, float] = {}
+    missing: List[str] = []
+    reasons: List[str] = ["首板" if first_board else f"{boards} 连板"]
+    if amount_ratio is not None:
+        subs["amount_ratio"] = _clamp01(
+            (amount_ratio - 1.0) / (AMOUNT_RATIO_FULL_SCORE - 1.0)
+        )
+        reasons.append(f"5 日量比 {amount_ratio:.1f}x")
+    else:
+        missing.append("amount_ratio")
+    if float_turnover is not None:
+        subs["float_turnover"] = _clamp01(float_turnover / FLOAT_TURNOVER_FULL_SCORE)
+        reasons.append(f"成交额占流通市值 {float_turnover * 100:.1f}%")
+    else:
+        missing.append("float_turnover")
+    if seal_minutes is not None:
+        subs["seal_time"] = _clamp01(1 - seal_minutes / TRADING_DAY_MINUTES)
+        reasons.append(f"{seal_time(row.get('first_seal'))} 封板")
+    else:
+        missing.append("seal_time")
+    subs["first_board"] = 1.0 if first_board else 0.0
+
+    measured = [key for key in ("amount_ratio", "float_turnover", "seal_time") if key in subs]
+    weight_total = sum(INITIATIVE_WEIGHTS[key] for key in subs)
+    score = (
+        round(100 * sum(INITIATIVE_WEIGHTS[key] * value for key, value in subs.items()) / weight_total, 1)
+        if weight_total and measured
+        else None
+    )
+    if not measured:
+        reasons.append("缺封板时间/成交额，主动性记数据不足")
+    return {
+        "score": score,
+        "boards": boards,
+        "first_board": first_board,
+        "seal_time": seal_time(row.get("first_seal")),
+        "seal_minutes": seal_minutes,
+        "amount_ratio": round(amount_ratio, 2) if amount_ratio is not None else None,
+        "amount_to_float": round(float_turnover, 4) if float_turnover is not None else None,
+        "missing": missing,
+        "reasons": reasons,
+    }
+
+
+def _annotate_limit_up(
+    payload: Dict[str, Any], as_of: str, *, limit: int = 40
+) -> Dict[str, Any]:
+    """补齐涨停榜的主动性字段并按分数排序（缓存与实时取数走同一口径）。
+
+    老缓存没有流通市值/换手率时只降级对应分项，不丢整张表；均额取不到时量比记缺失。
+    """
+    rows = [dict(row) for row in payload.get("limit_up") or []]
+    if not rows:
+        return payload
+    codes = [str(row.get("code") or "") for row in rows if row.get("code")]
+    try:
+        baselines = average_amount(codes, as_of, window=AMOUNT_RATIO_WINDOW)
+    except Exception:  # noqa: BLE001 - 均额不可用只影响量比分项
+        baselines = {}
+    snapshot: Dict[str, Dict[str, Any]] = {}
+    snapshot_api = None
+    if any(not _num(row.get("float_mv")) for row in rows):
+        try:
+            from src.services import market_cap as snapshot_module
+
+            snapshot, _snapshot_date = snapshot_module.load(as_of)
+            snapshot_api = snapshot_module
+        except Exception:  # noqa: BLE001 - 快照不可用就只缺这一项
+            snapshot, snapshot_api = {}, None
+    used_snapshot = False
+    for row in rows:
+        if not _num(row.get("float_mv")) and snapshot_api is not None:
+            nmc_yi = snapshot_api.nmc_yi(snapshot, str(row.get("code") or ""))
+            if nmc_yi:
+                row["float_mv"] = nmc_yi * 1e8
+                used_snapshot = True
+        row["initiative"] = initiative_of(row, baselines.get(str(row.get("code") or "")))
+    rows.sort(
+        key=lambda item: (
+            -((item.get("initiative") or {}).get("score") or -1),
+            -(float(item.get("amount") or 0)),
+        )
+    )
+    payload["limit_up"] = rows[:limit]
+    payload["limit_up_sort"] = "initiative"
+    payload["initiative_rule"] = (
+        f"5 日均额量比 {int(INITIATIVE_WEIGHTS['amount_ratio'] * 100)}% + "
+        f"成交额占流通市值 {int(INITIATIVE_WEIGHTS['float_turnover'] * 100)}% + "
+        f"封板时间 {int(INITIATIVE_WEIGHTS['seal_time'] * 100)}% + "
+        f"首板 {int(INITIATIVE_WEIGHTS['first_board'] * 100)}%；"
+        "缺数据的项不计入分母"
+    )
+    if used_snapshot:
+        payload["float_mv_source"] = "涨停池缺流通市值时用当日本地快照（新浪）补齐"
+    return payload
 
 
 def _latest_trade_date() -> Optional[str]:
@@ -534,7 +700,7 @@ def _refresh_cached_board(cached: Dict[str, Any], as_of: str) -> Dict[str, Any]:
 def build_market_review(as_of: str, *, refresh: bool = False) -> Dict[str, Any]:
     cached = None if refresh else _load_cache(as_of)
     if cached:
-        return _refresh_cached_board(cached, as_of)
+        return _annotate_limit_up(_refresh_cached_board(cached, as_of), as_of)
 
     try:
         pools = _fetch_pools(as_of)
@@ -594,7 +760,7 @@ def build_market_review(as_of: str, *, refresh: bool = False) -> Dict[str, Any]:
             "seal_amount_total_yi": round(seal_total, 2) if source == "eastmoney_zt_pool" else None,
         },
         "ladder": ladder,
-        "limit_up": sorted(limit_up, key=lambda item: -(float(item.get("boards") or 1)))[:40],
+        "limit_up": limit_up,
         "broken": sorted(broken, key=lambda item: -(float(item.get("break_count") or 0)))[:40],
         "industry_limit_up": _industry_distribution(limit_up, "industry"),
         "industry_broken": _industry_distribution(broken, "industry"),
@@ -605,8 +771,11 @@ def build_market_review(as_of: str, *, refresh: bool = False) -> Dict[str, Any]:
         + [
             "封板率 = 涨停 ÷ (涨停 + 炸板)，不区分首板/连板",
             "板块涨停分布用涨停池「所属行业」，与本地行业分类可能不同",
+            "涨停榜按主动性（封板时间/5 日量比/成交额占流通市值/是否首板）排序，只描述当天盘面强度，不是买入信号",
+            "量比 = 当日成交额 ÷ 前 5 个交易日均额（不含当日）；成交额占流通市值用涨停池的流通市值",
         ],
     }
+    _annotate_limit_up(payload, as_of)
     if source == "eastmoney_zt_pool":
         _save_cache(as_of, payload)
     return payload

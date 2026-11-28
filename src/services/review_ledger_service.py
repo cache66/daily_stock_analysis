@@ -65,7 +65,7 @@ def build_ledger(
     *,
     window: int = DEFAULT_WINDOW,
     db_path: Path = DEFAULT_DB,
-    detail_limit: int = 30,
+    detail_limit: Optional[int] = None,
 ) -> Dict[str, Any]:
     dates = _trading_dates(db_path, as_of, window)
     keep = set(dates)
@@ -112,7 +112,7 @@ def _aggregate(
     breadth: Dict[str, Dict[str, Any]],
     verdicts: Optional[Dict[str, str]] = None,
     *,
-    detail_limit: int = 30,
+    detail_limit: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     bucket_of = bucket_signal_map()
     by_source: Dict[str, Dict[str, Any]] = {}
@@ -145,11 +145,14 @@ def _aggregate(
 
         r3_all = _collect(item["samples"], "ret3")
         # 明细：只给具体是哪一只、哪一天进的、后来多少，界面才能点进去看
+        # detail_limit=None 表示不截断（用户要求账本里能看到全部样本）
         detail_source = sorted(
             (sample for sample in item["samples"] if sample.get("code")),
             key=lambda sample: (str(sample.get("signal_date") or ""), str(sample.get("code") or "")),
             reverse=True,
-        )[: max(0, detail_limit)]
+        )
+        if detail_limit is not None:
+            detail_source = detail_source[: max(0, detail_limit)]
         rows.append(
             {
                 "source": source,

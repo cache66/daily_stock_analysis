@@ -15,8 +15,9 @@
 
 ## 取数
 
-1. 东财 3 秒分笔（`stock_intraday_em`）——最近交易日，含买卖方向；
-2. 东财不可用时退回**腾讯分笔**（`stock_zh_a_tick_tx_js`），同样有成交金额与买卖性质；
+1. 东财 3 秒分笔（`stock_intraday_em`）——只用于**当天**（分笔接口只返回最近交易日，
+   补历史日会串日期）；含买卖方向；
+2. 东财不可用时退回**腾讯分笔**（`stock_zh_a_tick_tx_js`），同样只用于当天；
 3. 历史交易日用 5 分钟线（`stock_zh_a_hist_min_em`）：`moment` = 首次「最高≥涨停价且收盘<涨停价」那根
    5 分钟 bar 的成交额，`open` = 之后仍低于涨停价的 bar 之和；无买卖方向。
 
@@ -32,7 +33,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CACHE_DIR = PROJECT_ROOT / "data" / "cache" / "break_window"
-SCHEMA = 2
+SCHEMA = 3
 SUPER_THRESHOLD = 1_000_000
 BIG_THRESHOLD = 200_000
 MOMENT_MINUTES = 5
@@ -75,9 +76,22 @@ def _latest_trade_date() -> Optional[str]:
         return None
 
 
+def _is_today(date: str) -> bool:
+    """分笔接口只给最近交易日：只有分析日=自然日当天才敢用，否则会拿错日期的成交。"""
+    return date == datetime.now().date().isoformat()
+
+
 def seal_time_str(value: Any) -> str:
-    """东财首封时间 94025 / 131354 → HH:MM:SS。"""
+    """东财首封时间 94025 / 131354 → HH:MM:SS；已格式化（09:40:25）时原样规范。"""
     if not value:
+        return ""
+    if isinstance(value, str) and ":" in value:
+        parts = value.strip().split(":")
+        if 2 <= len(parts) <= 3 and all(part.strip().isdigit() for part in parts):
+            hour, minute = int(parts[0]), int(parts[1])
+            second = int(parts[2]) if len(parts) == 3 else 0
+            if 0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59:
+                return f"{hour:02d}:{minute:02d}:{second:02d}"
         return ""
     try:
         text = str(int(float(value))).zfill(6)
@@ -154,10 +168,16 @@ def _analyze_ticks(rows: List[Tuple[str, float, float, str]], limit_price: float
     touched_time = next((moment for moment, price, _, _ in rows if price >= limit_price - 1e-6), "")
     break_time = ""
     start_index = 0
+    # 只有「封上过再跌回涨停价下方」才算炸板：开盘/盘中低于涨停价但从未触板，
+    # 不能记成 09:25 炸板（2026-11-26 实测：301112 首封 09:35，旧版误报 09:25:00）。
+    sealed = False
     for index, (moment, price, _, _) in enumerate(rows):
         if seal_t and moment < seal_t:
             continue
-        if price < limit_price - 1e-6:
+        if price >= limit_price - 1e-6:
+            sealed = True
+            continue
+        if sealed:
             break_time = moment
             start_index = index
             break
@@ -224,13 +244,17 @@ def _analyze_min5(frame: Any, date: str, limit_price: float, seal_t: str) -> Dic
     total = float(day_rows["成交额"].sum() or 0)
     break_index: Optional[int] = None
     records = list(day_rows.itertuples())
+    sealed = False
     for index, row in enumerate(records):
         moment = str(getattr(row, "时间"))[11:]
         if seal_t and moment < seal_t:
             continue
         high = float(getattr(row, "最高") or 0)
         close = float(getattr(row, "收盘") or 0)
-        if high >= limit_price - 1e-6 and close < limit_price - 1e-6:
+        if high >= limit_price - 1e-6:
+            sealed = True
+        # 封上过之后，第一根收在涨停价下方的 bar 就是炸板（不要求当根最高摸到涨停价）
+        if sealed and close < limit_price - 1e-6:
             break_index = index
             break
     if break_index is None:
@@ -269,6 +293,13 @@ def _analyze_min5(frame: Any, date: str, limit_price: float, seal_t: str) -> Dic
 # ---------------------------------------------------------------- 对外
 
 
+def load_cached_window(code: str, date: str) -> Optional[Dict[str, Any]]:
+    """只读已算好的炸板窗口（不触发取数），供首页/复盘展示用。"""
+    if not code or not date:
+        return None
+    return _load(_cache_path(str(code).zfill(6), date))
+
+
 def analyze_break_window(
     code: str,
     date: str,
@@ -290,11 +321,10 @@ def analyze_break_window(
             return cached
 
     seal_t = seal_time_str(first_seal)
-    latest = _latest_trade_date()
     payload: Dict[str, Any]
     method = "none"
 
-    if latest and date == latest:
+    if _is_today(date):
         rows: List[Tuple[str, float, float, str]] = []
         source = ""
         for source_name, fetcher in (("em", _fetch_tick_em), ("tx", _fetch_tick_tx)):

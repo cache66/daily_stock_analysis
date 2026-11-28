@@ -78,18 +78,185 @@ export type WorkbenchSectorRow = {
   leader_change?: number | null;
 };
 
+export type WorkbenchLimitUpInitiative = {
+  /** 主动性 0-100（封板时间 / 5 日量比 / 成交额占流通市值 / 首板 加权） */
+  score?: number | null;
+  boards?: number | null;
+  first_board?: boolean;
+  seal_time?: string | null;
+  /** 开盘后第几分钟封板（09:25 集合竞价记 0） */
+  seal_minutes?: number | null;
+  /** 当日成交额 ÷ 前 5 个交易日均额 */
+  amount_ratio?: number | null;
+  /** 成交额 ÷ 流通市值（小数，0.15 = 15%） */
+  amount_to_float?: number | null;
+  missing?: string[];
+  reasons?: string[];
+};
+
+/** ⑧ 强势票：近 5 日涨得最好的票（价格事实，不预测） */
+export type WorkbenchStrongRow = {
+  code: string;
+  name?: string;
+  close?: number | null;
+  pct_today?: number | null;
+  ret3?: number | null;
+  ret5: number;
+  ret20?: number | null;
+  amount?: number | null;
+  volume_ratio?: number | null;
+  up_days_5?: number;
+  /** 收盘价 ÷ 近 20 日最高价 - 1，越接近 0 越贴高点 */
+  gap_to_high20?: number | null;
+  /** 起步 / 刚突破 / 中段 / 高位 */
+  stage?: string;
+  /** 当日 涨停 / 炸板 */
+  tag?: string | null;
+  is_limit_up?: boolean;
+  hot_board?: string | null;
+  hot_rank?: number | null;
+  hot_keyword?: string | null;
+};
+
+export type WorkbenchStrongWatch = {
+  status: string;
+  reason?: string;
+  as_of?: string;
+  stale?: boolean;
+  generated_at?: string;
+  /** 观察名单：20 日涨幅 < 45% 且没明显回落 */
+  rows: WorkbenchStrongRow[];
+  /** 领涨参照：20 日已涨超 45% 或从高点回落超 8%，只看不追 */
+  leader_rows: WorkbenchStrongRow[];
+  coverage?: {
+    scanned?: number;
+    candidates?: number;
+    picked?: number;
+    leader_picked?: number;
+    with_hot_tag?: number;
+    with_limit_up?: number;
+  };
+  limitations?: string[];
+};
+
+export type WorkbenchFocusRow = {
+  code: string;
+  name: string;
+  change_pct?: number | null;
+  score: number;
+  reasons: string[];
+  tags?: string[];
+  hot_rank?: number | null;
+  up_rank?: number | null;
+  rank_jump?: number | null;
+  net_buy?: number | null;
+  in_hot?: boolean;
+  in_lhb?: boolean;
+  in_limit_up?: boolean;
+};
+
+export type WorkbenchFocusPool = {
+  status: string;
+  reason?: string;
+  stale?: boolean;
+  as_of?: string;
+  generated_at?: string;
+  rows?: WorkbenchFocusRow[];
+  truncated?: number;
+  coverage?: { hot?: number; lhb?: number; limit_up?: number; structure?: number; scored?: number };
+  main_concepts?: string[];
+  limitations?: string[];
+};
+
+export type WorkbenchHotBoardRow = {
+  code: string;
+  name: string;
+  rank?: number | null;
+  up_rank?: number | null;
+  rank_jump?: number | null;
+  price?: number | null;
+  change_pct?: number | null;
+  both?: boolean;
+  board?: 'rank' | 'up' | string | null;
+  keywords?: Array<{ concept: string; heat: number }>;
+  /** 逐只「为什么热」：涨停/涨幅 + 概念标签 + 消息 + 近 5 日涨幅（AI 或证据原文） */
+  why?: string | null;
+  why_src?: 'ai' | 'evidence' | null;
+  evidence?: {
+    limit_up?: string;
+    broken?: string;
+    surge?: number;
+    ret5?: number | null;
+    ret20?: number | null;
+    lhb_net_wan?: number;
+    news?: string[];
+    concepts?: string[];
+  } | null;
+};
+
+export type WorkbenchHotBoard = {
+  status: string;
+  reason?: string;
+  stale?: boolean;
+  as_of?: string;
+  generated_at?: string;
+  source?: string;
+  rows?: WorkbenchHotBoardRow[];
+  up_rows?: WorkbenchHotBoardRow[];
+  hot_concepts?: Array<{ concept: string; count: number }>;
+  /** 逐只原因是否生成成功（missing = 只有证据原文，没有 AI 句） */
+  reason_status?: 'ok' | 'missing' | string;
+  /** 板块级催化：为什么这条线在热（政策 / 外部限制 / 产业景气） */
+  macro_note?: string | null;
+  macro_status?: 'ok' | 'missing' | string;
+  /** ai = LLM 归纳；evidence = LLM 没生成，直接罗列标题事实 */
+  macro_src?: 'ai' | 'evidence' | 'missing' | string;
+  macro_evidence?: Array<{
+    date: string;
+    title: string;
+    /** 政策 / 外部 / 产业 / 其它 */
+    kind?: string;
+    sectors?: string[];
+    strength?: number | null;
+  }>;
+  macro_evidence_total?: number;
+  coverage?: { rank_rows?: number; up_rows?: number; picked?: number; up_picked?: number; both?: number };
+  /** AI 归纳：主线 / 值得盯 / 风险 */
+  ai_summary?: string | null;
+  summary_status?: string;
+  failures?: string[];
+  limitations?: string[];
+};
+
 export type WorkbenchReviewItem = {
   code: string;
   name: string;
   change_pct?: number | null;
   price?: number | null;
   limit_price?: number | null;
+  amount?: number | null;
+  turnover?: number | null;
+  float_mv?: number | null;
   seal_amount?: number | null;
   boards?: number | null;
   break_count?: number | null;
   first_seal?: string | null;
   limit_stat?: string | null;
+  amplitude?: number | null;
   industry?: string | null;
+  initiative?: WorkbenchLimitUpInitiative;
+  /** 炸板池专用：首封后跌破涨停价的时间与炸板瞬间成交额（本地窗口缓存，未算时为空） */
+  break_window?: {
+    status?: string | null;
+    method?: string | null;
+    break_time?: string | null;
+    moment_amount?: number | null;
+    moment_ratio?: number | null;
+    open_ratio?: number | null;
+    super_net?: number | null;
+    big_net?: number | null;
+    seal_time?: string | null;
+  };
 };
 
 export type WorkbenchMarketReview = {
@@ -107,6 +274,10 @@ export type WorkbenchMarketReview = {
     seal_amount_total_yi?: number | null;
   };
   ladder: Array<{ boards: number; label: string; count: number; names: string[] }>;
+  /** initiative：按主动性排序；缺字段时按旧口径（连板数） */
+  limit_up_sort?: string;
+  initiative_rule?: string;
+  float_mv_source?: string;
   limit_up: WorkbenchReviewItem[];
   broken: WorkbenchReviewItem[];
   industry_limit_up: Array<{ industry: string; count: number; share: number }>;
@@ -139,6 +310,27 @@ export type WorkbenchBrokenRow = {
   tick?: WorkbenchTickFlow;
 };
 
+export type WorkbenchTrackProgress = {
+  window_days: number;
+  /** 炸板日到 as_of 的交易日数（as_of 当天记 0） */
+  elapsed_days: number;
+  days_left: number;
+  max_day_ret?: number | null;
+  max_cum_ret?: number | null;
+  triggered: boolean;
+  expired: boolean;
+  /** pending / watching / triggered / expired */
+  status: string;
+  reason: string;
+};
+
+export type WorkbenchFollowupSeriesPoint = {
+  date: string;
+  close?: number | null;
+  day_ret?: number | null;
+  cum_ret?: number | null;
+};
+
 export type WorkbenchFollowupRow = {
   code: string;
   name?: string | null;
@@ -165,6 +357,8 @@ export type WorkbenchFollowupRow = {
   };
   followup: {
     days: string[];
+    /** 炸板日之后每个交易日的单日/累计涨跌（多日走势） */
+    series?: WorkbenchFollowupSeriesPoint[];
     t1_close?: number | null;
     t2_close?: number | null;
     latest_close?: number | null;
@@ -175,8 +369,11 @@ export type WorkbenchFollowupRow = {
     t2_day_ret?: number | null;
     latest_ret?: number | null;
     max_close?: number | null;
+    max_day_ret?: number | null;
     recovered?: boolean;
     held?: boolean;
+    /** 是否还值得继续观察（窗口内没有像样反弹就到期） */
+    track?: WorkbenchTrackProgress;
   };
   label: string;
   amount_ratio?: number | null;
@@ -232,6 +429,8 @@ export type WorkbenchFollowupGroup = {
   break_date: string;
   count: number;
   big_amount: number;
+  /** 该组里已经「不再观察」的只数 */
+  expired_count?: number;
   rows: WorkbenchFollowupRow[];
 };
 
@@ -252,6 +451,12 @@ export type WorkbenchBrokenFollowup = {
     dumped?: number;
     recovered?: number;
     pending?: number;
+    watching?: number;
+    triggered?: number;
+    expired?: number;
+    /** 有后续交易日但缺收盘数据（停牌/数据源缺失），不判断到期 */
+    no_data?: number;
+    track_status?: Record<string, number>;
     labels?: Record<string, number>;
     grades?: Record<string, number>;
     repeat_touch?: number;
@@ -261,6 +466,27 @@ export type WorkbenchBrokenFollowup = {
   hot_industries?: { industry: string; count: number }[];
   groups: WorkbenchFollowupGroup[];
   limitations: string[];
+};
+
+/** 首页只读摘要：炸板跟踪本体在 /workbench/broken-followup 独立页面 */
+export type WorkbenchBrokenFollowupBrief = {
+  status: string;
+  reason?: string;
+  as_of?: string | null;
+  days?: number;
+  per_day?: number;
+  /** 观察窗口（交易日）：满窗口没有像样反弹就「不再观察」 */
+  window_days?: number;
+  generated_at?: string | null;
+  summary: {
+    events?: number | null;
+    watching?: number | null;
+    triggered?: number | null;
+    expired?: number | null;
+    pending?: number | null;
+    supported?: number | null;
+    dumped?: number | null;
+  };
 };
 
 export type WorkbenchTickBucket = {
@@ -312,6 +538,44 @@ export type WorkbenchBrokenTracking = {
   };
   rows: WorkbenchBrokenRow[];
   limitations: string[];
+};
+
+export type WorkbenchStockNewsItem = {
+  title: string;
+  summary?: string;
+  url?: string | null;
+  source?: string | null;
+  source_label?: string | null;
+  published_at?: string | null;
+  codes?: string[];
+  names?: string[];
+  /** 利好 / 利空 / 多空混杂 / 中性（只看标题，不做买卖结论） */
+  polarity?: string;
+  /** 个股事件（业绩/订单/股东/监管）或 热度票（热榜/涨停）；边角新闻不会出现在 items 里 */
+  tier?: '个股事件' | '热度票' | '行业盘面' | '泛提及';
+  /** 命中词：事件词或盘面词，用来说明为什么这条被判为有价值/边角 */
+  tier_reason?: string;
+  /** 标题里的票是否在今日热榜/涨停名单里 */
+  hot?: boolean;
+};
+
+export type WorkbenchStockNews = {
+  status: string;
+  reason?: string | null;
+  review_date?: string | null;
+  /** 实际读到的快讯快照日期（可能是上一个自然日） */
+  news_as_of?: string | null;
+  watched?: number;
+  market_total?: number;
+  matched?: number;
+  /** 命中个股事件词的条数 */
+  event_matched?: number;
+  /** 命中热榜/涨停的条数 */
+  hot_matched?: number;
+  /** 被判为边角（行业盘面/泛提及）而隐藏的条数 */
+  hidden_count?: number;
+  hidden?: WorkbenchStockNewsItem[];
+  items: WorkbenchStockNewsItem[];
 };
 
 export type WorkbenchNews = {
@@ -416,6 +680,7 @@ export type WorkbenchLhb = {
 };
 
 export type WorkbenchLedgerRow = {
+  source?: string;
   label: string;
   bucket?: string | null;
   n: number;
@@ -454,6 +719,9 @@ export type WorkbenchReviewLedger = {
     cold_days?: number;
   };
   forward?: WorkbenchLedgerRow[];
+  /** 筛选类（趋势质量/双低/缩量回踩）：价值与质量口径，不是短线口径，默认折叠 */
+  other?: WorkbenchLedgerRow[];
+  other_note?: string;
   replay?: WorkbenchLedgerRow[];
   generated_from?: string;
 };
@@ -545,8 +813,17 @@ export type WorkbenchHome = {
   market: WorkbenchMarket;
   sections: {
     market_review: WorkbenchMarketReview;
-    broken_followup?: WorkbenchBrokenFollowup;
+    /** 今日热榜：东财人气榜 + 飙升榜 + 热度关键词 + AI 归纳（只读快照） */
+    hot_board?: WorkbenchHotBoard;
+    /** ⑧ 强势票：近 5 日涨得最好的票（本地行情库计算，价格事实） */
+    strong_watch?: WorkbenchStrongWatch;
+    /** 今日聚焦池：注意力 × 资金 × 结构三线交集，只出 10~15 只 */
+    focus_pool?: WorkbenchFocusPool;
+    /** 炸板跟踪摘要（只读缓存，不触发计算；明细在独立页面） */
+    broken_followup_brief?: WorkbenchBrokenFollowupBrief;
     news?: WorkbenchNews;
+    /** 只保留「和我在看的票相关」的快讯（标题含名称/代码），带利好/利空标签 */
+    stock_news?: WorkbenchStockNews;
     source_health?: WorkbenchSourceHealth;
     lhb?: WorkbenchLhb;
     review_ledger?: WorkbenchReviewLedger;
@@ -749,6 +1026,47 @@ export type WorkbenchTriggerItem = {
   chg_pct?: number;
   quality?: string;
   amt20_wan?: number | null;
+  /** 后端拼好的「为什么被列出来」（触发条件 + 关键数字），页面直接展示 */
+  why?: string;
+  /** 走强专用：近 20 日涨幅 / 距 20 日高点 / 近 30 天有业绩事件 */
+  gap_high20_pct?: number | null;
+  earnings_event?: boolean;
+  /** wave_up（涨停波段）：20 日内涨停次数 / 近 5 日涨停次数 / 20 日涨幅 / 量能放大 / 距 20 日高 / 最深回调 */
+  limit_up_days?: number;
+  recent_limit_up?: number;
+  volume_expand?: number;
+  close_to_high_pct?: number;
+  worst_pullback_pct?: number | null;
+  /** 与模板图形（九阳/冰山）的单日收益相关系数，仅描述「像不像」 */
+  shape_sim?: number | null;
+  /** early / mid / extended：只描述已经走了多远 */
+  stage?: string;
+  /** 近 30 个交易日收盘价（迷你 K 线用，只做视觉参考） */
+  spark?: number[];
+  /** slow_climb（小涨连绵）：涨跌天数占比 / 波动 / 回撤 / 收回 / 均线 / 阶段 / 龙虎榜 / 大盘环境 */
+  up_day_ratio?: number;
+  median_abs_ret?: number;
+  max_pullback_pct?: number;
+  recovery_days?: number;
+  ma10?: number | null;
+  ma20?: number | null;
+  from_high_pct?: number;
+  /** climbing（贴新高）/ pullback（回踩中） */
+  phase?: string;
+  /** A（回撤 ≤15%）/ B（15%~22% 但快速收回） */
+  grade?: string;
+  vol_ratio20_60?: number | null;
+  market_ret20_pct?: number | null;
+  market_weak?: boolean;
+  /** 小涨连绵的资金接力：港资净买 / 反复出现的游资席位 / 该席位出现天数与净买 / 东财（量化散户）天数 */
+  lhb_north_wan?: number;
+  lhb_seat?: string | null;
+  lhb_seat_short?: string | null;
+  lhb_seat_days?: number;
+  lhb_seat_net_wan?: number;
+  lhb_retail_days?: number;
+  /** stall：20 日均换手低于阈值 → 筹码稳定，只展示不加过滤 */
+  chips_stable?: boolean;
 };
 
 export type WorkbenchTrack = {
@@ -822,9 +1140,47 @@ export const workbenchApi = {
     return data;
   },
 
+  /** 按需重建今日热榜（热榜数据一直在变，盘中想刷新时用） */
+  async refreshHotBoard(
+    date?: string,
+    withAi = true,
+  ): Promise<{ ok: boolean; as_of: string; picked: number; up_picked: number; summary_status?: string; failures: string[] }> {
+    const { data } = await apiClient.post('/api/v1/workbench/hot-board/refresh', null, {
+      params: { ...(date ? { date } : {}), with_ai: withAi },
+    });
+    return data;
+  },
+
+  /** 按需重抓当日快讯（收盘后新闻还在更新） */
+  async refreshStockNews(
+    date?: string,
+  ): Promise<{ ok: boolean; as_of: string; total?: number; sources?: string[]; failures?: string[]; reason?: string }> {
+    const { data } = await apiClient.post('/api/v1/workbench/stock-news/refresh', null, {
+      params: { ...(date ? { date } : {}) },
+    });
+    return data;
+  },
+
   async getReview(date?: string, refresh?: boolean): Promise<WorkbenchMarketReview> {
     const { data } = await apiClient.get<WorkbenchMarketReview>('/api/v1/workbench/review', {
       params: { ...(date ? { date } : {}), ...(refresh ? { refresh: true } : {}) },
+    });
+    return data;
+  },
+
+  async getBrokenFollowup(
+    date?: string,
+    days?: number,
+    perDay?: number,
+    refresh?: boolean,
+  ): Promise<WorkbenchBrokenFollowup> {
+    const { data } = await apiClient.get<WorkbenchBrokenFollowup>('/api/v1/workbench/broken-followup', {
+      params: {
+        ...(date ? { date } : {}),
+        ...(days ? { days } : {}),
+        ...(perDay ? { per_day: perDay } : {}),
+        ...(refresh ? { refresh: true } : {}),
+      },
     });
     return data;
   },

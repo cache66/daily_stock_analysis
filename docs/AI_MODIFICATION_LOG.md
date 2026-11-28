@@ -74,3 +74,612 @@
   `detect_news_risk`（本地个股新闻关键词）；UI 新增分组与标记，`limitations` 明确 flow_dip 不是买点。
 - 验证：57 passed；flake8 0；tsc/lint/build 通过；回放 14 个交易日：flow_dip 次日 -3.5%（观察池），
   crash_stall+×资金 次日 +2.61%；案例 凡拓/襄阳/东方海洋命中、华达被事件防护排除、龙版因净流出不列。
+
+## 2026-11-24 复盘拆页 + 涨停主动性排序
+
+- 文件：`src/services/market_review_service.py`、`src/services/broken_followup_service.py`、
+  `src/services/amount_baseline.py`（新增，量比口径共用）、`api/v1/endpoints/workbench.py`、
+  `apps/dsa-web/src/pages/BrokenFollowupPage.tsx`（新增）、`apps/dsa-web/src/pages/WorkbenchPage.tsx`、
+  `apps/dsa-web/src/api/workbench.ts`、`apps/dsa-web/src/App.tsx`、
+  `scripts/build_broken_followup.py`（新增）、`scripts/run_workbench_postprocess.sh`、
+  `scripts/build_workbench_home.py`、`tests/test_market_review_initiative.py`（新增）、
+  `tests/test_broken_followup.py`
+- 触发：用户反馈「炸板后跟踪放首页太多很卡」「只到 T+1/T+2，能不能多几天；几天没触发上涨就别再观察」
+  「涨停 40 只按连板排序没价值 —— 价值是首板、封板时间越早越好、量能跟前几日比、成交额占流通市值」。
+- 处置：
+  - 首页 `sections.broken_followup` 换成只读磁盘缓存的 `broken_followup_brief`，炸板跟踪在独立页面现算/读缓存；
+    新增夜间步骤 `broken_followup`（`run_workbench_postprocess.sh`）预热 `followup_<date>_10d_8.json`。
+  - `build_broken_followup` 增加 `followup.series`（逐日单日/累计）与 `followup.track`
+    （`watching/triggered/expired/no_data` + 原因），`FOLLOWUP_SCHEMA` 8→11；默认回看 10 个交易日；
+    `expired` = 满 5 个交易日仍无「单日 ≥5% 或累计 ≥3%」，前端默认收起。
+  - 涨停池补 `turnover/float_mv`，`initiative_of()` 按 5 日量比 40% + 成交额占流通市值 30% +
+    封板时间 20% + 首板 10% 打分并排序；`float_mv` 缺失时用当日本地市值快照补齐；
+    缺项只从分母剔除（`missing`），不按 0 分处理；量比口径抽到 `amount_baseline.average_amount()`。
+- 验证：`pytest tests/test_market_review_initiative.py tests/test_broken_followup.py tests/test_ths_fund_flow.py`
+  → 15 passed；`python -m py_compile` 全部通过；`npm run lint`（仅 2 条既有 warning）与 `npm run build` 通过；
+  11-24 实跑 `scripts/build_broken_followup.py`：79 个事件 / 已触发 53 / 观察中 12 / 已到期 6 / 待观察 8；
+  涨停榜前 3 为安培龙、华东重机、天安新材（主动性 68/67/60），悬停可见分项。
+- 未做 / 风险：观察窗口与触发阈值（5 日 / 3%）按当前口径硬编码为常量，未做参数化回放校准；
+  炸板跟踪独立页首次打开若夜间预热失败仍需现算（逐只资金流，可能数十秒）。
+
+## 2026-11-26 涨停波段（同型图形）触发
+
+- 文件：`scripts/scan_triggers.py`、`config/triggers.json`、`apps/dsa-web/src/pages/WorkbenchPage.tsx`、
+  `apps/dsa-web/src/api/workbench.ts`、`tests/test_scan_triggers.py`、
+  `docs/个人策略文档/涨停波段-20261126.md`（新增）、`docs/个人策略文档/个人策略目录.md`、
+  `docs/个人策略文档/个人策略修改记录.md`
+- 触发：用户要求「从图形上找类似九阳股份（002242）、冰山冷热（000530）的股票」。
+- 处置：
+  - `detect_wave_up()`：20 日内收盘涨停 ≥3 次 + 最近 5 日仍涨停 + 20 日涨幅 ≥35% +
+    20/60 日均额 ≥1.3x + 收盘 ≥20 日最高收盘 93% + 每次涨停后 5 日回撤不深于 -15%；
+    涨停阈值按板块（主板 9.5 / 创业科创 19.5 / 北交所 29.5）判定；ST、事件型下跌、模板票排除。
+  - `shape_correlation()` / `template_returns()`：模板票近 20 日单日收益均线，算 `shape_sim` 仅用于排序；
+    `stage` 按 20 日涨幅与涨停次数标 起步/中段/高位。
+  - `scan()` 加载窗口提升到 61 根（量能要 60 日均额），`TRIGGER_ORDER` 增加 `wave_up`；
+    限制说明写明口头定义、模板票排除与回放结果。
+  - 工作台 ⑩ 卡片新增「同型涨停波段」分组与计数，展示涨停次数、20 日涨幅、量能、距高、最深回调、阶段、相似度。
+- 验证：`pytest tests/test_scan_triggers.py tests/test_workbench_trigger_scan.py` → 31 passed；
+  `npm run lint`（仅 2 条既有 warning）/ `npm run build` 通过；11-26 实测扫描 5,213 只、命中 11 只，
+  与手工分位统计一致（见策略文档）。
+- 证据 / 风险：31 个交易日回放 166 个信号，T+1 +0.10%（基准 -0.57%）、T+3 -3.33%、T+5 -8.94%，
+  追高明显跑输基准；`shape_sim` 分层无区分度（>0.4 仅 1 个样本）。因此定位为**观察池**，
+  不接入任何自动交易/建案动作；「等回踩再进」尚未单独回放。
+
+## 2026-11-26 同型回踩观察（wave_pullback）
+
+- 触发：用户补充「我希望是观察，同时回踩也不能太深，不然就完了」。
+- 处置：`config/triggers.json` 新增 `wave_pullback`；`scripts/scan_triggers.py` 新增 `_wave_peak()` /
+  `detect_wave_pullback()`（峰值锚定 + 浅回踩 + 缩量 + MA10，超 -12% 或破 MA10 作废），
+  `TRIGGER_ORDER`、排序、limitations 与工作台 ⑩ 卡片同步；`shape_sim` 之外新增
+  `peak_date/peak_price/pullback_pct/volume_shrink/ma10/invalid_price/grade`。
+- 关键实现坑：波段窗口的第一天往往就是第一个涨停，基准收盘必须取窗口**前一天**（否则少算一个板，
+  合成用例与真实票都出现过）；`_wave_peak` 的涨停统计窗口也要多带一根前收。
+- 验证：`pytest tests/test_scan_triggers.py` 28 passed（新增 5 条：浅回踩命中、深回踩作废、
+  放量回踩作废、跌破 MA10 作废、峰值过期作废）；11-26 实测 0 只（宁波东力回踩 -11.18% 已作废）。
+- 回放证据（31 日，最终口径）：回踩 2%~8% + 缩量 ≤0.8 + MA10 共 7 个信号（6 只），
+  T+3 +6.55%/T+5 +2.57%（中位 +7.58%、胜 67%），离散 -22.5%~+20.7%、按票去重后接近持平；
+  对照测试 8%~12% 档 13 个信号 T+5 -15.70%，故硬性收紧到 -8%。样本很小，只当观察清单。
+
+## 2026-11-26 同型列表迷你 K 线 + 回踩确认回放（未上线）
+
+- 触发：用户「可以，继续」，继续上一轮建议的「回踩后再放量确认」。
+- 回放结论（31 个交易日，2026-10-15~11-26）：确认口径 4 种组合（涨幅 ≥1/2/3% × 量 ≥1.0/1.2/1.4 ×
+  站上 MA5；另测「收阳 + MA10 + 量 ≥1.0」）全部失败：T+1 -1.9%~-6.6%、T+3 -7.6%~-14.5%、
+  T+5 -12.3%~-23.1%，均差于基准（-0.57%/-1.71%/-2.98%），样本仅 3~14 个。
+  **结论：不新增 `wave_restart` 触发**，只把证据写进策略文档 §3.2。
+- 已交付：`wave_up` / `wave_pullback` 信号携带 `spark`（近 30 个收盘价），
+  `apps/dsa-web/src/pages/WorkbenchPage.tsx` 新增 `Sparkline` 内联 SVG（上涨红/下跌绿，仅视觉参考）。
+- 文件：`scripts/scan_triggers.py`、`apps/dsa-web/src/pages/WorkbenchPage.tsx`、
+  `apps/dsa-web/src/api/workbench.ts`、`tests/test_scan_triggers.py`、
+  `docs/个人策略文档/涨停波段-20261126.md`
+- 验证：`pytest tests/test_scan_triggers.py` 29 passed；`tsc -b` / `npm run lint`（仅既有 2 warning）/
+  `npm run build` 通过；11-26 快照重写后页面实测 11 条迷你 K 线（DOM 统计 11 个 SVG）。
+
+## 2026-11-26 同型图形相似度扩样回放（回答「验证的是不是这个图形」）
+
+- 背景：用户质疑「这次验证的是啥，是不是验证九阳那种图形」。
+- 口径：240 个交易日（2026-01-22~2026-11-26）逐日重算 `shape_sim`（与九阳/冰山当日近 20 日单日收益均线的相关），
+  70 个可观测日、357,694 个「票 × 日」样本；前向 5/10/20 日收益。
+- 结果：
+  - 全市场按 sim 分桶单调：≥0.6 的 T+20 +2.63%，<0 的 -2.95%（大概率是市场 beta 代理）；
+  - 只在该规则命中的同型票（877 个信号 / 163 只）内部**不单调**：sim 0.2~0.4 T+5 +2.20%，
+    sim ≥0.4 的 T+20 **-3.59%**；
+  - 规则本身 877 个信号 T+5 +0.03%、T+20 +1.54%，但中位 -1.34%/-6.67%，靠少数大赢家拉均值。
+- 处置：`shape_sim` 保留为**展示排序**，在 `limitations` 与策略文档 §3.4 写明「无胜率证据」；
+  不据此新增任何买卖动作。
+- 文件：`scripts/scan_triggers.py`（limitations）、`docs/个人策略文档/涨停波段-20261126.md`（§3.4）、`docs/CHANGELOG.md`。
+- 验证：`pytest tests/test_scan_triggers.py` 29 passed；11-26 快照重写并带新限制说明。
+
+## 2026-11-26 横盘换手改「只展示」+ 工作台数据源健康收进状态行
+
+- 文件：`config/triggers.json`（`stall.turn20_pct_min=0`、`chips_stable_turn20_pct=1.0`）、
+  `scripts/scan_triggers.py`（`stall_liquidity_gate` 换手下限可选 + `chips_stable`）、
+  `apps/dsa-web/src/pages/WorkbenchPage.tsx`（删「数据源健康」卡片、顶部状态行加指示灯、横盘行加「筹码稳」）、
+  `apps/dsa-web/src/api/workbench.ts`、`tests/test_scan_triggers.py`、策略目录与 CHANGELOG
+- Trigger：用户反馈「20 日均换手 这种可以保留一下，这种也许就有人玩，比较筹码稳定，随便一拉就起来了」；
+  「界面的数据源健康…这个需要界面展示不，感觉不需要，有个地方显示数据下载正常就行」。
+- 根因：①上一轮把「20 日均换手 ≥1%」当硬门槛，会把低换手（锁筹）的中小盘直接丢掉；
+  ②`数据源健康` 卡片占了整块版面，展示的是运维细节（每类能力徽标 + 降级接口名），日常复盘并不需要。
+- 处置：
+  - `stall_liquidity_gate()`：`turn20_pct_min` 默认 0（不设下限），只输出 `turn20_pct` 与
+    `chips_stable`（低于 `chips_stable_turn20_pct`=1% 为真）；需要收紧时把配置改成正数即可。
+    金融名剔除与流通 ≤300 亿的闸门保持不变。页面行内显示 `20 日均换手 X%（筹码稳）`。
+  - 工作台：删除独立的「数据源健康」卡片，改为顶部状态行一个圆点 + `数据正常 / N 个接口降级 /
+    数据异常（N 个核心源不可用）`，探针数、生成时间、降级接口名、各能力组状态放在 `Tooltip` 里。
+- 验证：`pytest tests/test_scan_triggers.py` 44 passed（改 2 条：低换手保留并标 chips_stable、
+  配置正数时才过滤）；`tsc -b` / `npm run lint`（仅既有 2 warning）/ `npm run build` 通过；
+  11-26 重扫：`stall` 25 → 61 只（36 只筹码稳，例：宏华数科 75.7 亿 / 换手 0.4%），
+  slow_climb 仍 15 只；页面顶部状态行显示「数据正常（2 个接口降级）」，悬停可见 board_em、hist_em。
+- 风险：61 只横盘票比之前多一倍，靠振幅排序；若嫌多，可把 `max_range_pct` 收紧或给 `turn20_pct_min` 设一个很低的底（如 0.15%）。
+
+## 2026-11-26 触发扫描口径修正：取消涨幅上限 + 横盘剔「没弹性」
+
+- 文件：`config/triggers.json`（`slow_climb.chg_pct_max=null` / `stage_*`、`stall.*` 新增闸门）、
+  `scripts/scan_triggers.py`（`detect_slow_climb` 上限可选 + `stage`、新增 `stall_liquidity_gate`）、
+  `apps/dsa-web/src/pages/WorkbenchPage.tsx`、`tests/test_scan_triggers.py`、
+  `docs/个人策略文档/小涨连绵-20261126.md`、`docs/个人策略文档/个人策略目录.md`
+- Trigger：用户反馈「20 日涨幅有时候会错过，可以涨没有问题，可以展示，结果是我来判断」；
+  「横盘跌不动 剔除证券和中国建筑这样的，他们都是垃圾」。
+- 根因：①`chg_pct_max=40` 会主动漏掉已经涨过 40% 的同型走势（例：华胜天成 20 日 +72%）；
+  ②`detect_stall` 只有「振幅小 + 不创新低」，11-26 的 131 只里前 20 名全是茅台/人寿/美的/平安/银行这类
+  流通 2000 亿以上、换手 0.06%~0.6% 的大票——横着不动是没有弹性，不是蓄势。
+- 处置：
+  - `slow_climb`：`chg_pct_max` 改为 `null`（None/0 = 不设上限），新增 `stage_mid_pct=15` / `stage_high_pct=40`，
+    输出 `stage=early|mid|extended`，卡片显示「起步 / 中段 / 高位（涨多了，自己判断）」；
+    波动/回撤/均线条件不变，所以「加速段大开大合」的票依然进不来（11-26 取消上限后仍是 15 只）。
+  - `stall`：新增 `stall_liquidity_gate()`——名字命中 `exclude_name_keywords`（证券/银行/保险/信托/期货/基金）
+    直接剔除；有市值快照时再要求流通 ≤300 亿且 20 日均换手（= 20 日均成交额 / 流通市值）≥1%；
+    没有市值快照时只做关键词剔除，保证历史回填仍可跑。行内新增 `流通 X 亿 · 20 日均换手 Y%`。
+- 验证：`pytest tests/test_scan_triggers.py` 44 passed（新增 5 条：涨幅不设上限、stage 分档、
+  波动大的加速段仍被拒、金融/大盘市值剔除、换手不足剔除与无快照降级）；
+  `tsc -b` / `npm run lint`（仅既有 2 warning）/ `npm run build` 通过；
+  重新扫描 11-26：slow_climb 仍 15 只（全部标 mid/early）、stall 131 → 25 只（无银行/证券/中国建筑），
+  页面实测行内文案与计数正确。
+- 证据 / 风险：取消上限后 `docs/个人策略文档/小涨连绵-20261126.md` §4 的 160 日回放（T+20 -2.19%）
+  是**带上限**跑出来的，不再代表当前口径，需要按新口径重新回放；在那之前它仍然只是观察清单。
+
+## 2026-11-26 小涨连绵「资金接力」：龙虎榜按席位性质拆解
+
+- 文件：`scripts/scan_triggers.py`（`load_lhb_flow` / `_seat_kind` / `_short_seat` / `_finalize_flow` /
+  `slow_climb_sort_key` / `detect_slow_climb` 输出字段）、`config/triggers.json`（`lhb_window_days` /
+  `lhb_relay_days_min`）、`apps/dsa-web/src/pages/WorkbenchPage.tsx`（`slowClimbFlowText` + 接力/净卖标记）、
+  `apps/dsa-web/src/api/workbench.ts`、`tests/test_scan_triggers.py`、
+  `docs/个人策略文档/小涨连绵-20261126.md`（新增 §3.1）
+- Trigger：用户反馈「你同时观察他们的龙虎榜，一直有资金来回接力玩」，以及「为什么不看好长虹美菱」
+  「华胜天成也算一个方向，龙虎榜现在有人玩，不知道常山北明能否走出来」。
+- 根因：原口径只有「上榜天数 + 榜单净买 + 机构净买」三个聚合值，无法回答「是不是同一批资金在接力」。
+  冰山冷热 20 天里 19 天上榜（国信证券浙江互联网分公司反复 8 天净买 1.27 亿、机构合计净买 3.31 亿），
+  与西陇科学（净卖 3.21 亿、港资 -1.42 亿、只剩东财席位）在旧口径里都只是「上榜 N 次」，看不出差别。
+- 处置：
+  - `load_lhb_flow()` 增加席位分类：机构专用 → `inst_wan`；沪/深股通 → `north_wan`；
+    东方财富（拉萨系）→ `retail_days`（只记天数，不算接力）；其余营业部按「多日出现在买方」聚合，
+    取出现天数最多且净买为正的作为 `seat / seat_days / seat_net_wan`，另给 `seat_short` 简称。
+  - `slow_climb` 用 20 日窗口（`slow_flow_map`），`flow_dip` 仍用 10 日；缺口径互不影响。
+  - 排序抽成 `slow_climb_sort_key()`：A 档 → 席位 ≥3 天（接力）→ 榜单净买为正 → 上榜天数 → 20 日涨幅。
+  - 工作台每行追加 `榜 N 天 · 净买 · 机构 · 港资 · 游资 <简称> N 天/+X 万 · 东财席位 N 天`，
+    席位 ≥3 天打「接力」、榜单净卖打「净卖」。
+- Verification：`pytest tests/test_scan_triggers.py` 39 passed（新增 5 条：多日接力聚合、只卖席位不入选、
+  席位分类与简称、slow_climb 透传字段、接力优先排序）；`tsc -b` / `npm run lint`（仅既有 2 warning）/
+  `npm run build` 通过；重新扫描 11-26 并重建首页缓存，页面实测 15 行带席位与「净卖」标记。
+- 限制：席位缓存仅 17 个交易日（短于 20 日窗口）；不内置知名游资名单，只按行为（多日出现）判断；
+  港资/机构为榜单前 5 席位合计，不排除同一资金换马甲。
+
+## 2026-11-26 按用户口径重做：小涨连绵（slow_climb）
+
+- Trigger：用户纠正「这种票的运作模式就是一直小涨……回调不超过 15%、都很快收回来……流通 40~300 亿……
+  龙虎榜资金来回接力……熊市、市场下跌的时候非常好」。
+- 处置：
+  - 新增 `config/triggers.json` → `slow_climb` 与 `scripts/scan_triggers.py` 的 `detect_slow_climb()` /
+    `_pullback_cycles()`：20 日上涨占比、单日波动中位数、累计涨幅、MA10≥MA20、回撤 5 日内收回、
+    A/B 档（-15% / -22%）、流通市值 40~300 亿；龙虎榜只展示；输出大盘 20 日环境与 30 日 spark。
+  - 工作台 ⑩ 卡片改为「小涨连绵」分组，展示迷你 K 线、回撤/收回、市值、龙虎榜、大盘环境、A/B 档；
+    `wave_up` / `wave_pullback`（「多次涨停」的错误理解）从 UI 下线。
+  - 新文档 `docs/个人策略文档/小涨连绵-20261126.md`；旧 `涨停波段-20261126.md` 顶部标注口径已修正。
+- Evidence（160 个交易日，2,231 个信号 / 565 只）：T+5 -1.05%、T+10 -1.79%、T+20 -2.19%
+  （全市场 -0.08%/-0.32%/-2.35%）；大盘 20 日下跌时 T+20 -2.03% vs 全市场 -3.09%——
+  弱市相对更好但短周期仍跑输，定位观察清单、不是买点。11-26 实测 15 只，前 3 为长虹美菱、
+  常山北明、西陇科学。
+- Verification：`pytest tests/test_scan_triggers.py` 34 passed（新增 5 条：小涨命中、B 档、深回撤/慢收回作废、
+  市值区间、日波动过大作废）；`tsc -b` / `npm run lint`（仅既有 2 warning）/ `npm run build` 通过；
+  页面实测 15 条迷你 K 线。
+
+## 2026-11-27 炸板名单补「首封/炸板时间/炸板时资金」+ 显示全部
+
+- 文件：`src/services/break_window_service.py`（SCHEMA=3、首封解析、炸板起点、`_is_today` 保护、
+  `load_cached_window`）、`api/v1/endpoints/workbench.py`（`_attach_break_windows`、`HOME_CACHE_SCHEMA=3`）、
+  `scripts/fill_break_windows.py`（新增）、`scripts/run_workbench_postprocess.sh`（`break_windows` 步骤）、
+  `apps/dsa-web/src/pages/WorkbenchPage.tsx`、`apps/dsa-web/src/api/workbench.ts`、
+  `tests/test_break_window.py`（+3 条）
+- Trigger：用户「③ 今天炸板的 29 只，显示不全，显示一下什么时候第一次封，什么时候炸的，炸的时候资金多少」。
+- 根因：
+  ① 卡片只 `slice(0, 12)`，29 只只显示 12；
+  ② 炸板池（`stock_zt_pool_zbgc_em`）只有首次封板时间、炸板次数，没有炸板时间与资金；
+  ③ `seal_time_str` 只认 `93527` 这类数字，复盘缓存里的 `09:35:27` 会被解析成空；
+  ④ 缺首封时间时，`_analyze_ticks` 把开盘第一笔低于涨停价当成炸板（301112 实测误报 09:25:00）；
+  ⑤ 腾讯分笔只给最近交易日，补历史日会串日期。
+- 处置：
+  - ③ 卡片改为显示全部炸板（卡片内滚动），新增「首封 / 炸板时间 / 炸板时资金 / 占全天 / 成交额」列，
+    收盘仍在涨停价的标「回封」（炸板后回封是强势，未回封只观察）；
+    「炸板时资金」= 首封后跌破涨停价那 5 分钟的成交额（`break_window.moment_amount`）。
+  - 炸板起点改为「先摸到涨停价、之后跌破才算」；5 分钟线口径改为「封住后第一根收在涨停价下方」。
+  - 分笔只在分析日=自然日当天使用，补历史日自动走 5 分钟线；窗口缓存 schema 2→3。
+  - 新增 `scripts/fill_break_windows.py`（只补缺失、可 `--refresh`），夜间后处理新增 `break_windows` 步骤，
+    首页接口只读窗口缓存（`_attach_break_windows`），不在请求里现算。
+- 验证：`pytest tests/test_break_window.py tests/test_review_ledger.py tests/test_broken_followup.py` → 25 passed；
+  `npm run lint`（仅既有 2 warning）/ `npm run build` 通过；
+  `fill_break_windows.py --date 2026-11-26` → 29/29 成功（140.9s），接口实测 29 只有 29 只带炸板时间，
+  例：301112 首封 09:35:27 → 炸板 09:36:51（130 万 / 0.8%）、002149 首封 09:25:00 → 炸板 10:04:33
+  （3.69 亿 / 17.0%）；页面实测新列与全部 29 行。
+- 证据 / 风险：分笔为 3 秒聚合，炸板瞬间资金是「那 5 分钟成交额」而不是未成交封单；历史日只有 5 分钟精度；
+  002148 这类「炸板池首封时间与分笔不一致」的票，窗口按分笔实际触板计算，卡片上的首封仍显示池子原值。
+
+## 2026-11-27 复盘账本：明细不再截断，可看全部股票
+
+- 文件：`src/services/review_ledger_service.py`（`detail_limit` 默认 None）、
+  `api/v1/endpoints/workbench.py`（`_review_ledger` 返回全量明细）、
+  `apps/dsa-web/src/pages/WorkbenchPage.tsx`（分「真实前向 / 补录回溯」+ 显示全部）、
+  `apps/dsa-web/src/api/workbench.ts`、`tests/test_review_ledger.py`（+2 条）
+- Trigger：用户「复盘账本（各档后来赚没赚），现在没有用起来，这个感觉还是很难，不能显示全部的股票」。
+- 根因：账本构建时每档 `details` 截断到 30 条、首页接口再截到 15 条，163 只的档位只能看到 15 只。
+- 处置：`build_ledger(detail_limit=None)` 默认全量；首页返回全量明细；卡片分组展示，展开先列 40 只、
+  可点「显示全部 N 只」；T+3 未到期仍不计入均值。
+- 验证：`pytest tests/test_review_ledger.py` 9 passed（新增 2 条：默认全量 / 可选手工截断）；
+  重建 `data/strategy_review/ledger/review_ledger_20261126.json`：3 个前向档 26/8/3 条、
+  6 个补录档 163/141/83/45/28/13 条全部带明细；接口实测 forward/replay 明细条数与样本数一致；
+  页面实测两组标题、`看明细 163 只` 与「显示全部 163 只」按钮。
+- 风险：首页载荷从 ~235KB 增到 ~325KB（多 90KB），本地使用可接受；补录档仍是「事后回溯」，不是实盘成绩。
+
+## 2026-11-27 政策/产业快讯实时推送（飞书）
+
+- 文件：`src/services/news_flash_service.py`（新增）、`scripts/news_flash_watch.py`（新增）、
+  `src/services/feishu_contact_store.py`（新增）、`bot/platforms/feishu_stream.py`（记录最近会话）、
+  `scripts/install_news_flash_service.sh`（新增）、`.env.example`、`tests/test_news_flash_service.py`、
+  `tests/test_feishu_contact_store.py`、`docs/政策快讯实时推送.md`（新增）
+- Trigger：用户「实时读新闻，中午的国家支持政策要能及时读出来，通过飞书发给我，并评价政策力度、
+  利好什么；有时候个股或其他政策，中午或晚上发」。
+- 根因：现有 `fetch_market_news.py` 只在夜间后处理抓一次，工作台只展示当天快讯，没有盘中/晚间
+  轮询，也没有「力度 + 利好方向」的解读和主动推送；飞书只有 App Bot Stream，未配置 `FEISHU_CHAT_ID`，
+  无法主动发消息。
+- 处置：
+  - 新增轮询服务：东财/同花顺快讯 → 标题归一化 sha1 去重 → `news_quality` 丢噪音 →
+    LLM 批量评估（`important/strength/horizon/thesis/sectors/stocks/risk`）→ 力度 ≥3 推送飞书。
+  - 推送控制：每小时 6 条 / 每天 20 条；失败进 `pending` 下一轮补发；首次启动只评估最近 90 分钟；
+    状态与评估落 `data/cache/news_flash/`。
+  - 防编造：LLM 给的个股代码必须在本地名称索引查得到，否则丢弃；消息末尾标注「AI 解读，不构成建议」。
+  - 飞书：支持 webhook / App Bot `FEISHU_CHAT_ID`；未配置时机器人把最近一次会话写到
+    `data/cache/bot/feishu_last_contact.json`，新闻进程读取作为收件人（给「栀子花」发条消息即可）。
+  - 常驻：`scripts/install_news_flash_service.sh` 安装 `dsa-news-flash.service`（systemd --user）。
+- 验证：`pytest tests/test_news_flash_service.py tests/test_feishu_contact_store.py` → 21 passed；
+  真实 `--once --dry-run` 抓取 100 条、候选 15 条、LLM 评估 15 条（每批 10 条、约 37s），
+  `--replay --dry-run --min-strength 4` 正常渲染推送卡片（国常会 5/5、工信部 6G 4/5、
+  央行存贷款利率规定 4/5）；个股代码本地校验保留「中兴通讯(000063)」；
+  `--test-feishu` 在绑定会话前返回「未绑定」，符合预期；本机随后配置 `FEISHU_WEBHOOK_URL`（只写 `.env`），
+  实测 1 条测试消息 + 5 条补推成功（国常会 5/5、工信部 6G 4/5、央行规定 4/5 等），pending=0。
+- 过程中发现：单次 30 条批量会因推理 token 占满返回空；已改为每批 10 条 + `max_tokens=8000`，
+  空响应自动二分重试。
+- 风险：新闻源有几十秒到几分钟延迟；LLM 的力度与「利好什么」是判断不是事实；
+  推送前必须先在飞书给机器人发过消息（或配置 webhook/chat_id），否则只落库不推送。
+
+## 2026-11-27 每日复盘重做：今日热榜 + 聚焦池，下线席位方法
+
+- 文件：`src/services/hot_board_service.py`（新增）、`src/services/focus_pool_service.py`（新增）、
+  `scripts/build_hot_board.py` / `scripts/build_focus_pool.py`（新增）、
+  `api/v1/endpoints/workbench.py`（`_hot_board` / `_focus_pool`、`HOME_CACHE_SCHEMA=4`）、
+  `apps/dsa-web/src/pages/WorkbenchPage.tsx`（热榜卡片 + 聚焦池替换 ⑥ + 龙虎榜卡降级）、
+  `apps/dsa-web/src/api/workbench.ts`、`config/shortline_methods.json`（`lhb_seat.enabled=false`）、
+  `scripts/run_workbench_postprocess.sh`（`hot_board` / `focus_pool` 步骤）、
+  `tests/test_hot_board_focus.py`（新增 10 条）、`docs/每日复盘怎么玩.md`（新增）
+- Trigger：用户三条反馈——①「东方财富有热榜，要显示到每日复盘并说明为啥热」；
+  ②「我的短线研究（按方法）基本都是垃圾，龙虎榜席位质量也是垃圾」；
+  ③「每天复盘质量不高，精力有限，观察十几个股票就行，比如最近的国产替代、华胜天成、常山北明」。
+- 根因：
+  ① 原首页 10 张卡片没有一张回答「今天市场在看什么」，涨停榜只覆盖封住的票；
+  ② 「按方法」清单只看日线结构：11-27 给出青岛啤酒（行业分位 94%），自身 limitations 写着
+   「涨的原因未接入资讯，不解释消息面」——结构好 ≠ 今天有人看；
+  ③ 席位=营业部，不代表游资身份，样本少且天天有票命中，噪音大于信息；
+  ④ 没有「交集」逻辑，用户要在 70+ 只票里自己筛。
+- 处置：
+  - 新增热榜服务：东财人气榜 + 飙升榜双榜并列，逐只抓 `stock_hot_keyword_em` 的
+    概念标签与热度值（实测 5 只 0.8s），算概念集中度（两榜合计出现 ≥2 次），
+    再用 LLM 归纳「主线 / 值得盯 / 风险」，AI 失败保留数据快照并标 `summary_status=missing`。
+  - 新增聚焦池：六项加权（注意力 26 / 飙升 24 / 主线概念 18 / 龙虎榜净买 16 / 涨停主动性 14 /
+    结构 12），归一化到 100 分，默认 12 只；结构分只给不在热榜/资金面的票兜底。
+  - 首页：⑥ 改为聚焦池（原方法清单进 `<details>` 折叠并注明"仅供参考"）；
+    龙虎榜卡片改标题「龙虎榜明细（只作资金参考）」；`lhb_seat` 方法 `enabled=false`。
+  - 夜间流程新增 `hot_board` / `focus_pool` 两步（`review` 之后）。
+- 过程中踩到的两个实现坑：
+  ① 两榜合并去重会把飙升榜吃光（100 只里仅 1 只重叠，去重后剩 1 只），AI 误判「飙升榜数据缺失」；
+     已改为两组分别取前 N，并在提示词里写明「两榜不重叠是正常现象」。
+  ② 改了 `config/shortline_methods.json` 的 `enabled` 后首页仍显示旧清单——`_methods_index` 读的是
+     落盘产物，必须重跑 `scripts/run_shortline_methods.py --date <日期>` 才生效。
+- 顽主杯：比赛页公开，但持仓明细 `/blog/<id>` 需登录、`/spmatch/matchAll` 返回登录墙 → 不抓，
+  改用东财人气榜作为公开代理，并在卡片口径里写明「人气榜不是持仓」。
+- 验证：`pytest tests/test_hot_board_focus.py` 10 passed；相关回归
+  （workbench_contracts / regressions / trigger_scan / review_ledger / break_window）合计 91 passed；
+  `npm run lint`（仅既有 2 warning）/ `npm run build` 通过；flake8 通过；
+  11-27 实测热榜 12+12 只、概念集中度算力/信创/光通信 各 3、AI 归纳正常、
+  聚焦池 12 只（截断 61），前四为华胜天成 53.4 / 新易盛 51.0 / 九阳股份 38.2 / 常山北明 37.6；
+  页面 DOM 实测聚焦池 12 行、两组热榜标题、`龙虎榜席位质量` 文案为 0。
+- 风险：热榜是注意力不是资金（榜单里混有下跌票）；飙升榜可能被单条新闻放大；
+  AI 只解释概念标签不做事件归因；聚焦池是排序不是买点；席位方法历史产物保留未删。
+
+## 2026-11-27 热榜按需刷新 + 修复 ⑦ 长线只显示茅台
+
+- Trigger：用户两个追问——①「今日热榜这个是一直变化的吧，查看的时候是否需要几个小时更新一下」；
+  ②「⑦ 长线公司有什么新变化，为啥每次现在一个茅台，是策略问题不」。
+- 根因：
+  ① 热榜只有夜间 `hot_board` 步骤生成一次快照，首页 `_hot_board` 只读文件，快照超过 30 分钟
+     （`HOME_DISK_TTL`）后仍照旧展示，而且卡片上没有任何时间提示，用户无法判断数据有多旧；
+  ② `config/workbench_longterm.json` 里写着 `watch_codes: ["600519"]`，注释是
+     「示例保留 600519 便于验证页面」；同时库里 `horizon=long` 且 tracking/pending 的跟踪为 **0 条**
+     （实测 `list_tracks(limit=400)` 过滤后为空）。合起来 ⑦ 永远只有 1 行茅台 —— 不是策略问题，
+     是示例配置没清。
+- 处置：
+  - 新增 `POST /api/v1/workbench/hot-board/refresh`（抓取 + 概念集中度 + LLM 归纳 + 清首页缓存），
+    卡片顶部加「数据时间 xxx」+「刷新热榜」按钮（前端 `hotRefreshing` 状态，约 30 秒）。
+  - `scripts/build_hot_board.py` 新增 `--if-older-than N`：快照不到 N 分钟就跳过，避免定时刷新与夜间步骤重复抓。
+  - 新增 `scripts/install_hot_board_refresh.sh`：装 `dsa-hot-board.service` + `.timer`
+    （`OnCalendar=*-*-* 09..15:05:00`，交易时段每小时），oneshot 内先热榜再聚焦池。
+  - `config/workbench_longterm.json` 清空示例 `watch_codes` 并改写注释（说明怎么建跟踪/加关注池）；
+    `_longterm_changes` 空态文案改为「还没有长线跟踪，也没有关注池：在 ⑧ 点确认跟，或建 horizon=long 的跟踪……」。
+- 验证：`pytest tests/test_hot_board_focus.py` 12 passed（新增 2 条：长线空态、热榜快照带 `generated_at`，
+  均不联网）；`npm run lint`（仅既有 2 warning）/ `npm run build` 通过；flake8 / `check_ai_assets.py` 通过；
+  `POST /hot-board/refresh?date=2026-11-27` 实测 200（picked=12 / up_picked=12 / summary_status=ok），
+  快照 mtime 从 20:33 变为 21:45；接口实测 `longterm_changes.status=limited`、`rows=0` 且文案为新提示；
+  `systemctl --user start dsa-hot-board.service` 实测 exit=0，日志正确输出「快照距今 3 分钟 < 50，跳过」并随后重建聚焦池。
+- 风险：定时器只在 09~15 点的 :05 触发，收盘后（如 21:00 看盘）仍需手动点「刷新热榜」；
+  手动刷新会消耗一次 LLM 调用与约 30 秒；`--if-older-than` 只判断时间不判断内容变化。
+
+## 2026-11-27 去掉龙虎榜明细卡片 + 复盘账本拆分筛选类
+
+- Trigger：用户两条口径——①「龙虎榜明细（15 条，只作资金参考）感觉没有价值，是否剔除掉，
+  龙虎榜信息只作为热门或其他策略股票的一个证据」；②「复盘账本感觉也没有质量，比如筛选
+  趋势质量都是银行，这个是策略问题还是啥」。
+- 根因：
+  ① 龙虎榜卡片是一份"今天谁上榜"的清单，既没有当日主线筛选，也没有和持仓/聚焦池关联，
+     用户看完不知道要做什么；它的正确位置是证据（打分、交叉标注、个股页）。
+  ② 账本把 `screening__*`（趋势质量/双低/缩量回踩）和短线方法混在「真实前向」一组，而
+     `strategies/dual_low.yaml` 要求 PE 0~15 且 PB ≤2、`momentum_quality.yaml` 偏中大盘
+     质量股，结果天然全是银行/央企（实测趋势质量前 8 只：601658/601988/601939/601398/
+     601328/601318/601288/601166；双低 8 只：601818/601390/601229/601186/601077/
+     601009/600016/600015）。仓库自己的 `scripts/build_workbench_preview.py:615` 也写着
+     「dual_low（双低）天然偏向银行」。**结论：策略定义使然，不是账本 bug。**
+- 处置：
+  - 前端删除独立「龙虎榜明细」卡片（整块 JSX 移除，连带清掉只被它使用的 `money()`），
+    `sections.lhb` 字段保留给聚焦池打分、触发扫描交叉标注、个股页。
+  - `_review_ledger` 新增 `_is_screening`（`source.startswith('screening__')` 或
+    `label.startswith('筛选·')`），把行拆成 `forward` / `other` / `replay`，并附
+    `other_note` 说明价值口径与银行偏向的成因；`_compact` 增加 `source` 字段供前端判定。
+  - 前端账本卡片：新增默认折叠的「其它策略（价值 / 质量口径，不是短线）」`<details>`，
+    每档一行「样本 / T+3 / 样例前 6 只」；顶部覆盖率行改为「实盘前向 N 只 · 筛选类 N 只 ·
+    补录回溯 N 只」（原 `coverage.samples=37` 全是筛选类，会误读成有实盘样本）。
+  - 新增 `LedgerSpread`：只比 `n>=30` 且 `matured>=30` 的档位，直接算最好档 vs 最差档
+    T+3 差距，差 <2 pct 明确写「别按分档做决策」；同时隐藏 `bucket` 里的英文 id。
+- 验证：`pytest tests/test_review_ledger.py` 9 passed；`py_compile` 通过；
+  `npm run lint`（仅既有 2 warning）/ `npm run build` 通过；接口实测
+  `forward=0 / other=3（趋势质量 26、双低 8、缩量回踩 3）/ replay=6`，`other_note` 文案正确；
+  页面实测渲染「近 60 个交易日 · 实盘前向 0 只 · 筛选类 37 只 · 补录回溯 1211 只」与
+  「分档差异：跌停后有人接 T+3 10.80%（45 只） vs 有资金玩(高位) -7.92%（150 只），差 18.7 pct」。
+- 未验证：`matured>=30` 的过滤没有单测（纯前端展示逻辑）；未改动龙虎榜分档规则本身。
+- 风险：`forward` 现在会长期为 0（原有 37 条全是筛选类），卡片会出现空态；若后续短线
+  方法开始产生实盘样本，会自动落回 `forward` 组。
+- 回滚：还原 `api/v1/endpoints/workbench.py` 的 `_review_ledger` 与
+  `apps/dsa-web/src/pages/WorkbenchPage.tsx` 的账本卡片即可；`sections.lhb` 未删除，
+  恢复卡片只需还原 JSX。
+
+## 2026-11-27 滚动性能 + ⑧ 换成强势票 + ⑨ 只看变化
+
+- Trigger：用户三条反馈——① 页面鼠标滚轮上下滑动有点卡，优化一下；②「⑧ 今天待处理什么」
+  好像没什么用，设计上美好，实际人不可能都去复盘每个股票，观察还是应该看人气票、最近涨得好
+  的票；③「⑨ 研究案跨日观察」也没什么质量，不知道在干啥。
+- 根因：
+  ① 性能：`.terminal-card` 每张卡都用一个 `::before` + `mask-composite: exclude` 画渐变描边，
+     工作台一页 15 张大卡，滚动时持续重绘遮罩；同时吸顶头部 `backdrop-blur-xl`、侧栏
+     `backdrop-blur-sm` 在 8000px 长页面上每帧重算模糊；⑩ 每组渲染 100 只 × 7 组 ≈ 1600+ 节点。
+     实测（CDP long-animation-frame）：单卡 mask 版本每帧 50~80ms，blocking 为 0（不是 JS，
+     是 style/paint）。
+  ② ⑧ 是研究案复核待办（到期/逾期/待确认 20 条 + 12 个 跟/延后/关 按钮），信息是"系统想让你
+     做作业"，不是"今天该盯谁"；用户要的是人气票 + 最近涨得好的票。
+  ③ ⑨ 列 20 行跨日观察表 + 10 条在等什么，但 132 案里"本轮有变化 0 案"，等于每天展示一份
+     没变化的清单。
+- 处置：
+  - 性能：`.terminal-card` 改用 `border: 1px solid transparent` + 双层背景（`padding-box` 填色、
+    `border-box` 渐变）实现同一视觉效果，无伪元素、无 mask；`ShellHeader` 与桌面侧栏去掉
+    `backdrop-blur` 改不透明底色；`WorkbenchPage` 新增 `SCAN_PREVIEW_ROWS=20`，⑩ 每组默认渲染
+    20 只并给「显示全部 N 只」按钮（单组展开上限 300）。
+  - ⑧：新增 `src/services/strong_watch_service.py`（本地 `stock_daily` 单条窗口函数查询，
+    约 1.1 秒扫 4878 只 → 过滤后 2232 只）+ `scripts/build_strong_watch.py` +
+    `sections.strong_watch`（`rows` 观察名单 / `leader_rows` 领涨参照）+ 夜间 `strong_watch` 步骤。
+    口径：近 5 日涨幅排序；剔除北交所/ST/成交额<1.5 亿/日线不足 21 根；观察名单要求 20 日涨幅
+    <45% 且离 20 日高点 <8%；逐只标 `stage`（起步/刚突破/中段/高位）与 `tag`（涨停/炸板）+
+    热榜排名 / 热度关键词。
+  - ⑨：卡面只渲染"较上轮 T+5 变动 ≥3pct"的案（`observeChanged`），无变化时一句话说明；
+    全量观察表 / 在等什么 / 原 ⑧ 的待办（含跟/延后/关）全部收进 `<details>`。
+- 验证：`pytest tests/test_strong_watch.py` 5 passed（新建临时 sqlite 造日线，覆盖 ST/北交所/
+  成交额地板/领涨拆分/热榜与涨停打标/快照 stale 回退/缺库报错）；`tests/test_review_ledger.py`
+  + `tests/test_hot_board_focus.py` 共 26 passed；`flake8` 通过；`tsc -b` / `npm run lint`
+  （仅既有 2 warning）/ `npm run build` 通过；接口实测 `strong_watch.status=ok`、观察 12 只 /
+  领涨 12 只 / 扫描 2232 只；页面实测 ⑧「天孚通信 57.1%（刚突破）…」、⑨「本轮没有明显变化
+  （较上轮 T+5 变动都 < 3pct）」，页面高度 8130→7592px，DOM 节点 3853→2809。
+- 未验证：真机 GPU 下的帧率（本机 headless 为软件渲染，设置页同样 78ms/帧，无法作为对照）；
+  `strong_watch` 未接入定时器（跟随夜间后处理）。
+- 风险：⑧ 只按价格排序，涨得多不等于还能涨，已写进卡片口径与 `limitations`；领涨组可能长期
+  占多数（连涨行情），此时观察名单会偏少，属预期行为。
+- 回滚：还原 `apps/dsa-web/src/index.css` 的 `.terminal-card`、`ShellHeader.tsx`、`Shell.tsx`、
+  `WorkbenchPage.tsx` 的 ⑧⑨ 与 `SCAN_PREVIEW_ROWS`；后端删除 `sections.strong_watch` 与
+  `strong_watch_service.py`、`build_strong_watch.py`、后处理步骤即可，不影响其它卡片。
+
+
+## 2026-11-27 个股快讯筛选/刷新 + 研究案搬出首页
+
+- Trigger：用户两条追问——①「⑨ 研究案跨日观察好像还不对，还需要不」（看到的结果是本轮 0 变化）；
+  ②「个股快讯（和我看的 343 只相关：6 条）这个也是当时的，是否类似一个筛选按钮」。
+- 根因：
+  ① 研究案按复核日推进，不是日更数据；首页每天展示 132 案中 0 变化的一张表，纯占版面，
+     且它和「今天盯谁」是两种节奏，混在同一页会互相稀释。
+  ② 个股快讯只有多空徽标，6 条里 4 条中性，用户没法只看利好/利空；快照是夜间步骤抓的，
+     收盘后（19:44 那种消息）不会自己更新，页面上也没有任何刷新入口。
+- 处置：
+  - ⑨ 迁出：新建 `apps/dsa-web/src/pages/WorkbenchResearchPage.tsx`（路由 `/workbench/research`），
+    内有「有变化的案（≥3pct）/ 全部观察表 / 在等什么 / 还没定要不要跟（跟·延后·关）」；
+    首页改为一行入口卡片「研究跟踪（已拆到独立页面）」，同时清掉 `observeChanged`、`actingCase`、
+    `lastAction`、`runCaseAction`、`undoLastAction` 与 `AlertTriangle` 依赖，避免死代码。
+  - 快讯筛选：`newsPolarity` 状态 + 按实际出现的标签生成 chip（全部/利好/利空/多空混杂/中性），
+    显示各类条数；切换后列表与「展开全部」都基于筛选结果；标题行补「最新 MM-DD HH:MM」。
+  - 快讯刷新：后端新增 `POST /api/v1/workbench/stock-news/refresh`（`build_news` + `save_news`
+    + 清首页缓存），前端 `workbenchApi.refreshStockNews` + 「刷新快讯」按钮（带转圈与禁用态）。
+- 验证：`tsc -b` / `npm run lint`（仅既有 2 warning）/ `npm run build` 通过；`py_compile` +
+  `flake8` 通过；接口实测 `POST stock-news/refresh` 返回 `ok=true total=60 sources={eastmoney:80,
+  ths:20, sina:4}`、耗时 5.9s；页面实测 chip 为「全部 6 / 利好 2 / 中性 4」，点「利好」后只剩 2 条；
+  `/workbench/research` 实测渲染「有变化的案 / 全部观察（20 案）/ 还没定要不要跟（20 条）/
+  在等什么（10 条）」。
+- 未验证：跟/延后/关 按钮在独立页面上的写操作未实点（复用原有 `caseAction`/`caseUndo`，
+  原先在首页已验证过）；未加自动化前端测试（仓库当前无页面级测试基建）。
+- 风险：`/workbench/research` 与首页共用 `workbenchApi.getHome`，首页缓存被清后首次进入较慢
+  （实测约 20~30 秒，与首页一致）；刷新快讯只抓不评估，多空标签仍是关键词规则。
+- 回滚：删除 `WorkbenchResearchPage.tsx` 与 App.tsx 路由、把首页入口卡片换回原 ⑨ 卡片；
+  后端删除 `stock-news/refresh` 路由与前端 `refreshStockNews`、chip 相关状态即可。
+
+## 2026-11-28 个股快讯价值分级 + 「点了没反应」根因
+
+- Trigger：用户两条——①「先看一下为啥鼠标点击没有效果，本机」；②「个股快讯……金饰克价、
+  昨日 ETF 资金净流入这种边角新闻不要看，建议东财热度板新闻或涨停板新闻，同时讨论有热度，
+  不然随便的太多，展示就是为了显示有价值的」。
+- 根因（点击无反应，两个叠加）：
+  1. **端口被 systemd 服务占用**：8000 由 `dsa-web.service`（`main.py --webui-only`）握着，
+     我此前用 `python main.py --serve-only` 重启，进程因端口占用静默退出，后端改动一直没生效
+     （所以快讯过滤在页面上看不到）。正确命令是 `systemctl --user restart dsa-web.service`。
+  2. **旧 JS chunk 404**：每次 `npm run build` 会清空 `static/assets`，浏览器里开着的旧页面
+     再点懒加载路由（个股页/选股/回测…）时动态 `import()` 失败且被吞掉 → 「点了没反应」。
+- 处置：
+  - `apps/dsa-web/src/main.tsx` 监听 `vite:preloadError` → `location.reload()`，自动恢复。
+  - `_stock_news` 重写为四级判定：个股事件词 → 行业盘面词 → 今日热榜/涨停 → 其余；前两类
+    展示（带 `tier` 徽标），后两类进 `hidden`（折叠可查）。新增 `_STOCK_EVENT_WORDS`、
+    `_NOISE_NEWS_WORDS`、`_MEDIA_NAME_CODES`（同花顺/东财这类「票即媒体」不算个股事件）。
+  - 响应新增 `news_as_of / event_matched / hot_matched / hidden_count / hidden`；前端标题改
+    「值得看 N 条 / 命中我的票 M 条」，正文展示事件/热度条数与「已隐藏 K 条」折叠区。
+  - `scripts/fetch_market_news.load_news(..., fallback_latest=True)`：复盘日是上一交易日时
+    也要读到最近一份快讯；刷新接口改为按**自然日**归档（原先会把当天新闻写进昨日文件）。
+- 验证：`pytest tests/test_stock_news_filter.py` 5 passed（边角隐藏/事件展示+多空/热度票/
+  媒体名降级/最新文件回退，全部离线）；`flake8` 通过；`tsc -b`、`npm run lint`（仅既有 2
+  warning）、`npm run build` 通过；`systemctl --user restart dsa-web.service` 后接口实测
+  `shown 2 / hidden 9`，页面实测标题「值得看 1 条 / 命中我的票 11 条」、隐藏折叠区列出
+  ETF/克价/机构调研 等 10 条；点击回归：chip、显示全部、打开研究跟踪（跳转
+  `/workbench/research`）全部生效。
+- 未验证：真机浏览器长期开着的旧页面在 rebuild 后的表现（本地自动化每次都是全新加载）；
+  `vite:preloadError` 自动刷新在用户机器上的实际触发（取决于 Vite 版本已注入该事件）。
+- 风险：事件词/盘面词是关键词规则，会出现误判（例如「机构调研」类稿子被隐藏），已用
+  `hidden` 折叠保留可查；`hidden` 最多返回 20 条，只作核对用。
+- 回滚：删除 `_STOCK_EVENT_WORDS/_NOISE_NEWS_WORDS` 分支恢复原「标题提到我的票就展示」；
+  前端还原卡片标题与 `hidden` 折叠区；`main.tsx` 的 preloadError 监听可单独移除。
+
+## 2026-11-28 热榜「逐只为什么热」
+
+- Trigger：用户「这个 ai 说为什么热好像不是很详细……比如今天的四川长虹我就是不知道为啥热，
+  常山北明热我知道，是国产替代、华为概念」。原来只有一段总述，无法回答单只票「为什么被搜」。
+- 根因：热榜数据层只有 排名 / 涨幅 / 概念标签(热度值)，没有把「今天发生了什么」逐只串起来；
+  AI 提示词也只要求"3~5 只值得盯"，本质是总述，不是解释。另外一次性把 24 只喂给
+  `deepseek-v4-flash` 会返回空（实测），导致 AI 句整段缺失。
+- 处置：
+  - `hot_board_service.collect_evidence(rows, as_of=)`：逐只攒客观证据——今日涨停/炸板（含首封
+    时间与连板；盘中无复盘快照时用榜单涨幅反推：主板 ≥9.8%、创业/科创 ≥19.8%）、近 5/20 日涨幅
+    （本地行情库）、龙虎榜净买 + 上榜原因（改用**个股级** `data/cache/lhb/events_<date>.json`，
+    不再按席位累加——同一笔成交会同时出现在买卖两方席位，累加会翻倍）、相关快讯标题、概念标签；
+    拼出 `why_fallback`（永远包含概念标签，这是用户理解「为什么热」的关键）。
+  - `REASON_PROMPT` 重写：每句必须同时包含「今天的事实」+「最主要 1~2 个概念」，禁止编造；
+    `generate_reasons(rows, batch=8)` 分批调用（实测 24 只一次调用返回空），单批失败只影响那一批。
+  - `attach_reasons`：写回 `rows/up_rows[].why` + `why_src`（ai / evidence）+ `reason_status`；
+    LLM 失败时原样显示证据串，绝不空白、不编造。
+  - 脚本 `scripts/build_hot_board.py` 与接口 `POST /hot-board/refresh` 共用同一条链路；
+    前端热榜表格在票名下方渲染这行原因，悬停显示完整证据（涨停/近5日/龙虎榜/快讯）。
+- 验证：`pytest tests/test_hot_board_reasons.py` 5 passed（解析容错、证据拼装、复盘快照优先、
+  兜底、分批 3 次调用）；`flake8` 通过；接口实测 `reason_status=ok`，24 只全部有原因，例如
+  「华胜天成 | 涨停，5日涨20.67%，龙虎榜净买6887万；算力/信创」「九阳股份 | 龙虎榜净买3.63亿，
+  5日涨45.55%；机器人概念」；页面实测票名下方已渲染该行。
+- 未验证：盘中（无复盘快照、无当日龙虎榜）时证据只有涨幅+概念两项，实测符合预期但没有单测覆盖
+  「盘中」时间窗；`why` 的 LLM 质量未做人工盲测。
+- 风险：概念标签来自东财绑定，可能与真实催化不一致（已写进卡片口径「客观但不等于是涨因」）；
+  龙虎榜数据要收盘后才有；LLM 单批失败会退回证据串（较长但可读）。
+- 回滚：删除 `collect_evidence/generate_reasons/attach_reasons` 调用与前端 `row.why` 渲染，
+  热榜回到「只出总述」。
+
+## 2026-11-28 热榜「板块级催化」：政策 / 外部限制 / 产业景气
+
+- Trigger：用户「你还少了一点，为啥国产最近热……要从最近国家政策上来看，是不是最近国家
+  或者地区要大力发展国产替代，同时是不是外网限制算力卡。这样涨的逻辑就很通了，有时候上涨
+  都是外界信息催化的」。
+- 根因：上一版只做了「逐只为什么热」，解释的是**个股**当天为什么被搜（涨停+概念标签），
+  没有回答**板块**层面的「这条线为什么整体在热」——即政策与外部事件这类催化。
+- 处置：
+  - `hot_board_service` 新增 `POLICY_WORDS / INDUSTRY_WORDS`、`collect_catalysts(as_of, days=7,
+    concepts=...)`：从 `data/cache/news_flash/flash_<date>.json`（政策/产业快讯，带 evaluation）
+    与 `data/cache/market_news/news_<date>.json` 近 7 天窗口里筛政策 / 外部限制 / 产业景气三类
+    证据，命中今日主线概念（算力/信创…）的排最前，其次按 政策/外部 → 产业。
+  - `MACRO_PROMPT` + `build_macro_prompt` + `generate_macro`：一次 LLM 调用按「主线 / 政策 /
+    产业 / 外部 / 风险」分条归纳，硬规则「只能引用给定标题里的事实，没有外部限制证据必须明说
+    没找到」；没有证据时**不调 LLM**（避免编政策）。
+  - `attach_macro`：写 `macro_note / macro_status / macro_evidence / macro_evidence_total`；
+    脚本与 `POST /hot-board/refresh` 共用同一条链路；前端在 AI 归纳下方新增一块
+    「为什么这条线在热（政策 / 外部催化）」，附「依据的新闻：N 条」可展开核对（带标签与日期）。
+- 验证：`pytest tests/test_hot_board_reasons.py` 9 passed（新增：政策/外部/产业分类与排序、
+  无关新闻剔除、attach_macro 缺失标记、无证据时不调 LLM、有证据时用 writer）；`flake8` 通过；
+  `tsc -b` / `npm run lint`（仅既有 2 warning）/ `npm run build` 通过；接口实测
+  `macro_status=ok`、`macro_evidence_total=40`，实际输出：
+  「主线：算力×6、信创×5；政策：国常会通稿首用『国家队』表述；产业：东山精密在手订单+工信部
+  6G；外部：近几天没有找到明确出口管制/制裁/断供催化」；页面实测该块已渲染。
+- 未验证：证据只来自本地两个快讯缓存，**国际/政策类覆盖面有限**（本周没有抓到「美国限制
+  算力卡」这类报道，卡片如实写了「没找到」）；未接入财联社电报/全球快讯/搜索 API。
+- 风险：政策类新闻里仍有与主线无关的条目（瓦楞原纸、林业关税等），靠「相关概念优先 + LLM
+  只引用事实」压制，展开证据列表时可能看到噪声；`macro_note` 的 LLM 质量未做人工盲测。
+- 回滚：删除 `generate_macro/attach_macro` 调用与前端该块；热榜回到「逐只原因 + 总述」。
+
+## 2026-11-28 热榜催化：接入新浪全球直播 + 兜底（用户选方案 2）
+
+- Trigger：用户在「要不要加强新闻覆盖」的三选一里选 **2（东财全球直播）**，并说明
+  「不需要那么及时，几分钟差距、旧的新闻可以更迟一点」。
+- 处置：
+  - `scripts/fetch_market_news.py`：
+    - 拆出 `_fetch_sina_raw(limit)`（不做 A股相关性过滤），`_fetch_sina` 变成「raw + 相关性筛选」；
+      原因：`_is_market_relevant` 只认「A股/沪指/美联储/关税」等词，会把「限制对华AI芯片出口」
+      这类不带 A股字样的外部消息丢掉。
+    - 新增 `load_global_items(as_of, max_age_minutes=90, limit=120)`：抓取后落盘
+      `data/cache/market_news/global_<date>.json`，**90 分钟内不重抓**（用户要的「不用那么及时」），
+      抓取失败时退回旧缓存。
+  - `hot_board_service.collect_catalysts`：窗口 7 → **10 天**；先并入全球直播条目（避免被日循环
+    截断），再并入政策快讯与市场快讯；新增相关性门：外部/产业类必须命中今日概念或科技词
+    （TECH_WORDS），政策类必须是强政策（STRONG_POLICY_WORDS），过滤「央行利率/大额存单/林业
+    关税」这类噪声；`kind` 判定抽出 `_catalyst_kind`，支持「出口 + 限制/管制/禁止」组合 → 外部。
+  - `generate_macro`：改为返回 `(text, catalysts, src)`，**重试一次**后仍空则走
+    `_fallback_macro`（确定性罗列 主线/政策/产业/外部），`macro_src` 写 `ai` / `evidence` / `missing`；
+    前端在该块标题旁标「AI 这次没生成，下面是抓到的标题事实」。
+- 验证：`pytest tests/test_hot_board_reasons.py` **12 passed**（新增：全球源覆盖出口管制、
+  `load_global_items` 缓存命中/过期重抓、LLM 空返回走兜底且 src=evidence、无证据不调 LLM）；
+  `flake8` 通过；`tsc -b` / `npm run lint`（仅既有 2 warning）/ `npm run build` 通过；
+  接口实测 `macro_status=ok`、`macro_evidence_total=40`、证据里已出现 `source=sina` 条目；
+  页面实测该块显示「主线 / 政策 / 产业 / 外部：近几天没有找到明确的出口管制/制裁/断供新闻 / 提示」，
+  并标明是标题事实兜底。
+- 未验证：新浪全球直播只回最近一小段（实测约 20 条），历史日期的 global 文件需要每天跑一次
+  才会累积，10 天窗口里的历史外部新闻目前可能缺失；`出口管制` 类新闻本周确实没有出现，
+  覆盖能力只做了单测级别的模拟验证。
+- 风险：`_fetch_sina_raw` 依赖 akshare `stock_info_global_sina`，接口变动会整体失效（已有旧缓存
+  兜底）；噪声过滤基于词表，仍可能有漏/误。
+- 回滚：删除 `load_global_items` 调用与 global 缓存读取、把窗口改回 7 天、`generate_macro` 去掉
+  兜底即可。
+
+## 2026-11-28 ⑩ 触发扫描：剔除 ST、走强只留 20、每行写清原因
+
+- Trigger：用户「⑩ 今日触发扫描剔除掉 st」「走强（大票/有业绩）等没有什么价值，也没有说
+  什么原因，就一句走强啥的」「走强待确认（次日须续强+大单）是要人工确定不？」「我感觉就是
+  看热板，就观察这些不到 100 只股票就行」。
+- 根因：
+  ① ST 过滤只挂在 `crash_stall.exclude_st` 上，只有超跌两类生效；`stall`/`slow_climb`/
+     `breakout` 仍会混进 ST（实测本次剔除 36 条命中）。
+  ② 走强只输出 `volume_ratio + chg_pct + amt20_wan` 三个原始字段，页面就一句「量比/涨/均额」，
+     没有 20 日涨幅、离高点距离、有没有业绩事件，等于只给了个标签。
+  ③ `breakout_pending` 实测 721 只、`breakout` 148 只，清单本身就被淹掉。
+  ④ 「走强待确认」语义没写清，用户以为要人工确认——其实是次日脚本自动复核。
+- 处置：
+  - `scripts/scan_triggers.py`：新增 `_is_st_name()`，在信号聚合阶段整组剔除 ST/退市整理股，
+    计数写进 `limitations`；`evaluate()` 里 breakout 补 `chg20_pct / gap_high20_pct /
+    earnings_event`；新增 `build_reason()` 统一生成每条的「为什么」（含 `_fmt_wan/_fmt_money`
+    把万元转亿、涨跌幅带正负号）。
+  - `config/triggers.json` 新增 `output`：`skip: ["breakout_pending"]`、`limit: {"breakout": 20}`；
+    `scan()` 按配置跳过/截断，但仍统计 `counts`，并在 limitations 写「按用户口径不进清单：
+    breakout_pending 721 只（次日续强+大单由脚本自动复核，不需要人工点确认）」。
+  - `focus_pool_service` 同步剔除 ST（用户口径「这类不做」）。
+  - 前端 ⑩：每行改为直接展示 `item.why`；slow_climb 保留阶段/档位/资金接力补充；表头加说明
+    「已剔除 ST；走强只展示前 20；走强待确认是自动复核、不需要手动点；只想看十几只用 ⑥/⑧」。
+- 验证：`python scripts/scan_triggers.py --as-of 2026-11-27 --write` 实测 counts
+  `{slow_climb:24, breakout:148, breakout_pending:721, flow_dip:11, crash_stall:7, stall:58}`，
+  输出 `breakout:20 / breakout_pending:0`，`limitations` 含「36 条命中来自 ST/退市整理股」；
+  抽样 why：「量比 3.79；涨 19.99%；20 日均额 62514.0 万；20 日 +21.3%；距 20 日高点 +0.0%」、
+  「起涨 +53.78% → 峰后 -35.7%（5 日）；昨 +1.06%；流通 35.0 亿」；
+  `pytest tests/test_hot_board_focus.py` 13 passed（新增 ST 不进聚焦池）、
+  `tests/test_hot_board_reasons.py` 12 passed；`tsc -b` / `npm run lint` / `npm run build` 通过；
+  页面实测 ⑩ 显示 20 条走强且每行有原因、无 ST、待确认组不展示。
+- 未验证：ST 判定依赖名称索引里的 `ST`/`退` 字样，名称缺失的票不会被剔除（已在代码注释说明）；
+  `breakout` 取前 20 是按量比排序，不是按后续收益，未做回放验证。
+- 风险：`output.limit` 把走强压到 20 只，可能漏掉量比不大但更优质的票（可改配置）；
+  `scan_triggers.py` 存在既有 flake8 F841（`prev` 未使用，HEAD 上就有），本次未顺手改。
+- 回滚：删 `config/triggers.json` 的 `output` 段即可恢复旧输出；`build_reason` 与 ST 剔除
+  是独立函数，去掉调用即回退。

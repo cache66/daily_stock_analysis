@@ -22,8 +22,10 @@ const PortfolioPage = lazy(() => import('./pages/PortfolioPage'));
 const DecisionSignalsPage = lazy(() => import('./pages/DecisionSignalsPage'));
 const PersonalStrategiesPage = lazy(() => import('./pages/PersonalStrategiesPage'));
 const WorkbenchPage = lazy(() => import('./pages/WorkbenchPage'));
+const BrokenFollowupPage = lazy(() => import('./pages/BrokenFollowupPage'));
 const ShortlinePage = lazy(() => import('./pages/ShortlinePage'));
 const StockProfilePage = lazy(() => import('./pages/StockProfilePage'));
+const WorkbenchResearchPage = lazy(() => import('./pages/WorkbenchResearchPage'));
 const AlertsPage = lazy(() => import('./pages/AlertsPage'));
 const TokenUsagePage = lazy(() => import('./pages/TokenUsagePage'));
 const StockScreeningPage = lazy(() => import('./pages/StockScreeningPage'));
@@ -89,6 +91,8 @@ const AppContent: React.FC = () => {
         <Route path="/decision-signals" element={<DecisionSignalsPage />} />
         <Route path="/personal-strategies" element={<PersonalStrategiesPage />} />
         <Route path="/workbench" element={<WorkbenchPage />} />
+        <Route path="/workbench/broken-followup" element={<BrokenFollowupPage />} />
+        <Route path="/workbench/research" element={<WorkbenchResearchPage />} />
         <Route path="/workbench/shortline" element={<ShortlinePage />} />
         <Route path="/workbench/stock/:code" element={<StockProfilePage />} />
         <Route path="/screening" element={<StockScreeningPage />} />

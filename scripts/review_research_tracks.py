@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """B2-2 研究案到期复核：人工决定 + 逾期降频（D6）。
 
-对应 `docs/个人策略文档/个人投研工作台重构方案.md` §8.5 D6：
+对应 `docs/个人策略文档/个人投研工作台重构方案.md` §3.2：
 
 - 到期 = ``status=tracking`` 且 ``next_review_at <= as_of``；
 - 逾期次数 = ``research_track_events`` 里 ``event_type='overdue'`` 的条数（每天最多 1 条）；

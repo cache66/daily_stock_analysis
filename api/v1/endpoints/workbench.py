@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""工作台只读 API（P2）：每日复盘首页、固定信息卡、方法区、K 线。
+"""工作台 API：每日复盘首页、固定信息卡、方法区、K 线。
 
-设计约束（见 `docs/个人策略文档/工作台实施规划-20261110.md`）：
-- 只读；不提供写入接口，跟踪仍由 CLI/后处理脚本创建。
+设计约束（见 `docs/个人策略文档/个人投研工作台重构方案.md`）：
+- 读取聚合与显式写操作分离；案动作/撤销和快照刷新通过 POST，读请求不隐式建案。
 - 计算全部在服务层（`profile_card_service` / `shortline`），本层只装配与裁剪。
 - 受限数据显式返回状态与原因，不用 0 或空数组掩盖。
 """
@@ -50,8 +50,9 @@ EXPECTED_STEPS = (
 HOME_CACHE_DIR = PROJECT_ROOT / "data" / "cache" / "workbench"
 HOME_MEMO_TTL = 300  # 进程内缓存秒数：同一 as_of 的首页在 5 分钟内不重算
 HOME_DISK_TTL = 1800  # 磁盘缓存秒数：重启后仍能直接命中上次结果
-# 首页载荷结构变了就 bump：老缓存结构不同（例如炸板跟踪从 sections 里拆走）必须重算，不能直接返回
-HOME_CACHE_SCHEMA = 4
+# 首页载荷结构或内嵌文案变了就 bump：老缓存结构不同（例如炸板跟踪从 sections 里拆走）
+# 或内嵌说明文字已改写（例如转折灯 baseline），必须重算，不能直接返回旧文本
+HOME_CACHE_SCHEMA = 6
 _HOME_MEMO: Dict[str, Any] = {}
 
 
@@ -843,7 +844,13 @@ def _build_home(date_str: Optional[str] = None, *, refresh: bool = False) -> Dic
     payload_observe = _research_observe(as_of)
     payload_scan = _trigger_scan(as_of)
     # 热榜 / 涨停名单：个股快讯拿它们判断「这条新闻的票有没有热度、今天是不是涨停」
-    hot_board_payload = _hot_board(review_date)
+    # 用户口径（2026-11-28）：「行情要交易日，热板等新闻啥的，可以显示当天的」。
+    # 热榜快照允许按自然日（周六也有热度排名），行情证据才回落到上一交易日。
+    today = date.today().isoformat()
+    latest_trade = _latest_trade_date()
+    hot_anchor = today if review_date >= latest_trade else review_date
+    news_anchor = today if review_date >= latest_trade else review_date
+    hot_board_payload = _hot_board(hot_anchor, latest_trade=latest_trade)
     hot_codes = [
         str(row.get("code"))
         for row in (hot_board_payload.get("rows") or []) + (hot_board_payload.get("up_rows") or [])
@@ -854,6 +861,8 @@ def _build_home(date_str: Optional[str] = None, *, refresh: bool = False) -> Dic
         "schema": HOME_CACHE_SCHEMA,
         "as_of": as_of,
         "review_as_of": review_date,
+        "today": today,
+        "today_is_trading": latest_trade == today,
         "data_coverage": coverage,
         "market": market,
         "sections": {
@@ -862,9 +871,9 @@ def _build_home(date_str: Optional[str] = None, *, refresh: bool = False) -> Dic
             "strong_watch": _strong_watch(review_date),
             "focus_pool": _focus_pool(review_date),
             "broken_followup_brief": _broken_followup_brief(review_date),
-            "news": _market_news(review_date),
+            "news": _market_news(news_anchor),
             "stock_news": _stock_news(
-                review_date,
+                news_anchor,
                 _watch_codes(payload_todos, payload_observe, payload_scan),
                 hot_codes=hot_codes,
             ),
@@ -964,11 +973,14 @@ def _breakout_confirm(as_of: str, limit: int = 5) -> Dict[str, Any]:
     }
 
 
-def _market_news(review_date: str, limit: int = 60) -> Dict[str, Any]:
+def _market_news(news_date: str, limit: int = 60) -> Dict[str, Any]:
     """当日财经快讯（``scripts/fetch_market_news.py`` 的产物），读层打标 + 过滤噪音。
 
     采集器存全量；这里按政策/行业/资金面/公司经营排序，回购增持、人事、会晤等默认不展示，
     并把「过滤掉多少」明确说出来，避免看起来像少抓了。
+
+    快讯是「当天」数据（周六也可能有新消息），所以按自然日读；当日尚未抓取时
+    回退到最近一份，并把实际日期写在 ``as_of``，不把旧快讯当今天。
     """
     try:
         from scripts.fetch_market_news import load_news
@@ -978,7 +990,7 @@ def _market_news(review_date: str, limit: int = 60) -> Dict[str, Any]:
             "reason": f"快讯模块不可用：{type(exc).__name__}",
             "items": [],
         }
-    payload = load_news(review_date)
+    payload = load_news(news_date, fallback_latest=True)
     if not payload:
         return {
             "status": "pending",
@@ -997,6 +1009,7 @@ def _market_news(review_date: str, limit: int = 60) -> Dict[str, Any]:
         payload = {**payload, "quality_error": f"{type(exc).__name__}: {exc}"[:120]}
     return {
         "status": payload.get("status") or ("ok" if items else "limited"),
+        "as_of": payload.get("as_of") or news_date,
         "generated_at": payload.get("generated_at"),
         "sources": payload.get("sources") or {},
         "failures": payload.get("failures") or [],
@@ -1507,7 +1520,7 @@ def workbench_hot_board_refresh(
         save_hot_board,
     )
 
-    as_of = _latest_trade_date(date_str)
+    as_of = (date_str or date.today().isoformat())[:10]
     payload = build_hot_board(as_of, top=top)
     if with_ai and payload.get("rows"):
         payload = attach_summary(payload, _hot_board_summary(payload))
@@ -1519,6 +1532,7 @@ def workbench_hot_board_refresh(
     return {
         "ok": bool(payload.get("rows")),
         "as_of": as_of,
+        "quote_date": payload.get("quote_date"),
         "picked": len(payload.get("rows") or []),
         "up_picked": len(payload.get("up_rows") or []),
         "summary_status": payload.get("summary_status"),
@@ -1537,7 +1551,11 @@ def _hot_board_reasons(payload: Dict[str, Any]) -> Dict[str, str]:
     if not rows:
         return {}
     try:
-        collect_evidence(rows, as_of=str(payload.get("as_of") or ""))
+        collect_evidence(
+            rows,
+            as_of=str(payload.get("as_of") or ""),
+            quote_date=str(payload.get("quote_date") or payload.get("as_of") or ""),
+        )
         return generate_reasons(rows)
     except Exception as exc:  # noqa: BLE001 - 逐只原因失败不影响数据快照
         logger.warning("热榜逐只原因生成失败（退回证据原文）: %s", exc)
@@ -1751,15 +1769,20 @@ def _focus_pool(review_date: str) -> Dict[str, Any]:
     }
 
 
-def _hot_board(review_date: str) -> Dict[str, Any]:
+def _hot_board(anchor: str, *, latest_trade: Optional[str] = None) -> Dict[str, Any]:
     """今日热榜（东财人气榜 + 飙升榜 + 热度关键词 + AI 归纳）。
 
     只读 ``scripts/build_hot_board.py`` 的产物：没有当日快照时退到最近一份并标 ``stale``，
     不在请求里联网抓取（否则首页会卡十几秒）。
-    """
-    from src.services.hot_board_service import latest_hot_board
 
-    payload = latest_hot_board(review_date)
+    ``anchor`` 是热度快照的自然日（周六也看当天热度）；行情类字段（涨幅、涨停/炸板、
+    连板、换手）只能按交易日解释，用 ``quote_date`` 单独返回。
+    """
+    from src.services.hot_board_service import latest_hot_board, resolve_quote_date
+
+    payload = latest_hot_board(anchor)
+    today = date.today().isoformat()
+    trade_day = latest_trade or _latest_trade_date(today)
     if not payload:
         return {
             "status": "pending",
@@ -1767,12 +1790,26 @@ def _hot_board(review_date: str) -> Dict[str, Any]:
             "rows": [],
             "up_rows": [],
             "hot_concepts": [],
+            "today": today,
+            "today_is_trading": trade_day == today,
         }
-    stale = str(payload.get("as_of") or "") != review_date
+    as_of = str(payload.get("as_of") or "")
+    quote_date = str(payload.get("quote_date") or resolve_quote_date(as_of) or as_of)
+    stale = as_of != anchor
+    calendar_note = ""
+    if trade_day != today:
+        calendar_note = (
+            f"{today} 非交易日：热榜/快讯是当天数据，"
+            f"涨幅、涨停/炸板、连板、换手按上一交易日 {quote_date} 解释"
+        )
     return {
         "status": payload.get("status") or "ok",
         "stale": stale,
-        "as_of": payload.get("as_of"),
+        "as_of": as_of,
+        "quote_date": quote_date,
+        "today": today,
+        "today_is_trading": trade_day == today,
+        "calendar_note": calendar_note,
         "generated_at": payload.get("generated_at"),
         "source": payload.get("source"),
         "rows": payload.get("rows") or [],

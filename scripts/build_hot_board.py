@@ -55,7 +55,11 @@ def _explain_rows(payload) -> dict:
     if not rows:
         return {}
     try:
-        collect_evidence(rows, as_of=str(payload.get("as_of") or ""))
+        collect_evidence(
+            rows,
+            as_of=str(payload.get("as_of") or ""),
+            quote_date=str(payload.get("quote_date") or payload.get("as_of") or ""),
+        )
     except Exception as exc:  # noqa: BLE001 - 证据缺失不阻断快照
         print(f"[hot-board] 证据收集失败：{type(exc).__name__}: {str(exc)[:120]}")
         return {}
@@ -115,7 +119,8 @@ def main(argv=None) -> int:
     path = save_hot_board(args.as_of, payload)
     cov = payload.get("coverage") or {}
     print(
-        f"[hot-board] {args.as_of} status={payload['status']} "
+        f"[hot-board] {args.as_of} quote_date={payload.get('quote_date')} "
+        f"status={payload['status']} "
         f"picked={cov.get('picked')} rank={cov.get('rank_rows')} up={cov.get('up_rows')} "
         f"failures={payload.get('failures')} -> {path}"
     )

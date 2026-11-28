@@ -185,10 +185,22 @@ export type WorkbenchHotBoardRow = {
   evidence?: {
     limit_up?: string;
     broken?: string;
+    /** 连板数（首板=1） */
+    boards?: number | null;
+    /** 涨停统计，东财口径如 "8/4" = 8 天 4 板 */
+    limit_stat?: string;
+    industry?: string;
+    /** 换手率 % */
+    turnover?: number | null;
+    amount_yi?: number | null;
+    float_mv_yi?: number | null;
+    /** 封板主动性 0-100（封板时间 / 量比 / 成交占流通市值 / 首板加权） */
+    initiative?: number | null;
     surge?: number;
     ret5?: number | null;
     ret20?: number | null;
     lhb_net_wan?: number;
+    lhb_reason?: string;
     news?: string[];
     concepts?: string[];
   } | null;
@@ -199,6 +211,14 @@ export type WorkbenchHotBoard = {
   reason?: string;
   stale?: boolean;
   as_of?: string;
+  /** 热度快照对应的行情交易日（周末/节假日回落到上一交易日） */
+  quote_date?: string;
+  /** 当天自然日 */
+  today?: string;
+  /** 今天是不是交易日 */
+  today_is_trading?: boolean;
+  /** 休市时的说明：「2026-11-28 非交易日：热榜是当天数据，涨幅按 11-27」 */
+  calendar_note?: string;
   generated_at?: string;
   source?: string;
   rows?: WorkbenchHotBoardRow[];

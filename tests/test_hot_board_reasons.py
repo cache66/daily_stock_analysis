@@ -73,6 +73,142 @@ def test_collect_evidence_uses_review_snapshot_when_available(monkeypatch):
     assert "2 连板" in rows[0]["why_fallback"]
 
 
+def test_collect_evidence_copies_pool_facts(monkeypatch):
+    """快照里已有的连板/换手/成交额/行业必须进 evidence，页面上才能不悬停就看到。"""
+    monkeypatch.setattr(
+        hbs,
+        "_load_review_snapshot",
+        lambda as_of: {
+            "limit_up": [
+                {
+                    "code": "600410",
+                    "first_seal": "09:35:00",
+                    "boards": 3,
+                    "limit_stat": "8/4",
+                    "industry": "IT服务",
+                    "turnover": 12.34,
+                    "amount": 1.56e9,
+                    "float_mv": 5.2e9,
+                    "initiative": {"score": 78.6},
+                }
+            ],
+            "broken": [
+                {"code": "300502", "break_time": "10:15:00", "boards": 1, "turnover": 9.1}
+            ],
+        },
+    )
+    monkeypatch.setattr(hbs, "_load_news_items", lambda as_of: [])
+    monkeypatch.setattr(hbs, "_load_lhb_events", lambda as_of: {})
+    monkeypatch.setattr(hbs, "_load_ret5", lambda as_of, codes: {})
+
+    rows = [_row("600410", "华胜天成", 10.0), _row("300502", "新易盛", 20.0)]
+    hbs.collect_evidence(rows, as_of="2026-11-27")
+
+    up = rows[0]["evidence"]
+    assert up["boards"] == 3
+    assert up["limit_stat"] == "8/4"
+    assert up["industry"] == "IT服务"
+    assert up["turnover"] == 12.34
+    assert up["amount_yi"] == 15.6
+    assert up["float_mv_yi"] == 52.0
+    assert up["initiative"] == 78.6
+
+    broken = rows[1]["evidence"]
+    assert broken["boards"] == 1
+    assert broken["turnover"] == 9.1
+
+
+def test_evidence_does_not_invent_limit_up_reason(monkeypatch):
+    """东财涨停池不返回「涨停原因」；入选理由只是 60日新高/近期多次涨停 枚举，不能当涨因。"""
+    monkeypatch.setattr(
+        hbs,
+        "_load_review_snapshot",
+        lambda as_of: {
+            "limit_up": [
+                {"code": "600410", "boards": 1, "entry_reason": "60日新高且近期多次涨停"}
+            ]
+        },
+    )
+    monkeypatch.setattr(hbs, "_load_news_items", lambda as_of: [])
+    monkeypatch.setattr(hbs, "_load_lhb_events", lambda as_of: {})
+    monkeypatch.setattr(hbs, "_load_ret5", lambda as_of, codes: {})
+
+    rows = [_row("600410", "华胜天成", 10.0)]
+    hbs.collect_evidence(rows, as_of="2026-11-27")
+    evidence = rows[0]["evidence"]
+    assert "reason" not in evidence
+    assert "limit_up_reason" not in evidence
+
+
+def test_resolve_quote_date_falls_back_to_previous_trading_day():
+    """行情必须用交易日：2026-11-28 是周六，行情口径回到 11-27（周五）。"""
+    assert hbs.resolve_quote_date("2026-11-28") == "2026-11-27"
+    assert hbs.resolve_quote_date("2026-11-29") == "2026-11-27"
+    # 交易日原样返回
+    assert hbs.resolve_quote_date("2026-11-27") == "2026-11-27"
+    assert hbs.resolve_quote_date("2026-11-26") == "2026-11-26"
+
+
+def test_collect_evidence_uses_quote_date_for_price_facts(monkeypatch):
+    """热榜快照可以是周六当天，但涨停/连板/近5日必须取上一交易日。"""
+    seen = {}
+
+    def _review(as_of):
+        seen["review"] = as_of
+        return {"limit_up": [{"code": "600410", "first_seal": "09:35:00", "boards": 2}]}
+
+    def _rets(as_of, codes):
+        seen["ret5"] = as_of
+        return {}
+
+    monkeypatch.setattr(hbs, "_load_review_snapshot", _review)
+    monkeypatch.setattr(hbs, "_load_ret5", _rets)
+    monkeypatch.setattr(hbs, "_load_lhb_events", lambda as_of: {})
+    monkeypatch.setattr(hbs, "_load_news_items", lambda as_of: [])
+
+    rows = [_row("600410", "华胜天成", 10.0)]
+    hbs.collect_evidence(rows, as_of="2026-11-28", quote_date="2026-11-27")
+    assert seen["review"] == "2026-11-27"
+    assert seen["ret5"] == "2026-11-27"
+    assert rows[0]["evidence"]["boards"] == 2
+
+
+def test_evidence_uses_pool_index_beyond_display_limit(monkeypatch):
+    """复盘快照只展示前 40 只涨停，热榜的票要靠全量索引才能拿到连板/换手。"""
+    monkeypatch.setattr(
+        hbs,
+        "_load_review_snapshot",
+        lambda as_of: {
+            "limit_up": [{"code": "002872", "boards": 4}],
+            "broken": [],
+            "pool_index": {
+                "600410": {
+                    "kind": "limit_up",
+                    "boards": 3,
+                    "limit_stat": "8/4",
+                    "industry": "IT服务",
+                    "turnover": 12.3,
+                    "amount": 1.5e9,
+                    "float_mv": 5.0e9,
+                    "first_seal": "09:35:00",
+                    "initiative": 77.0,
+                }
+            },
+        },
+    )
+    monkeypatch.setattr(hbs, "_load_news_items", lambda as_of: [])
+    monkeypatch.setattr(hbs, "_load_lhb_events", lambda as_of: {})
+    monkeypatch.setattr(hbs, "_load_ret5", lambda as_of, codes: {})
+
+    rows = [_row("600410", "华胜天成", 10.0)]
+    hbs.collect_evidence(rows, as_of="2026-11-27")
+    evidence = rows[0]["evidence"]
+    assert evidence["limit_up"] == "首封 09:35 · 3 连板"
+    assert evidence["boards"] == 3
+    assert evidence["turnover"] == 12.3
+    assert "3 连板" in rows[0]["why_fallback"]
+
+
 def test_attach_reasons_falls_back_to_evidence():
     payload = {
         "rows": [{**_row("600839", "四川长虹", 9.95), "why_fallback": "今日涨停 +9.95%；概念 军民融合(280)"}],

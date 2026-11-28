@@ -367,6 +367,34 @@ def initiative_of(row: Dict[str, Any], avg_amount: Optional[float]) -> Dict[str,
     }
 
 
+def _pool_index(limit_up: List[Dict[str, Any]], broken: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """涨停/炸板全量的轻量索引（按 code）。
+
+    ``payload["limit_up"]`` 只保留按主动性排序的前 40 只，热榜/聚焦池的股票经常不在这
+    40 只里（2026-11-27 涨停 417 只）。这里单独存一份轻量字段，下游按代码查连板/换手/
+    成交，不受展示截断影响；不放封板资金等大字段，避免快照膨胀。
+    """
+    index: Dict[str, Dict[str, Any]] = {}
+    for kind, items in (("limit_up", limit_up), ("broken", broken)):
+        for row in items or []:
+            code = str(row.get("code") or "")
+            if not code:
+                continue
+            index[code] = {
+                "kind": kind,
+                "boards": row.get("boards"),
+                "limit_stat": row.get("limit_stat"),
+                "industry": row.get("industry"),
+                "turnover": row.get("turnover"),
+                "amount": row.get("amount"),
+                "float_mv": row.get("float_mv"),
+                "first_seal": row.get("first_seal"),
+                "break_time": row.get("break_time"),
+                "initiative": (row.get("initiative") or {}).get("score"),
+            }
+    return index
+
+
 def _annotate_limit_up(
     payload: Dict[str, Any], as_of: str, *, limit: int = 40
 ) -> Dict[str, Any]:
@@ -406,6 +434,7 @@ def _annotate_limit_up(
             -(float(item.get("amount") or 0)),
         )
     )
+    payload["pool_index"] = _pool_index(rows, payload.get("broken") or [])
     payload["limit_up"] = rows[:limit]
     payload["limit_up_sort"] = "initiative"
     payload["initiative_rule"] = (

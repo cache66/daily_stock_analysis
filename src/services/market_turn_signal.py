@@ -65,10 +65,40 @@ VERDICT_ADVICE = {
     VERDICT_FLUSHING: "指数涨不代表个股止跌：维持底仓，不抄底、不追高。",
 }
 
-BASELINE_TEXT = (
-    "确认需同时满足：跌停 <= 20 家、封板率 >= 60%、站上 MA20 >= 30%；"
-    "并列观察最高连板 >= 4、涨跌停比 >= 2。任一项红灯即不确认。"
-)
+
+def build_baseline_text(th: Optional[Dict[str, float]] = None) -> str:
+    """按实际阈值生成页面基线说明。
+
+    文案必须和 evaluate() 的判定一致：确认只看「红灯数 = 0 且绿灯数」，
+    黄灯不单独阻塞；五项指标各有一绿一黄两条线。历史上这里写死过
+    「站上 MA20 >= 30%」当硬门槛，与 18% 的黄灯线冲突，故改为从
+    DEFAULT_THRESHOLDS（或调用方传入的覆盖值）现算，避免再次漂移。
+    """
+    t = {**DEFAULT_THRESHOLDS, **(th or {})}
+    return (
+        "确认 = 无红灯且至少 %d 项绿灯；初现 = 无红灯且至少 %d 项；"
+        "黄灯不阻塞确认。三档线（绿灯 / 黄灯）："
+        "跌停 <= %.0f / <= %.0f 家，封板率 >= %.0f%% / >= %.0f%%，"
+        "站上 MA20 >= %.0f%% / >= %.0f%%，最高连板 >= %.0f / >= %.0f，"
+        "涨跌停比 >= %.1f / >= %.1f；低于黄灯线即红灯。"
+        % (
+            CONFIRM_MIN_GREEN,
+            EMERGING_MIN_GREEN,
+            t["limit_down_green"],
+            t["limit_down_yellow"],
+            t["seal_rate_green"] * 100,
+            t["seal_rate_yellow"] * 100,
+            t["above_ma20_green"] * 100,
+            t["above_ma20_yellow"] * 100,
+            t["highest_boards_green"],
+            t["highest_boards_yellow"],
+            t["updown_ratio_green"],
+            t["updown_ratio_yellow"],
+        )
+    )
+
+
+BASELINE_TEXT = build_baseline_text()
 
 
 def _state_lower_better(value: float, green: float, yellow: float) -> str:
@@ -279,7 +309,7 @@ def evaluate(
         "red": reds,
         "missing": missing,
         "evidence": evidence,
-        "baseline": BASELINE_TEXT,
+        "baseline": build_baseline_text(th),
         "conditions": conditions,
         "thresholds": th,
         "previous": {

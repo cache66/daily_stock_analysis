@@ -108,3 +108,32 @@ def test_thresholds_are_overridable() -> None:
     assert strict["green"] == 0
     assert loose["green"] == 4
     assert loose["verdict"] == turn.VERDICT_CONFIRMED
+
+
+def test_ma20_18pct_is_yellow_and_still_confirmable() -> None:
+    """2026-11-28 页面口径：MA20 18.1% 是黄灯而非红灯，无红且绿灯够仍可确认。"""
+    result = turn.evaluate(
+        _summary(limit_up=80, broken=20, limit_down=15, highest=5),
+        {"above_ma20_ratio": 0.181, "universe": 5200},
+    )
+    states = {item["key"]: item["state"] for item in result["conditions"]}
+    assert states["above_ma20"] == turn.YELLOW
+    assert result["red"] == 0
+    assert result["green"] == 4
+    assert result["verdict"] == turn.VERDICT_CONFIRMED
+
+
+def test_baseline_text_matches_real_thresholds() -> None:
+    """页面基线文案必须和判定一致，不能把 MA20 30% 写成唯一硬门槛。"""
+    text = turn.BASELINE_TEXT
+    assert "至少 4 项绿灯" in text
+    assert "黄灯不阻塞确认" in text
+    assert ">= 30% / >= 18%" in text
+    assert "<= 20 / <= 40 家" in text
+
+    overridden = turn.evaluate(
+        _summary(limit_up=80, broken=20, limit_down=15, highest=5),
+        {"above_ma20_ratio": 0.35, "universe": 5000},
+        thresholds={"above_ma20_green": 0.50, "above_ma20_yellow": 0.40},
+    )
+    assert ">= 50% / >= 40%" in overridden["baseline"]

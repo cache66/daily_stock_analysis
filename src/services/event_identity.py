@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """事件身份（v2）：确定性指纹 + 文本相似判定。
 
-背景见 `docs/个人策略文档/个人投研工作台重构方案.md` §3.1.1 与 §8.4.7：
+背景见 `docs/个人策略文档/个人投研工作台重构方案.md` §3.1：
 
 - 现有来源（akshare 业绩预告/快报/报表等）**没有原生事件 ID**；
 - 现有 `build_event_key()`（`scripts/select_earnings_surprise_candidates.py`）

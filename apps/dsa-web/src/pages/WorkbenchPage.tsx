@@ -78,6 +78,62 @@ function pctRaw(value?: number | null, digits = 2): string {
   return `${value.toFixed(digits)}%`;
 }
 
+type SortDir = 'asc' | 'desc';
+type SortState = { key: string; dir: SortDir };
+
+/**
+ * 表头排序：点一次切换升/降序。
+ *
+ * 缺值（null / 空串）永远排最后，不受升序降序影响——否则「没取到数据」的票
+ * 会在降序时抢占第一屏，看起来像真有异常。时间字段是零填充的 HH:MM:SS，
+ * 直接按字符串比较即可，无需转 Date。
+ */
+function sortRows<T>(rows: T[], state: SortState, pick: (row: T) => number | string | null | undefined): T[] {
+  const factor = state.dir === 'asc' ? 1 : -1;
+  return [...rows].sort((left, right) => {
+    const a = pick(left);
+    const b = pick(right);
+    const aMissing = a === null || a === undefined || a === '';
+    const bMissing = b === null || b === undefined || b === '';
+    if (aMissing && bMissing) return 0;
+    if (aMissing) return 1;
+    if (bMissing) return -1;
+    if (typeof a === 'number' && typeof b === 'number') return (a - b) * factor;
+    return String(a).localeCompare(String(b), 'zh-Hans-CN') * factor;
+  });
+}
+
+function SortHeader({
+  label,
+  sortKey,
+  state,
+  onChange,
+  title,
+}: {
+  label: string;
+  sortKey: string;
+  state: SortState;
+  onChange: (next: SortState) => void;
+  title?: string;
+}) {
+  const active = state.key === sortKey;
+  const toggle = () => {
+    onChange({ key: sortKey, dir: active && state.dir === 'desc' ? 'asc' : 'desc' });
+  };
+  return (
+    <th className="whitespace-nowrap py-1 pr-2" title={title ?? `按${label}排序`}>
+      <button
+        type="button"
+        onClick={toggle}
+        className={`inline-flex items-center gap-0.5 hover:text-foreground ${active ? 'text-primary' : ''}`}
+      >
+        {label}
+        <span className="text-[10px]">{active ? (state.dir === 'desc' ? '▼' : '▲') : '↕'}</span>
+      </button>
+    </th>
+  );
+}
+
 // 数据下载是否正常：只关心「核心有没有断」，降级接口只在悬停里列出，不占版面
 function sourceHealthSummary(health?: WorkbenchSourceHealth): { dot: string; text: string } {
   if (!health || health.status === 'pending') {
@@ -159,6 +215,9 @@ export const WorkbenchPage: React.FC = () => {
   // 个股快讯：收盘后新闻还在更新 + 需要按多空筛
   const [newsRefreshing, setNewsRefreshing] = useState(false);
   const [newsPolarity, setNewsPolarity] = useState<string>('全部');
+  // ④ 涨停 / ③ 炸板两张表支持点表头排序；默认沿用后端口径（主动性 / 炸板次数）
+  const [limitUpSort, setLimitUpSort] = useState<SortState>({ key: 'initiative', dir: 'desc' });
+  const [brokenSort, setBrokenSort] = useState<SortState>({ key: 'break_count', dir: 'desc' });
 
   const load = useCallback(async (force = false) => {
     setLoading(true);
@@ -393,7 +452,7 @@ export const WorkbenchPage: React.FC = () => {
             </p>
           </Card>
 
-          <Card title={review.broken.length > 0 ? `③ 今天炸板的 ${review.broken.length} 只` : '③ 今天没有炸板'}>
+          <Card title={review.broken.length > 0 ? `③ 今天炸板的 ${review.broken.length} 只（表头可点排序）` : '③ 今天没有炸板'}>
             {review.broken.length === 0 ? (
               <p className="text-sm text-muted-foreground">当日无炸板记录（或取数缺失，见下方口径）。</p>
             ) : (
@@ -408,19 +467,86 @@ export const WorkbenchPage: React.FC = () => {
                       <tr>
                         <th className="py-1">代码</th>
                         <th>名称</th>
-                        <th title="首次封板时间（东财炸板池）">首封</th>
-                        <th title="首封后第一次跌破涨停价的时间">炸板时间</th>
-                        <th title="跌破涨停价后 5 分钟内的成交额：炸板那一波有多少钱在换手">炸板时资金</th>
-                        <th title="炸板瞬间成交额 ÷ 当日成交额">占全天</th>
-                        <th>炸板次数</th>
-                        <th>现价 / 涨停价</th>
-                        <th>涨幅</th>
-                        <th>成交额</th>
+                        <SortHeader
+                          label="首封"
+                          sortKey="first_seal"
+                          state={brokenSort}
+                          onChange={setBrokenSort}
+                          title="首次封板时间（东财炸板池）；升序=最早在前"
+                        />
+                        <SortHeader
+                          label="炸板时间"
+                          sortKey="break_time"
+                          state={brokenSort}
+                          onChange={setBrokenSort}
+                          title="首封后第一次跌破涨停价的时间；升序=炸得早的在前"
+                        />
+                        <SortHeader
+                          label="炸板时资金"
+                          sortKey="moment_amount"
+                          state={brokenSort}
+                          onChange={setBrokenSort}
+                          title="跌破涨停价后 5 分钟内的成交额：炸板那一波有多少钱在换手"
+                        />
+                        <SortHeader
+                          label="占全天"
+                          sortKey="moment_ratio"
+                          state={brokenSort}
+                          onChange={setBrokenSort}
+                          title="炸板瞬间成交额 ÷ 当日成交额"
+                        />
+                        <SortHeader
+                          label="炸板次数"
+                          sortKey="break_count"
+                          state={brokenSort}
+                          onChange={setBrokenSort}
+                        />
+                        <SortHeader
+                          label="现价 / 涨停价"
+                          sortKey="price_gap"
+                          state={brokenSort}
+                          onChange={setBrokenSort}
+                          title="按现价 ÷ 涨停价 排序：越接近 1 越贴回涨停（回封）"
+                        />
+                        <SortHeader
+                          label="涨幅"
+                          sortKey="change_pct"
+                          state={brokenSort}
+                          onChange={setBrokenSort}
+                        />
+                        <SortHeader
+                          label="成交额"
+                          sortKey="amount"
+                          state={brokenSort}
+                          onChange={setBrokenSort}
+                        />
                         <th>行业</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {review.broken.map((row) => {
+                      {sortRows(review.broken, brokenSort, (row) => {
+                        const window = row.break_window ?? {};
+                        switch (brokenSort.key) {
+                          case 'first_seal':
+                            return row.first_seal ?? null;
+                          case 'break_time':
+                            return window.break_time ?? null;
+                          case 'moment_amount':
+                            return window.moment_amount ?? null;
+                          case 'moment_ratio':
+                            return window.moment_ratio ?? null;
+                          case 'price_gap':
+                            return row.price == null || row.limit_price == null
+                              ? null
+                              : row.price / row.limit_price;
+                          case 'change_pct':
+                            return row.change_pct ?? null;
+                          case 'amount':
+                            return row.amount ?? null;
+                          default:
+                            return row.break_count ?? null;
+                        }
+                      }).map((row) => {
                         const window = row.break_window ?? {};
                         return (
                           <tr key={row.code} className="border-t border-border/50">
@@ -464,7 +590,7 @@ export const WorkbenchPage: React.FC = () => {
             )}
           </Card>
 
-          <Card title={`④ 涨停 ${review.limit_up.length} 只（按主动性排序，不是按连板数）`}>
+          <Card title={`④ 涨停 ${review.limit_up.length} 只（默认按主动性排序，表头可点）`}>
             {review.limit_up.length === 0 ? (
               <p className="text-sm text-muted-foreground">当日涨停池为空或取数失败。</p>
             ) : (
@@ -478,18 +604,79 @@ export const WorkbenchPage: React.FC = () => {
                     <tr>
                       <th className="py-1">代码</th>
                       <th>名称</th>
-                      <th title="主动性 = 5 日量比 40% + 成交额占流通市值 30% + 封板时间 20% + 首板 10%">主动性</th>
-                      <th>首板/连板</th>
-                      <th title="首次封板时间，越早越强（09:25 集合竞价最强）">封板时间</th>
-                      <th title="当日成交额 ÷ 前 5 个交易日均额">5 日量比</th>
-                      <th title="成交额 ÷ 流通市值：小盘股 15% 以上说明资金真金白银在换手">占流通市值</th>
-                      <th>成交额</th>
-                      <th title="封单资金（亿元）">封单(亿)</th>
+                      <SortHeader
+                        label="主动性"
+                        sortKey="initiative"
+                        state={limitUpSort}
+                        onChange={setLimitUpSort}
+                        title="主动性 = 5 日量比 40% + 成交额占流通市值 30% + 封板时间 20% + 首板 10%"
+                      />
+                      <SortHeader
+                        label="首板/连板"
+                        sortKey="boards"
+                        state={limitUpSort}
+                        onChange={setLimitUpSort}
+                        title="按连板数排：首板=1 板"
+                      />
+                      <SortHeader
+                        label="封板时间"
+                        sortKey="seal_time"
+                        state={limitUpSort}
+                        onChange={setLimitUpSort}
+                        title="首次封板时间，越早越强（09:25 集合竞价最强）；升序=最早在前"
+                      />
+                      <SortHeader
+                        label="5 日量比"
+                        sortKey="amount_ratio"
+                        state={limitUpSort}
+                        onChange={setLimitUpSort}
+                        title="当日成交额 ÷ 前 5 个交易日均额"
+                      />
+                      <SortHeader
+                        label="占流通市值"
+                        sortKey="amount_to_float"
+                        state={limitUpSort}
+                        onChange={setLimitUpSort}
+                        title="成交额 ÷ 流通市值：小盘股 15% 以上说明资金真金白银在换手"
+                      />
+                      <SortHeader
+                        label="成交额"
+                        sortKey="amount"
+                        state={limitUpSort}
+                        onChange={setLimitUpSort}
+                      />
+                      <SortHeader
+                        label="封单(亿)"
+                        sortKey="seal_amount"
+                        state={limitUpSort}
+                        onChange={setLimitUpSort}
+                        title="封单资金（亿元）"
+                      />
                       <th>行业</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {(limitUpExpanded ? review.limit_up : review.limit_up.slice(0, 15)).map((row) => {
+                    {sortRows(review.limit_up, limitUpSort, (row) => {
+                      const init = row.initiative ?? {};
+                      switch (limitUpSort.key) {
+                        case 'boards':
+                          return init.first_board ? 1 : init.boards ?? row.boards ?? 1;
+                        case 'seal_time':
+                          return init.seal_time ?? row.first_seal ?? null;
+                        case 'amount_ratio':
+                          return init.amount_ratio ?? null;
+                        case 'amount_to_float':
+                          return init.amount_to_float ?? null;
+                        case 'amount':
+                          return row.amount ?? null;
+                        case 'seal_amount':
+                          return row.seal_amount ?? null;
+                        default:
+                          return init.score ?? null;
+                      }
+                    })
+                      .slice(0, limitUpExpanded ? undefined : 15)
+                      .map((row) => {
                       const init = row.initiative ?? {};
                       return (
                         <tr key={row.code} className="border-t border-border/50">
@@ -561,12 +748,37 @@ export const WorkbenchPage: React.FC = () => {
               const concepts = hot.hot_concepts ?? [];
               const rankRows = hot.rows ?? [];
               const upRows = hot.up_rows ?? [];
+              // 名单联动：热榜只是「注意力」，真正要看的名单在 ⑥/⑧；这里标出来，
+              // 免得在两处名单之间来回对照。
+              const focusCodes = new Set(
+                (data.sections.focus_pool?.rows ?? []).map((item) => item.code),
+              );
+              const strongCodes = new Set(
+                (data.sections.strong_watch?.rows ?? []).map((item) => item.code),
+              );
+              const leaderCodes = new Set(
+                (data.sections.strong_watch?.leader_rows ?? []).map((item) => item.code),
+              );
+              const factLine = (row: (typeof rankRows)[number]): string => {
+                const ev = row.evidence;
+                if (!ev) return '';
+                const parts: string[] = [];
+                if (ev.boards) parts.push(ev.boards <= 1 ? '首板' : `${ev.boards} 连板`);
+                if (ev.limit_stat) parts.push(`涨停统计 ${ev.limit_stat}`);
+                if (ev.industry) parts.push(ev.industry);
+                if (ev.turnover != null) parts.push(`换手 ${ev.turnover.toFixed(2)}%`);
+                if (ev.amount_yi != null) parts.push(`成交 ${ev.amount_yi} 亿`);
+                return parts.join(' · ');
+              };
               return (
                 <>
                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                     <p className="text-xs text-muted-foreground">
-                      数据时间 {hot.generated_at?.replace('T', ' ') ?? '—'}
-                      <span className="ml-2 text-amber-600">
+                      热度快照 {hot.generated_at?.replace('T', ' ') ?? '—'}
+                      {hot.quote_date && hot.quote_date !== hot.as_of ? (
+                        <span className="ml-2">行情口径 {hot.quote_date}</span>
+                      ) : null}
+                      <span className="ml-2">
                         人气榜/飙升榜是实时变化的：这个快照生成后不会自己更新，隔几小时看要点「刷新热榜」
                       </span>
                     </p>
@@ -579,9 +791,12 @@ export const WorkbenchPage: React.FC = () => {
                       {hotRefreshing ? '刷新中…（约 30 秒）' : '刷新热榜'}
                     </button>
                   </div>
+                  {hot.calendar_note ? (
+                    <p className="mb-2 text-xs text-muted-foreground">{hot.calendar_note}</p>
+                  ) : null}
                   {hot.stale ? (
-                    <p className="mb-2 text-xs text-amber-600">
-                      当前显示 {hot.as_of} 的快照（不是所选交易日）
+                    <p className="mb-2 text-xs text-muted-foreground">
+                      当前显示 {hot.as_of} 的热度快照
                     </p>
                   ) : null}
                   {concepts.length > 0 ? (
@@ -607,11 +822,11 @@ export const WorkbenchPage: React.FC = () => {
                     </p>
                   )}
                   {hot.macro_note ? (
-                    <div className="mb-3 rounded-md border border-amber-200 bg-amber-50/60 p-2 text-xs leading-relaxed text-amber-900">
+                    <div className="mb-3 rounded-md border border-border bg-elevated/60 p-2 text-xs leading-relaxed">
                       <p className="mb-1 font-medium">
                         为什么这条线在热（政策 / 外部催化）
                         {hot.macro_src === 'evidence' ? (
-                          <span className="ml-2 text-[11px] font-normal text-amber-800/80">
+                          <span className="ml-2 text-[11px] font-normal text-muted-foreground">
                             AI 这次没生成，下面是抓到的标题事实
                           </span>
                         ) : null}
@@ -619,13 +834,13 @@ export const WorkbenchPage: React.FC = () => {
                       <div className="whitespace-pre-wrap">{hot.macro_note}</div>
                       {(hot.macro_evidence ?? []).length > 0 ? (
                         <details className="mt-1">
-                          <summary className="cursor-pointer text-[11px] text-amber-800/80">
+                          <summary className="cursor-pointer text-[11px] text-muted-foreground">
                             依据的新闻：{hot.macro_evidence_total ?? (hot.macro_evidence ?? []).length} 条（点开看）
                           </summary>
-                          <ul className="mt-1 space-y-0.5 text-[11px] text-amber-900/90">
+                          <ul className="mt-1 space-y-0.5 text-[11px] text-muted-foreground">
                             {(hot.macro_evidence ?? []).map((item) => (
                               <li key={`macro-${item.date}-${item.title}`} className="flex gap-1">
-                                <span className="shrink-0 rounded bg-amber-200/60 px-1">{item.kind ?? '其它'}</span>
+                                <span className="shrink-0 rounded bg-muted/60 px-1">{item.kind ?? '其它'}</span>
                                 <span className="shrink-0">{item.date}</span>
                                 <span>{item.title}</span>
                               </li>
@@ -639,17 +854,32 @@ export const WorkbenchPage: React.FC = () => {
                       这次没生成「政策 / 外部催化」说明：近几天没有抓到相关政策或产业新闻（重跑刷新热榜会重新尝试）
                     </p>
                   )}
-                  <div className="grid gap-3 lg:grid-cols-2">
+                  <div className="mt-3 space-y-3">
                     {[
-                      { title: '人气榜（存量注意力）', rows: rankRows, isUp: false },
-                      { title: '飙升榜（当天排名跃迁）', rows: upRows, isUp: true },
+                      {
+                        title: '人气榜（存量注意力）',
+                        hint: '东财 App 内「被看次数」排名，偏向已经热的票',
+                        rows: rankRows,
+                        isUp: false,
+                      },
+                      {
+                        title: '飙升榜（当天排名跃迁）',
+                        hint: '较昨日排名提升，偏向当天突然被搜的小票',
+                        rows: upRows,
+                        isUp: true,
+                      },
                     ].map((group) => (
-                      <div key={group.title}>
-                        <p className="mb-1 text-xs font-medium">{group.title}</p>
+                      <section key={group.title} className="rounded-md border border-border/60 p-2">
+                        <div className="mb-1 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                          <p className="text-xs font-medium">{group.title}</p>
+                          <span className="text-[11px] text-muted-foreground">
+                            {group.rows.length} 只 · {group.hint}
+                          </span>
+                        </div>
                         {group.rows.length === 0 ? (
                           <p className="text-xs text-muted-foreground">这一组今天为空</p>
                         ) : (
-                          <div className="max-h-[320px] overflow-y-auto">
+                          <div className="max-h-[340px] overflow-y-auto">
                             <table className="w-full text-left text-xs">
                               <thead className="text-muted-foreground">
                                 <tr>
@@ -676,11 +906,15 @@ export const WorkbenchPage: React.FC = () => {
                                       </Link>
                                     </td>
                                     <td>
-                                      {row.name}
-                                      {row.both ? (
-                                        <Badge variant="warning" className="ml-1">
-                                          两榜都在
-                                        </Badge>
+                                      <span className="inline-flex flex-wrap items-center gap-1">
+                                        <span>{row.name}</span>
+                                        {row.both ? <Badge variant="warning">两榜都在</Badge> : null}
+                                        {focusCodes.has(row.code) ? <Badge variant="info">⑥ 聚焦</Badge> : null}
+                                        {strongCodes.has(row.code) ? <Badge variant="success">⑧ 强势</Badge> : null}
+                                        {leaderCodes.has(row.code) ? <Badge variant="default">⑧ 领涨</Badge> : null}
+                                      </span>
+                                      {factLine(row) ? (
+                                        <div className="mt-0.5 text-[11px] text-muted-foreground">{factLine(row)}</div>
                                       ) : null}
                                       {row.why ? (
                                         <div
@@ -688,6 +922,12 @@ export const WorkbenchPage: React.FC = () => {
                                           title={[
                                             row.evidence?.limit_up,
                                             row.evidence?.broken,
+                                            row.evidence?.initiative != null
+                                              ? `封板主动性 ${row.evidence.initiative}`
+                                              : null,
+                                            row.evidence?.float_mv_yi != null
+                                              ? `流通市值 ${row.evidence.float_mv_yi} 亿`
+                                              : null,
                                             row.evidence?.ret5 != null
                                               ? `近5日 ${row.evidence.ret5}%`
                                               : null,
@@ -724,14 +964,14 @@ export const WorkbenchPage: React.FC = () => {
                             </table>
                           </div>
                         )}
-                      </div>
+                      </section>
                     ))}
                   </div>
                   <p className="mt-2 text-xs text-muted-foreground">
-                    口径：人气榜 = 东财 App 内「被看次数」排名，偏存量热点；飙升榜 = 较昨日排名提升，
-                    偏当天突然被搜的小票（常见北交所/科创板）；热度关键词是东财给个股绑定的概念标签 + 热度值，
-                    客观但不等于是涨因。名字下面的「为什么热」是用**今天可核对的事实**拼的：今日涨停（含涨幅）、
-                    近 5 日涨幅、龙虎榜净买、相关快讯标题、概念标签；悬停看完整证据。
+                    热度关键词是东财给个股绑定的概念标签 + 热度值，客观但不等于是涨因。名字后面的「⑥ 聚焦 / ⑧ 强势 /
+                    ⑧ 领涨」表示这只票同时出现在对应名单里；涨停股还会带出连板数、涨停统计、行业、换手与成交额。
+                    名字下面的「为什么热」是用 **今天可核对的事实** 拼的：今日涨停（含涨幅）、近 5 日涨幅、龙虎榜净买、
+                    相关快讯标题、概念标签；悬停看完整证据。东财涨停池不返回「涨停原因」，所以这里不给涨因结论。
                     顽主杯（淘股吧实盘赛）持仓明细需登录，本仓库不抓。
                   </p>
                 </>

@@ -38,6 +38,47 @@ def _cache_path(as_of: str) -> Path:
     return CACHE_DIR / f"hot_{as_of.replace('-', '')}.json"
 
 
+def resolve_quote_date(day: str, *, max_back: int = 10) -> str:
+    """把「热度快照日」对齐到它对应的行情交易日。
+
+    用户口径（2026-11-28，周六）：「行情要交易日，热板等新闻啥的，可以显示当天的」。
+    热榜本身（被看次数排名、热度关键词、快讯）周六也在变，所以快照允许按自然日存；
+    但涨幅、涨停/炸板、连板、换手、近 5 日涨幅这些是行情，周末没有交易，
+    必须回到上一交易日（例如 11-28 周六 → 11-27 周五）。
+
+    优先用离线交易日历（``src.core.trading_calendar``），拿不到时按工作日粗判，
+    两种都失败则原样返回（宁可不标也不伪造日期）。
+    """
+    text = str(day or "").strip()[:10]
+    if not text:
+        return ""
+    try:
+        from datetime import date as _date
+        from datetime import timedelta
+
+        from src.core.trading_calendar import get_trading_sessions
+
+        current = _date.fromisoformat(text)
+        for _ in range(max(1, max_back)):
+            if get_trading_sessions("cn", current, current):
+                return current.isoformat()
+            current -= timedelta(days=1)
+        return text
+    except Exception:  # noqa: BLE001 - 日历不可用只退化到「跳过周末」
+        try:
+            from datetime import date as _date
+            from datetime import timedelta
+
+            current = _date.fromisoformat(text)
+            for _ in range(max(1, max_back)):
+                if current.weekday() < 5:
+                    return current.isoformat()
+                current -= timedelta(days=1)
+        except ValueError:
+            return text
+        return text
+
+
 def _env_int(name: str, default: int, *, minimum: int = 1, maximum: int = 100) -> int:
     raw = os.getenv(name)
     if raw is None or not str(raw).strip():
@@ -50,8 +91,14 @@ def _env_int(name: str, default: int, *, minimum: int = 1, maximum: int = 100) -
 
 
 def normalize_code(value: Any) -> str:
-    """``SZ002242`` / ``002242`` / ``sz002242`` → ``002242``。"""
+    """``SZ002242`` / ``002242`` / ``sz002242`` / ``600410.SH`` → ``002242``/``600410``。
+
+    后面两种是 LLM 偶尔会吐出来的写法，不归一化就会导致逐只原因对不上代码，
+    整批退回证据原文（reason_status=ok 但 why_src 全是 evidence）。
+    """
     text = str(value or "").strip().upper()
+    if "." in text:
+        text = text.split(".", 1)[0]
     if len(text) > 6 and text[:2] in ("SZ", "SH", "BJ"):
         text = text[2:]
     return text.zfill(6) if text.isdigit() else text
@@ -231,6 +278,7 @@ def build_hot_board(
     return {
         "schema": SCHEMA,
         "as_of": as_of,
+        "quote_date": resolve_quote_date(as_of),
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "status": "ok" if (picked or up_list) else "limited",
         "failures": failures,
@@ -483,20 +531,62 @@ def _fmt_seal(row: Dict[str, Any]) -> str:
     return " · ".join(parts)
 
 
-def collect_evidence(rows: List[Dict[str, Any]], *, as_of: str) -> None:
+def _copy_pool_facts(evidence: Dict[str, Any], row: Dict[str, Any]) -> None:
+    """把复盘快照里已有、但之前没进热榜的字段补进 evidence。
+
+    全部是可核对事实（连板数 / 涨停统计 / 换手 / 成交额 / 流通市值 / 行业 /
+    主动性打分），不包含「涨停原因」：东财涨停池不返回该字段，
+    「入选理由」只是「60日新高 / 近期多次涨停」的枚举，不能当涨因。
+    """
+    boards = _num(row.get("boards") or row.get("consecutive_boards"))
+    if boards:
+        evidence["boards"] = int(boards)
+    stat = str(row.get("limit_stat") or "").strip()
+    if stat:
+        evidence["limit_stat"] = stat
+    industry = str(row.get("industry") or "").strip()
+    if industry:
+        evidence["industry"] = industry
+    turnover = _num(row.get("turnover"))
+    if turnover is not None:
+        evidence["turnover"] = round(turnover, 2)
+    amount = _num(row.get("amount"))
+    if amount:
+        evidence["amount_yi"] = round(amount / 1e8, 2)
+    float_mv = _num(row.get("float_mv"))
+    if float_mv:
+        evidence["float_mv_yi"] = round(float_mv / 1e8, 2)
+    # 复盘快照里 initiative 是 {score, reasons…}，全量索引里已拍平成数字
+    raw_score = row.get("initiative")
+    score = _num(raw_score.get("score")) if isinstance(raw_score, dict) else _num(raw_score)
+    if score is not None:
+        evidence["initiative"] = round(score, 1)
+
+
+def collect_evidence(
+    rows: List[Dict[str, Any]], *, as_of: str, quote_date: Optional[str] = None
+) -> None:
     """给每只票补客观证据（就地写 row['evidence'] 与 row['why_fallback']）。
 
     证据只来自本地已有产物：复盘快照（涨停/炸板）、快讯、龙虎榜、行情库。
     任何一项缺失都只是少一条证据，不影响其它。
+
+    日期口径（用户 2026-11-28）：``as_of`` 是热度/快讯的自然日（周六也有），
+    ``quote_date`` 是行情交易日（周六回落到周五）。涨停/炸板、近 5 日涨幅、
+    龙虎榜这些行情类证据必须用 ``quote_date``，否则会把周四的连板数贴到周六。
     """
-    review = _load_review_snapshot(as_of)
+    quote = str(quote_date or as_of or "")
+    review = _load_review_snapshot(quote)
     news_items = _load_news_items(as_of)
-    lhb_events = _load_lhb_events(as_of)
+    lhb_events = _load_lhb_events(quote)
     codes = [str(row.get("code")) for row in rows if row.get("code")]
-    rets = _load_ret5(as_of, codes)
+    rets = _load_ret5(quote, codes)
 
     limit_up = {str(row.get("code")): row for row in (review.get("limit_up") or []) if row.get("code")}
     broken = {str(row.get("code")): row for row in (review.get("broken") or []) if row.get("code")}
+    # 复盘快照只存前 40 只涨停（2026-11-27 实际涨停 417 只），热榜的票多数不在里面；
+    # pool_index 是同日全量的轻量索引，用它补连板/换手/行业，不足就维持原样。
+    pool_index = review.get("pool_index") or {}
 
     for row in rows:
         code = str(row.get("code") or "")
@@ -508,10 +598,21 @@ def collect_evidence(rows: List[Dict[str, Any]], *, as_of: str) -> None:
             detail = _fmt_seal(limit_up[code])
             evidence["limit_up"] = detail or "涨停"
             why.append(f"今天涨停（{detail}）" if detail else "今天涨停")
+            _copy_pool_facts(evidence, limit_up[code])
         elif code in broken:
             detail = _fmt_seal(broken[code])
             evidence["broken"] = detail or "炸板"
             why.append(f"今天炸板（{detail}）" if detail else "今天炸板")
+            _copy_pool_facts(evidence, broken[code])
+        elif str((pool_index.get(code) or {}).get("kind") or "") in ("limit_up", "broken"):
+            facts = pool_index[code]
+            detail = _fmt_seal(facts)
+            is_up = facts.get("kind") == "limit_up"
+            key = "limit_up" if is_up else "broken"
+            label = "涨停" if is_up else "炸板"
+            evidence[key] = detail or label
+            why.append(f"今天{label}（{detail}）" if detail else f"今天{label}")
+            _copy_pool_facts(evidence, facts)
         else:
             # 盘中复盘快照还没生成时，用榜单自带的涨幅反推「是不是涨停」，
             # 这是热榜最直接的「为什么被搜」——四川长虹那种就是涨停带起来的。
@@ -573,6 +674,13 @@ def build_reason_prompt(rows: List[Dict[str, Any]], *, limit: int = 12) -> str:
             "概念标签": (row.get("evidence") or {}).get("concepts") or [],
             "涨停/炸板": (row.get("evidence") or {}).get("limit_up")
             or (row.get("evidence") or {}).get("broken"),
+            "连板数": (row.get("evidence") or {}).get("boards"),
+            "涨停统计": (row.get("evidence") or {}).get("limit_stat"),
+            "行业": (row.get("evidence") or {}).get("industry"),
+            "换手率": (row.get("evidence") or {}).get("turnover"),
+            "成交额亿": (row.get("evidence") or {}).get("amount_yi"),
+            "流通市值亿": (row.get("evidence") or {}).get("float_mv_yi"),
+            "封板主动性": (row.get("evidence") or {}).get("initiative"),
             "近5日涨幅": (row.get("evidence") or {}).get("ret5"),
             "龙虎榜净买万元": (row.get("evidence") or {}).get("lhb_net_wan"),
             "龙虎榜上榜原因": (row.get("evidence") or {}).get("lhb_reason"),

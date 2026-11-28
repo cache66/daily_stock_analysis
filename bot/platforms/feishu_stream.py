@@ -432,11 +432,27 @@ class FeishuStreamHandler:
 
             self._log_incoming_message(bot_message)
 
+            self._remember_contact(bot_message)
+
             self._enqueue_message(bot_message)
 
         except Exception as e:
             self._logger.error(f"[Feishu Stream] 处理消息失败: {e}")
             self._logger.exception(e)
+
+    @staticmethod
+    def _remember_contact(bot_message: BotMessage) -> None:
+        """记录最近会话，供新闻快讯等进程主动推送（不需要额外配置 FEISHU_CHAT_ID）。"""
+        try:
+            from src.services.feishu_contact_store import record_contact
+
+            record_contact(
+                chat_id=bot_message.chat_id,
+                user_id=bot_message.user_id,
+                chat_type=str(getattr(bot_message.chat_type, "value", bot_message.chat_type)),
+            )
+        except Exception as exc:  # noqa: BLE001 - 记录失败不影响正常回复
+            logger.debug("[Feishu Stream] 记录会话失败: %s", exc)
 
     def _parse_event_message(self, event: 'P2ImMessageReceiveV1') -> Optional[BotMessage]:
         """

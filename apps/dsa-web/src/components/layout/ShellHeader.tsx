@@ -34,8 +34,10 @@ export const ShellHeader: React.FC<ShellHeaderProps> = ({
   const { t } = useUiLanguage();
   const current = TITLES[location.pathname];
 
+  // 吸顶栏不加 backdrop-blur：整页滚动时浏览器每帧都要重算头部下方的模糊区域，
+  // 长页面（工作台 8000px）会明显掉帧；改用不透明底色，视觉几乎无差别。
   return (
-    <header className="sticky top-0 z-30 border-b border-border/60 bg-background/84 backdrop-blur-xl">
+    <header className="sticky top-0 z-30 border-b border-border/60 bg-background">
       <div className="mx-auto flex h-16 w-full max-w-[1680px] items-center gap-3 px-4 sm:px-6 lg:px-8">
         <button
           type="button"

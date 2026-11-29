@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # §4-5 阈值敏感性重建（±20%），与 pit_rebuild_offense_window.sh 同窗同流程。
 #
-# 变体与口径（2026-09-26 跑数前写死，见 docs/个人策略文档/策略收敛与回测路线图.md §4）：
+# 变体与口径（2026-09-26 跑数前写死，见 docs/个人策略文档/日常/数据与验证统一约定.md §7）：
 #   hdh   : --new-high-window 80 -> 64 / 96                （基准 80，±20%）
 #   trend : --scan-prefilter-min-change-pct-60d 3.0 -> 2.4 / 3.6（基准 3.0，±20%）
 #

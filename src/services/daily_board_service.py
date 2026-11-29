@@ -9,7 +9,7 @@
 * ``data/run_logs/*.log`` 与 ``rebuild_stock_daily_qfq_failed_codes.txt``
   （既有编排的完成/失败证据）
 
-设计约束（见 docs/个人策略文档/个人投研工作台重构方案.md）：
+设计约束（见 docs/个人策略文档/实现/个人投研工作台重构方案.md）：
 
 1. 对象闸门：运行摘要（``TL_SUMMARY`` / ``is_run_summary``）不得当证券。
 2. 零人工输入：所有内容从上述产物推出，无手填项。

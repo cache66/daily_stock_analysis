@@ -33,7 +33,7 @@ PROFILE = PROJECT_ROOT / "config" / "local_strategy_profile.json"
 
 SIDE_LINES = [
     ("吃股息（防守线）", "scripts/select_dividend_income_candidates.py", "合格池年化 +9.7%（含息）；暂停迭代"),
-    ("基金定投候选池", "docs/个人策略文档/基金定投候选与体检流程.md", "49 只季度候选；单只体检清单"),
+    ("基金定投候选池", "docs/个人策略文档/研究/基金定投候选与体检流程.md", "49 只季度候选；单只体检清单"),
     ("screening 引擎", "scripts/collect_screening_snapshots.py", "动量质量/缩量回踩/双低；前向积累中"),
     ("低位业绩观察线", "scripts/scan_earnings_lowbase_watch.py", "10,842 事件回测：B 态唯一正期望买入态"),
     ("次新观察清单", "scripts/scan_sub_new_watchlist.py", "候选扫描，不落库"),

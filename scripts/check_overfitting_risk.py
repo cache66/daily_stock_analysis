@@ -2,7 +2,7 @@
 """防过拟合旁证（Deflated Sharpe / PBO-CSCV）——路线图 Phase 2 候选 F2 的参考指标工具。
 
 定位（先写死）：
-- 只产出“参考指标”，补充《策略收敛与回测路线图》§4 判定的证据面；**不改变任何既有判定标准**；
+- 只产出“参考指标”，补充《数据与验证统一约定》§7 历史实验判定的证据面；**不改变任何既有判定标准**；
 - 方法参考 Bailey & López de Prado (2014) "The Deflated Sharpe Ratio" 与
   Bailey / Borwein / López de Prado / Zhu (2015) "The Probability of Backtest Overfitting"（CSCV）。
 

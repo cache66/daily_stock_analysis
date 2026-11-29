@@ -761,3 +761,22 @@
   （那边 lane → 质检档 → 质量分），本卡沿用同一顺序截前 8 只，未单独重排。
 - 回滚：删 `sections.strategy_picks` 一行 + 前端卡片与类型即可；`HOME_CACHE_SCHEMA` 需保留 7
   （或回退到 6 并删缓存 `data/cache/workbench/home_*.json`）。
+
+## 2026-11-29 恢复被误删的研究文档（INDEX 断链修复）
+
+- 改了什么：从 `2171a876^` 恢复 4 篇正文——`quant-research-architecture.md`（99 行）、
+  `external-capability-map-for-local-strategies.md`（777 行）、
+  `external-capability-integration-decision.md`（476 行）到
+  `docs/个人策略文档/研究/开源研读/`，`implementation-roadmap.md`（49 行）到
+  `docs/个人策略文档/实现/`；按新层级改写恢复文档内的相对链接（12 处 + 4 处），
+  2 处指向更早已删除文档的链接改成纯文字说明；`docs/INDEX.md` 5 条链接改到真实路径。
+- 为什么：`docs/INDEX.md` 新增的 5 条链接全部指向不存在的路径。追因发现
+  `f2aa3f1a` 把 3 篇并入 40 行的《开源研读摘记》时只保留了摘要、**正文被丢弃**
+  （777+476+99 行），`implementation-roadmap.md` 在 `2171a876` 被直接删除。
+  这属于文档整理时的过度删除，不是「已并入归属方」。
+- 验证：4 篇恢复后本地链接逐个解析，断链 0；`docs/architecture/` 保持只含 `api_spec.json`。
+- 未验证：`docs/个人策略文档/` 下仍有 50 处断链（目录/修改记录的旧相对路径），
+  本次未处理；《策略收敛与回测路线图》《工作台实施规划-20261110》两篇历史文档未恢复。
+- 风险：恢复的 3 篇研究文档合计约 1,350 行，会重新增加文档体量；
+  它们的内容与《开源研读摘记》摘要存在口径重叠，后续若要再精简，应先确认正文要点已转移。
+- 回滚：删除这 4 个恢复文件并把 `docs/INDEX.md` 的 5 条链接还原即可；无代码影响。

@@ -24,7 +24,13 @@ from data_provider.fundamental_adapter import (
     AkshareFundamentalAdapter,
     _build_dividend_payload,
     _extract_latest_row,
+    _extract_shareholder_count_summary,
+    _extract_top10_summary,
+    _latest_disclosed_report_period,
+    _latest_institution_quarter,
+    _market_prefixed_symbol,
     _parse_dividend_plan_to_per_share,
+    _pick_by_keywords_priority,
 )
 
 
@@ -34,6 +40,74 @@ class TestFundamentalAdapter(unittest.TestCase):
         self.assertAlmostEqual(_parse_dividend_plan_to_per_share("每10股派发2.5元"), 0.25, places=6)
         self.assertAlmostEqual(_parse_dividend_plan_to_per_share("每股派0.8元"), 0.8, places=6)
         self.assertIsNone(_parse_dividend_plan_to_per_share("仅送股，不现金分红"))
+
+    def test_latest_disclosed_report_period_follows_disclosure_calendar(self) -> None:
+        from datetime import date
+
+        self.assertEqual(_latest_disclosed_report_period(date(2026, 11, 29)), date(2026, 9, 30))
+        # 三季报 10-31 截止 + 10 天缓冲，11-05 时还没完全披露，回退到中报
+        self.assertEqual(_latest_disclosed_report_period(date(2026, 11, 5)), date(2026, 6, 30))
+        # 年报 4-30 截止，4-20 时还拿不到年报
+        self.assertEqual(_latest_disclosed_report_period(date(2026, 4, 20)), date(2025, 9, 30))
+        # 一季报当年 4-30 截止，6-15 时年报与一季报都已披露，取更新的一季报
+        self.assertEqual(_latest_disclosed_report_period(date(2026, 6, 15)), date(2026, 3, 31))
+        self.assertEqual(_latest_institution_quarter(date(2026, 11, 29)), "20263")
+
+    def test_market_prefixed_symbol_adds_exchange_prefix(self) -> None:
+        self.assertEqual(_market_prefixed_symbol("600519"), "sh600519")
+        self.assertEqual(_market_prefixed_symbol("600519.SH"), "sh600519")
+        self.assertEqual(_market_prefixed_symbol("000001"), "sz000001")
+        self.assertEqual(_market_prefixed_symbol("300750"), "sz300750")
+        self.assertEqual(_market_prefixed_symbol("688981"), "sh688981")
+        self.assertEqual(_market_prefixed_symbol("920067"), "bj920067")
+
+    def test_pick_by_keywords_priority_ignores_column_order(self) -> None:
+        row = pd.Series({"机构数": 12, "机构数变化": 3, "持股比例": 1.5, "持股比例增幅": 0.2})
+        self.assertEqual(_pick_by_keywords_priority(row, ["持股比例增幅", "机构数变化"]), 0.2)
+        self.assertEqual(_pick_by_keywords_priority(row, ["机构数"]), 12)
+        self.assertEqual(_pick_by_keywords_priority(row, ["持股比例"]), 1.5)
+
+    def test_extract_top10_summary_aggregates_by_shares(self) -> None:
+        df = pd.DataFrame(
+            {
+                "名次": [1, 2, 3],
+                "股东名称": ["甲", "乙", "丙"],
+                "股份类型": ["流通A股", "流通A股", "流通A股"],
+                "持股数": [1000.0, 500.0, 300.0],
+                "占总股本持股比例": [10.0, 5.0, 3.0],
+                "增减": ["不变", "200", "-50"],
+                "变动比率": [None, 66.67, -14.29],
+            }
+        )
+        summary = _extract_top10_summary(df)
+        self.assertEqual(summary["top10_holder_count"], 3)
+        self.assertAlmostEqual(summary["top10_ratio_total"], 18.0, places=6)
+        self.assertAlmostEqual(summary["top10_change_shares"], 150.0, places=6)
+        # 期初合计 = 1000（不变）+ (500-200) + (300+50) = 1650
+        self.assertAlmostEqual(summary["top10_change_ratio"], 150 / 1650 * 100, places=2)
+        self.assertEqual(summary["top10_holder_change"], summary["top10_change_ratio"])
+        self.assertEqual(summary["top10_increase_count"], 1)
+        self.assertEqual(summary["top10_decrease_count"], 1)
+
+    def test_extract_top10_summary_returns_empty_without_shares_column(self) -> None:
+        self.assertEqual(_extract_top10_summary(pd.DataFrame({"名称": ["甲"]})), {})
+        self.assertEqual(_extract_top10_summary(pd.DataFrame()), {})
+
+    def test_extract_shareholder_count_summary_takes_latest_period(self) -> None:
+        df = pd.DataFrame(
+            {
+                "股东户数统计截止日": ["2026-03-31", "2026-09-30"],
+                "股东户数-本次": [12000, 9000],
+                "股东户数-上次": [13000, 12000],
+                "股东户数-增减比例": [-7.69, -25.0],
+                "股东户数公告日期": ["2026-04-20", "2026-10-25"],
+            }
+        )
+        summary = _extract_shareholder_count_summary(df)
+        self.assertEqual(summary["shareholder_count"], 9000)
+        self.assertEqual(summary["shareholder_count_change_pct"], -25.0)
+        self.assertEqual(summary["shareholder_count_announce_date"], "2026-10-25")
+        self.assertEqual(summary["shareholder_count_as_of"], "2026-09-30")
 
     def test_extract_latest_row_returns_none_when_code_mismatch(self) -> None:
         df = pd.DataFrame(

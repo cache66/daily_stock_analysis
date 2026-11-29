@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from threading import BoundedSemaphore, RLock, Thread
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -127,6 +127,65 @@ def _normalize_code(raw: Any) -> str:
     return s
 
 
+def _market_prefixed_symbol(raw: Any) -> str:
+    """`600519` → `sh600519`。东财股东/持仓接口的 symbol 必须带交易所前缀，裸代码会 KeyError。"""
+    code = _normalize_code(raw)
+    if not code:
+        return ""
+    if code.startswith(("60", "68", "90")):
+        return f"sh{code}"
+    if code.startswith(("00", "30", "20")):
+        return f"sz{code}"
+    if code.startswith(("4", "8", "92")):
+        return f"bj{code}"
+    return code
+
+
+# A 股定期报告披露截止日：(报告期, 披露截止月, 披露截止日)；年报在次年 4-30 前披露。
+_REPORT_PERIOD_DEADLINES: Tuple[Tuple[Tuple[int, int], int, int], ...] = (
+    ((3, 31), 4, 30),
+    ((6, 30), 8, 31),
+    ((9, 30), 10, 31),
+    ((12, 31), 4, 30),
+)
+_DISCLOSURE_BUFFER_DAYS = 10
+
+
+def _latest_disclosed_report_period(today: Optional[date] = None) -> date:
+    """最近一个已过披露截止日（含缓冲）的定期报告期末。
+
+    akshare 的十大股东 / 机构持仓接口都要求显式报告期，且默认值钉死在 2020/2021 年；
+    不显式传就一直拿到过期数据，所以这里按披露日历推一个当期报告期。
+    """
+    current = today or date.today()
+    deadline = current - timedelta(days=_DISCLOSURE_BUFFER_DAYS)
+    best: Optional[date] = None
+    for year in (deadline.year, deadline.year - 1, deadline.year - 2):
+        for period_end, due_month, due_day in _REPORT_PERIOD_DEADLINES:
+            # 只有年报（12-31）顺延到次年 4-30，一季报仍是当年 4-30
+            due_year = year + 1 if period_end == (12, 31) else year
+            try:
+                due = date(due_year, due_month, due_day)
+            except ValueError:  # 闰年以外的非法组合理论上不会出现，保守跳过
+                continue
+            if due > deadline:
+                continue
+            candidate = date(year, *period_end)
+            if best is None or candidate > best:
+                best = candidate
+    return best or date(deadline.year - 1, 12, 31)
+
+
+def _latest_report_period_compact(today: Optional[date] = None) -> str:
+    return _latest_disclosed_report_period(today).strftime("%Y%m%d")
+
+
+def _latest_institution_quarter(today: Optional[date] = None) -> str:
+    """机构持仓接口的报告期编码：`20263` = 2026 年三季度。"""
+    period = _latest_disclosed_report_period(today)
+    return f"{period.year}{period.month // 3}"
+
+
 def _pick_by_keywords(row: pd.Series, keywords: List[str]) -> Optional[Any]:
     """
     Return first non-empty row value whose column name contains any keyword.
@@ -134,6 +193,22 @@ def _pick_by_keywords(row: pd.Series, keywords: List[str]) -> Optional[Any]:
     for col in row.index:
         col_s = str(col)
         if any(k in col_s for k in keywords):
+            val = row.get(col)
+            if val is not None and str(val).strip() not in ("", "-", "nan", "None"):
+                return val
+    return None
+
+
+def _pick_by_keywords_priority(row: pd.Series, keywords: List[str]) -> Optional[Any]:
+    """按关键词优先级取值：命中的第一个关键词说了算，不受列顺序影响。
+
+    `_pick_by_keywords` 是「按列顺序」，列名互为子串时会取错（例如 `机构数` 与
+    `机构数变化`），这里补一个按语义优先级的版本。
+    """
+    for keyword in keywords:
+        for col in row.index:
+            if keyword not in str(col):
+                continue
             val = row.get(col)
             if val is not None and str(val).strip() not in ("", "-", "nan", "None"):
                 return val
@@ -439,6 +514,100 @@ def _extract_latest_row(df: pd.DataFrame, stock_code: str) -> Optional[pd.Series
     if work_df.empty:
         return None
     return work_df.iloc[0]
+
+
+def _parse_share_delta(value: Any) -> Optional[float]:
+    """十大股东「增减」列：`不变` → 0，数字 → 股数增减，`新进`/其他文本 → None。"""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return None if pd.isna(value) else float(value)
+    text = str(value).strip().replace(",", "")
+    if not text or text in ("-", "nan", "None"):
+        return None
+    if text == "不变":
+        return 0.0
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _extract_top10_summary(df: pd.DataFrame) -> Dict[str, Any]:
+    """前十大股东汇总：合计占比 + 合计增减股数/比例。
+
+    接口一行一个股东，直接取第一行会变成「最大股东自己的变化」，所以按股数汇总。
+    合计变动比例 = 合计增减股数 / 这些股东的期初合计持股（持股数 - 增减）。
+    """
+    if df is None or df.empty:
+        return {}
+    ratio_col = next((c for c in df.columns if "占总股本持股比例" in str(c)), None)
+    shares_col = next((c for c in df.columns if str(c).strip() == "持股数"), None)
+    delta_col = next((c for c in df.columns if str(c).strip() == "增减"), None)
+    if shares_col is None:
+        return {}
+
+    total_ratio = None
+    if ratio_col:
+        ratios = pd.to_numeric(df[ratio_col], errors="coerce").dropna()
+        if not ratios.empty:
+            total_ratio = float(ratios.sum())
+
+    summary: Dict[str, Any] = {"top10_holder_count": int(len(df))}
+    if total_ratio is not None:
+        summary["top10_ratio_total"] = round(total_ratio, 2)
+
+    if delta_col is None:
+        return summary
+    deltas = df[delta_col].map(_parse_share_delta)
+    paired = [
+        (delta, _safe_float(shares))
+        for delta, shares in zip(deltas, df[shares_col])
+        if delta is not None and _safe_float(shares) is not None
+    ]
+    if not paired:
+        return summary
+    net = sum(delta for delta, _ in paired)
+    base = sum(shares - delta for delta, shares in paired)
+    summary["top10_change_shares"] = round(net, 0)
+    if base > 0:
+        summary["top10_change_ratio"] = round(net / base * 100, 2)
+        summary["top10_holder_change"] = summary["top10_change_ratio"]
+    summary["top10_increase_count"] = sum(1 for delta, _ in paired if delta > 0)
+    summary["top10_decrease_count"] = sum(1 for delta, _ in paired if delta < 0)
+    return summary
+
+
+def _extract_shareholder_count_summary(df: pd.DataFrame) -> Dict[str, Any]:
+    """股东户数明细：取最近一期户数与环比。"""
+    if df is None or df.empty:
+        return {}
+    as_of_col = next((c for c in df.columns if "统计截止日" in str(c)), None)
+    current_col = next((c for c in df.columns if str(c).startswith("股东户数-本次")), None)
+    if current_col is None:
+        return {}
+    work = df.copy()
+    if as_of_col:
+        work["_as_of"] = pd.to_datetime(work[as_of_col], errors="coerce")
+        work = work.sort_values("_as_of", ascending=False)
+    row = work.iloc[0]
+    summary: Dict[str, Any] = {}
+    count = _safe_float(row.get(current_col))
+    if count is None:
+        return summary
+    summary["shareholder_count"] = int(count)
+    change_pct = _safe_float(row.get("股东户数-增减比例"))
+    if change_pct is not None:
+        summary["shareholder_count_change_pct"] = change_pct
+    announce_col = next((c for c in work.columns if "股东户数公告日期" in str(c)), None)
+    announce = _normalize_report_date(row.get(announce_col)) if announce_col else None
+    if announce:
+        summary["shareholder_count_announce_date"] = announce
+    if as_of_col:
+        as_of = _normalize_report_date(row.get(as_of_col))
+        if as_of:
+            summary["shareholder_count_as_of"] = as_of
+    return summary
 
 
 class AkshareFundamentalAdapter:
@@ -895,7 +1064,7 @@ class AkshareFundamentalAdapter:
         if "dividend" in enabled_block_set:
             dividend_df, dividend_source, dividend_errors = self._call_df_candidates([
                 ("stock_fhps_detail_em", {"symbol": stock_code}),
-                ("stock_history_dividend_detail", {"symbol": stock_code, "indicator": "鍒嗙孩", "date": ""}),
+                ("stock_history_dividend_detail", {"symbol": stock_code, "indicator": "分红", "date": ""}),
                 ("stock_dividend_cninfo", {"symbol": stock_code}),
             ])
             result["errors"].extend(dividend_errors)
@@ -908,30 +1077,47 @@ class AkshareFundamentalAdapter:
         # Institution / top shareholders
         if "institution" in enabled_block_set:
             inst_df, inst_source, inst_errors = self._call_df_candidates([
-                ("stock_institute_hold", {}),
+                ("stock_institute_hold", {"symbol": _latest_institution_quarter()}),
                 ("stock_institute_recommend", {}),
             ])
             result["errors"].extend(inst_errors)
             if inst_df is not None:
                 row = _extract_latest_row(inst_df, stock_code)
                 if row is not None:
-                    inst_change = _safe_float(_pick_by_keywords(row, ["澧炲噺", "鍙樺寲", "鍙樺姩", "鎸佽偂鍙樺寲"]))
-                    result["institution"]["institution_holding_change"] = inst_change
+                    inst_change = _safe_float(
+                        _pick_by_keywords_priority(row, ["持股比例增幅", "机构数变化", "占流通股比例增幅"])
+                    )
+                    if inst_change is not None:
+                        result["institution"]["institution_holding_change"] = inst_change
+                    inst_count = _safe_float(_pick_by_keywords_priority(row, ["机构数"]))
+                    if inst_count is not None:
+                        result["institution"]["institution_count"] = inst_count
+                    inst_ratio = _safe_float(_pick_by_keywords_priority(row, ["持股比例"]))
+                    if inst_ratio is not None:
+                        result["institution"]["institution_holding_ratio"] = inst_ratio
                     result["source_chain"].append(f"institution:{inst_source}")
 
         if "top10" in enabled_block_set:
+            top10_period = _latest_report_period_compact()
+            disclosed_report = _safe_str((result["earnings"].get("financial_report") or {}).get("report_date"))
+            if len(disclosed_report) == 10 and disclosed_report[4] == "-":
+                top10_period = disclosed_report.replace("-", "")
             top10_df, top10_source, top10_errors = self._call_df_candidates([
-                ("stock_gdfx_top_10_em", {"symbol": stock_code}),
-                ("stock_gdfx_top_10_em", {}),
-                ("stock_zh_a_gdhs_detail_em", {"symbol": stock_code}),
-                ("stock_zh_a_gdhs_detail_em", {}),
+                ("stock_gdfx_top_10_em", {"symbol": _market_prefixed_symbol(stock_code), "date": top10_period}),
+                ("stock_zh_a_gdhs_detail_em", {"symbol": _normalize_code(stock_code)}),
             ])
             result["errors"].extend(top10_errors)
-            if top10_df is not None:
-                row = _extract_latest_row(top10_df, stock_code)
-                if row is not None:
-                    holder_change = _safe_float(_pick_by_keywords(row, ["澧炲噺", "鍙樺寲", "鎸佽偂鍙樺寲", "鍙樺姩"]))
-                    result["institution"]["top10_holder_change"] = holder_change
+            if top10_df is not None and not top10_df.empty:
+                if top10_source == "stock_zh_a_gdhs_detail_em":
+                    top10_summary = _extract_shareholder_count_summary(top10_df)
+                else:
+                    top10_summary = _extract_top10_summary(top10_df)
+                    if top10_summary:
+                        top10_summary["top10_report_date"] = (
+                            f"{top10_period[:4]}-{top10_period[4:6]}-{top10_period[6:]}"
+                        )
+                if top10_summary:
+                    result["institution"].update(top10_summary)
                     result["source_chain"].append(f"top10:{top10_source}")
 
         has_content = bool(result["growth"] or result["earnings"] or result["institution"])

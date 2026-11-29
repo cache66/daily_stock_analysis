@@ -821,6 +821,37 @@ export type WorkbenchResearchObserve = {
   };
 };
 
+/** 策略矩阵精选：每晚 matrix_daily 算出的「今天哪些票命中策略」 */
+export type WorkbenchStrategyPicks = {
+  status: string;
+  reason?: string;
+  /** 矩阵产物日期；可能与复盘日不同（当天没跑就用最近一份） */
+  as_of?: string | null;
+  stale?: boolean;
+  total: number;
+  market_regime?: string | null;
+  /** lane 分组计数：图形优先 / 吸筹观察 / 趋势补充 */
+  lane_summary?: Record<string, number>;
+  /** 各策略命中数，含 0（业绩空窗期时业绩为 0，说明「没公告」不是「没跑」） */
+  by_strategy?: Array<{ id: string; label: string; count: number }>;
+  /** 质检档与高频风险：按命中的全部票统计，不只前 N 只 */
+  quality_summary?: {
+    bands?: Record<string, number>;
+    top_flags?: Array<{ flag: string; count: number }>;
+  };
+  rows?: Array<{
+    code: string;
+    name?: string | null;
+    priority_score?: number | null;
+    quality_label?: string | null;
+    lane?: string | null;
+    strategies?: string[];
+    summary?: string;
+    risks?: string[];
+  }>;
+  note?: string;
+};
+
 export type WorkbenchHome = {
   as_of: string;
   /** 复盘（涨停/炸板）所用交易日；日线未同步完时与 as_of 不同 */
@@ -835,6 +866,8 @@ export type WorkbenchHome = {
     market_review: WorkbenchMarketReview;
     /** 今日热榜：东财人气榜 + 飙升榜 + 热度关键词 + AI 归纳（只读快照） */
     hot_board?: WorkbenchHotBoard;
+    /** 策略矩阵精选：业绩强势 / 百日新高 / 趋势龙头（只读矩阵产物，明细在个人策略页） */
+    strategy_picks?: WorkbenchStrategyPicks;
     /** ⑧ 强势票：近 5 日涨得最好的票（本地行情库计算，价格事实） */
     strong_watch?: WorkbenchStrongWatch;
     /** 今日聚焦池：注意力 × 资金 × 结构三线交集，只出 10~15 只 */

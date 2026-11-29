@@ -32,6 +32,8 @@ METHODS_DIR = PROJECT_ROOT / "data" / "strategy_review" / "methods"
 OBSERVE_DIR = PROJECT_ROOT / "data" / "strategy_review" / "observe"
 TRIGGERS_DIR = PROJECT_ROOT / "data" / "cache" / "triggers"
 RECEIPTS_DIR = PROJECT_ROOT / "data" / "cache" / "workbench" / "receipts"
+# 策略矩阵（业绩强势 / 百日新高 / 趋势龙头）的每日产物：只读，不跑扫描
+MATRIX_RUNS_DIR = PROJECT_ROOT / "data" / "manual_runs" / "personal_strategy_matrix"
 # §5.1 覆盖：这些步骤每轮都该有回执（缺了要显式说缺）
 EXPECTED_STEPS = (
     "cache_sync",
@@ -52,7 +54,8 @@ HOME_MEMO_TTL = 300  # 进程内缓存秒数：同一 as_of 的首页在 5 分�
 HOME_DISK_TTL = 1800  # 磁盘缓存秒数：重启后仍能直接命中上次结果
 # 首页载荷结构或内嵌文案变了就 bump：老缓存结构不同（例如炸板跟踪从 sections 里拆走）
 # 或内嵌说明文字已改写（例如转折灯 baseline），必须重算，不能直接返回旧文本
-HOME_CACHE_SCHEMA = 6
+# 7：新增 sections.strategy_picks（策略矩阵精选）
+HOME_CACHE_SCHEMA = 7
 _HOME_MEMO: Dict[str, Any] = {}
 
 
@@ -868,6 +871,7 @@ def _build_home(date_str: Optional[str] = None, *, refresh: bool = False) -> Dic
         "sections": {
             "market_review": review,
             "hot_board": hot_board_payload,
+            "strategy_picks": _strategy_picks(review_date),
             "strong_watch": _strong_watch(review_date),
             "focus_pool": _focus_pool(review_date),
             "broken_followup_brief": _broken_followup_brief(review_date),
@@ -1573,6 +1577,117 @@ def _hot_board_summary(payload: Dict[str, Any]) -> str:
     except Exception as exc:  # noqa: BLE001 - AI 失败保留数据快照
         logger.warning("热榜 AI 归纳失败: %s", exc)
         return ""
+
+
+def _matrix_snapshot(as_of: str) -> Optional[str]:
+    """策略矩阵产物日期：取不晚于 as_of 的最近一份（历史页面绝不读未来）。"""
+    if not MATRIX_RUNS_DIR.is_dir():
+        return None
+    as_of_key = as_of.replace("-", "")
+    candidates: List[str] = []
+    for path in MATRIX_RUNS_DIR.glob("*/review/fast_review_stock_overview.csv"):
+        day = path.parent.parent.name
+        date_key = day.replace("-", "")
+        if len(date_key) == 8 and date_key.isdigit() and date_key <= as_of_key:
+            candidates.append(day)
+    return max(candidates) if candidates else None
+
+
+def _strategy_picks(as_of: str, limit: int = 8) -> Dict[str, Any]:
+    """今日策略精选：只读策略矩阵产物（业绩强势 / 百日新高 / 趋势龙头），不跑扫描。
+
+    矩阵每晚由 ``scripts/run_personal_strategy_matrix.py`` 生成。这里只摘「今天算出来哪些票 + 命中哪几条策略」，
+    详细卡片（业绩分、图形证据、风险项、lane 分组）仍在 ``/personal-strategies`` 页，避免两处各算一套。
+    """
+    snapshot = _matrix_snapshot(as_of)
+    if not snapshot:
+        return {
+            "status": "pending",
+            "reason": (
+                "还没有策略矩阵产物（每晚 19:05 的 matrix_daily 会生成；"
+                "也可手动跑 scripts/run_personal_strategy_matrix.py）"
+            ),
+            "as_of": None,
+            "stale": False,
+            "total": 0,
+            "by_strategy": [],
+            "rows": [],
+        }
+    try:
+        from src.services.personal_strategy_matrix_service import PersonalStrategyMatrixService
+
+        data = PersonalStrategyMatrixService().get_matrix(snapshot_date=snapshot)
+    except Exception as exc:  # noqa: BLE001 - 矩阵产物损坏不阻断首页
+        return {
+            "status": "error",
+            "reason": f"矩阵产物读取失败：{str(exc)[:120]}",
+            "as_of": snapshot,
+            "stale": False,
+            "total": 0,
+            "by_strategy": [],
+            "rows": [],
+        }
+
+    catalog = {str(item.get("id")): item for item in data.get("strategies") or []}
+
+    def _label(strategy_id: str) -> str:
+        entry = catalog.get(str(strategy_id)) or {}
+        return str(entry.get("short_name") or entry.get("name") or strategy_id)
+
+    by_strategy = [
+        {"id": strategy_id, "label": _label(strategy_id), "count": int(count or 0)}
+        for strategy_id, count in (data.get("strategy_summary") or {}).items()
+        # 0 命中的策略不占版面，但业绩要留着——「业绩 0」本身是「今天没有新公告」的信息
+        if int(count or 0) > 0 or strategy_id == "earnings_surprise"
+    ]
+    by_strategy.sort(key=lambda item: -item["count"])
+
+    flags: Dict[str, int] = {}
+    bands: Dict[str, int] = {}
+    rows = []
+    for index, item in enumerate(data.get("items") or []):
+        quality_flags = [str(flag) for flag in (item.get("quality_flags") or [])]
+        # 质检档与风险按命中的全部票统计：只统计前 N 只会让「全部偏弱」这类整体结论失真
+        for flag in quality_flags:
+            flags[flag] = flags.get(flag, 0) + 1
+        band_label = str(item.get("quality_label") or "").strip()
+        if band_label:
+            bands[band_label] = bands.get(band_label, 0) + 1
+        if index >= limit:
+            continue
+        lane = item.get("view_lane_label") or item.get("stock_review_lane_label")
+        summary = str(item.get("display_reason_summary") or item.get("chart_evidence_summary") or "")
+        rows.append(
+            {
+                "code": item.get("code"),
+                "name": item.get("name"),
+                "priority_score": item.get("priority_score"),
+                "quality_label": band_label or None,
+                "lane": lane,
+                "strategies": [_label(code) for code in (item.get("matched_strategy_ids") or [])],
+                "summary": summary[:120],
+                "risks": quality_flags[:2],
+            }
+        )
+
+    return {
+        "status": "ok",
+        "as_of": str(data.get("snapshot_date") or snapshot),
+        "stale": str(data.get("snapshot_date") or snapshot) != as_of,
+        "total": int(data.get("total") or 0),
+        "market_regime": data.get("market_regime"),
+        "lane_summary": data.get("lane_summary") or {},
+        "by_strategy": by_strategy,
+        "quality_summary": {
+            "bands": bands,
+            "top_flags": [
+                {"flag": flag, "count": count}
+                for flag, count in sorted(flags.items(), key=lambda item: -item[1])[:3]
+            ],
+        },
+        "rows": rows,
+        "note": "全部票的质检档与风险见上；业绩 0 只表示今天没有新公告，完整卡片在个人策略页",
+    }
 
 
 def _longterm_changes(as_of: str, limit: int = 20) -> Dict[str, Any]:

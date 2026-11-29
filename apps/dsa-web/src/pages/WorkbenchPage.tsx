@@ -1009,6 +1009,104 @@ export const WorkbenchPage: React.FC = () => {
 
           <Card
             title={
+              data.sections.strategy_picks?.status === 'ok'
+                ? `策略精选：今天算出来 ${data.sections.strategy_picks.total} 只（业绩强势 / 百日新高 / 趋势龙头）`
+                : '策略精选（业绩强势 / 百日新高 / 趋势龙头）'
+            }
+          >
+            {(() => {
+              const picks = data.sections.strategy_picks;
+              if (!picks || picks.status !== 'ok') {
+                return (
+                  <p className="text-sm text-muted-foreground">
+                    {picks?.reason ?? '策略矩阵产物还没生成'}
+                  </p>
+                );
+              }
+              const rows = picks.rows ?? [];
+              const strategyLine = (picks.by_strategy ?? [])
+                .map((item) => (item.count > 0 ? `${item.label} ${item.count}` : `${item.label} 0（空窗期）`))
+                .join(' · ');
+              const laneLine = Object.entries(picks.lane_summary ?? {})
+                .map(([label, count]) => `${label} ${count}`)
+                .join(' · ');
+              const bandLine = Object.entries(picks.quality_summary?.bands ?? {})
+                .map(([label, count]) => `${label} ${count}`)
+                .join(' · ');
+              const flagLine = (picks.quality_summary?.top_flags ?? [])
+                .map((item) => `${item.flag} ${item.count}`)
+                .join(' / ');
+              return (
+                <>
+                  <p className="text-xs text-muted-foreground">
+                    {strategyLine || '策略命中为空'}
+                    {laneLine ? ` · 分组：${laneLine}` : ''}
+                    {picks.market_regime ? ` · 市场状态 ${picks.market_regime}` : ''}
+                    {picks.as_of && picks.stale ? ` · 产物为 ${picks.as_of}` : ''}
+                  </p>
+                  {bandLine ? (
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      质检：{bandLine}
+                      {flagLine ? ` · 高频风险：${flagLine}` : ''}
+                    </p>
+                  ) : null}
+                  {rows.length === 0 ? (
+                    <p className="mt-2 text-sm text-muted-foreground">
+                      今天矩阵没有产出候选（业绩空窗期 + 图形没命中）。
+                    </p>
+                  ) : (
+                    <table className="mt-2 w-full text-left text-xs">
+                      <thead>
+                        <tr className="text-muted-foreground">
+                          <th className="py-1">代码</th>
+                          <th>命中策略</th>
+                          <th>位置</th>
+                          <th>质检</th>
+                          <th className="text-right">趋势分</th>
+                          <th>风险</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {rows.map((row) => (
+                          <tr key={`pick-${row.code}`} className="border-t border-border/50">
+                            <td className="py-1">
+                              <Link
+                                className="text-primary hover:underline"
+                                to={`/workbench/stock/${row.code}?as_of=${data.as_of}`}
+                              >
+                                {row.code}
+                              </Link>
+                              {row.name ? <span className="ml-1">{row.name}</span> : null}
+                            </td>
+                            <td>{(row.strategies ?? []).join(' / ') || '—'}</td>
+                            <td className="text-muted-foreground">{row.lane ?? '—'}</td>
+                            <td className="text-muted-foreground">{row.quality_label ?? '—'}</td>
+                            <td className="text-right font-medium">
+                              {row.priority_score == null ? '—' : row.priority_score.toFixed(0)}
+                            </td>
+                            <td className="text-muted-foreground" title={row.summary ?? ''}>
+                              {(row.risks ?? []).join(' / ') || '—'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                  <p className="mt-2 text-xs text-muted-foreground">{picks.note ?? ''}</p>
+                  <Link
+                    className="mt-2 inline-flex items-center gap-1 rounded-md border border-input px-3 py-1 text-sm text-primary hover:bg-accent"
+                    to="/personal-strategies"
+                  >
+                    打开策略矩阵看完整卡片（业绩分 / 图形证据 / 分组）
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </Link>
+                </>
+              );
+            })()}
+          </Card>
+
+          <Card
+            title={
               data.sections.stock_news?.status === 'ok'
                 ? `个股快讯（值得看 ${data.sections.stock_news.items?.length ?? 0} 条 / 命中我的票 ${data.sections.stock_news.matched ?? 0} 条）`
                 : '个股快讯（和我在看的票相关）'

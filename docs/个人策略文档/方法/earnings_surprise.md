@@ -1,117 +1,50 @@
-# `earnings_surprise`
+# 业绩事件：使用与判读
 
-最后更新：2026-07-10
+2026-11-29 合并判读手册。定位：业绩强势代理候选，用于留样、排序和复盘；不是严格卖方一致预期差模型，也不是买入指令。当前默认运行，收益仍待验证。
 
-## 1. 定位
+## 1. 一条信号先看什么
 
-`earnings_surprise` 是当前本地日常主策略之一。
-目标不是“正向文本命中”，而是“事件 + 财务质量 + 连续性 + 行业确认”的综合业绩强势筛选。
+先读 `earnings_strategy_gate_status`（是否放行、为何拦截），再看总分、质量 / 周期、事件日期与理由。`strong/qualified/watch/weak` 只是分数标签，不是放行结果。
 
-默认落库信号：
+| 情形 | 怎么处理 |
+| --- | --- |
+| `passed_strategy_score` | 分数及适用质量底板通过，仍需核事件身份、价格位置与风险 |
+| `passed_watch_with_confirmation` | 观察区间且有相应确认，不等于高质量或可直接成交 |
+| `blocked_negative_text` / `blocked_quality_risk` | 先读负向事实与硬风险，不用高分抵消 |
+| `blocked_direct_quality_floor` | 总分到直通线但质量底板不足，不能写成“55分直接过” |
+| `blocked_duplicate_event` | 同事件冷却期内重复，不是新的业绩催化 |
+| 低分、缺确认或缺数据 | 按原拦截理由保留，不能补猜公告或把缺数当零 |
 
-- `balanced` -> `earnings_surprise`
-- `strict` -> `earnings_surprise_strict`
-- `relaxed` -> `earnings_surprise_relaxed`
+不把多天入选、预告 / 快报 / 正式报告机械当独立成功事件。分数是候选强弱，不是未来收益概率。
 
-## 2. 实现真源
+## 2. 运行预设
 
-- `scripts/select_earnings_surprise_candidates.py`
+日常 bundle / profile 使用 `balanced + low + latest_report_period`，最近事件7天、1 worker、资金画像 TTL 86400 秒；独立脚本默认深度 `high`、事件范围 `lookback`，两者不要混写。
 
-## 3. 当前日常口径
-
-fast review 默认口径已经收敛到：
-
-- `--strategy-profile balanced`
-- `--scan-depth low`
-- `--recent-event-scope latest_report_period`
-- `--recent-event-max-age-days 7`
-- `--max-workers 1`
-- `--capital-profile-ttl-seconds 86400`
-
-注意：脚本原生默认和每日入口默认不完全相同。日常实际运行口径以 `run_fast_review_bundle.py` 和 `config/local_strategy_profile.json` 为准。
-
-## 4. 三档参数预设
-
-| 档位 | `min_revenue_yoy` | `min_net_profit_yoy` | `min_roe` | `direct/watch` |
+| 档位 | 营收同比 | 净利同比 | ROE | 直通 / 观察分 |
 | --- | --- | --- | --- | --- |
-| `strict` | 15 | 30 | 8 | 60 / 45 |
-| `balanced` | 10 | 20 | None | 55 / 35 |
-| `relaxed` | 5 | 10 | None | 45 / 28 |
+| strict | 15 | 30 | 8 | 60 / 45 |
+| balanced | 10 | 20 | 不启用 | 55 / 35 |
+| relaxed | 5 | 10 | 不启用 | 45 / 28 |
 
-## 5. 放行与拦截
+上表是已启用增长阈值的参数，不表示所有档位都强制同时满足增长；是否要求文本、增长看对应 preset / CLI。
+**strict / balanced：**直通还需质量信号，或质量分≥50且周期处于恢复 / 再加速 / 扩张 / 中性；观察区确认是“质量信号 **或** 正向文本且增长同时成立”。relaxed 观察区用任一确认，不要求该直通质量底板。
+这些是代码现状的说明，不在本轮调整门槛。精确字段、权重与拦截顺序查 [技术说明](earnings_strategy_breakdown.md)。
 
-优先硬拦截：
+## 3. 按需运行
 
-- `blocked_negative_text`
-- `blocked_missing_positive_text`
-- `blocked_missing_growth_thresholds`
-- `blocked_quality_risk`
-- `blocked_duplicate_event`
-
-未硬拦截时：
-
-1. `earnings_strategy_score >= strategy_direct_pass_score`，或
-2. `earnings_strategy_score >= strategy_watch_pass_score` 且满足确认条件
-
-默认 `balanced/strict` 的 watch 放行需要质量确认。
-
-2026-07-10 补充：
-
-- `balanced/strict` 现在连 `direct pass` 也不再允许“弱质量但总分够”的样本直通。
-- 这两档默认还需要满足一个最小质量底板：
-  - `earnings_quality_signal=True`，或
-  - `earnings_quality_score >= 50` 且 `cycle_phase in {recovering, reaccelerating, expanding, neutral}`
-- 否则即使总分超过 `direct pass` 分数线，也会记为 `blocked_direct_quality_floor`。
-- `relaxed` 不受这条 direct-quality-floor 约束，仍保留更宽的观察池语义。
-
-## 6. 当前重点增强
-
-当前版本重点看这些字段：
-
-- 事件后反应：
-  - `earnings_post_event_1d_return_pct`
-  - `earnings_post_event_3d_return_pct`
-  - `earnings_post_event_reaction_label`
-- 多季度 surprise 历史：
-  - `earnings_surprise_history_score`
-  - `earnings_surprise_positive_quarter_count`
-  - `earnings_surprise_positive_quarter_ratio`
-  - `earnings_surprise_positive_quarter_streak`
-- 持续质量与行业：
-  - `earnings_financial_series_continuity_score`
-  - `earnings_industry_confirmation_score`
-  - `quality_overlay_*`
-  - `industry_strength_*`
-
-## 7. 本轮性能相关结论
-
-- 低深度路径已新增保守的弱事件预过滤。
-- `phase_timing_sec` 已暴露到 Markdown 输出，可直接看：
-  - `fundamental_fetch`
-  - `evaluate_candidate`
-  - `capital_profile`
-- 当前最干净的 like-for-like 证据是：
-  - `evaluated: 3560 -> 3490`
-  - `elapsed: 2159.20s -> 1833.013s`
-
-## 8. 常用参数
-
-| 参数 | 说明 | 默认 |
-| --- | --- | --- |
-| `--strategy-profile` | `strict/balanced/relaxed` | `balanced` |
-| `--scan-depth` | `low/medium/high` | 脚本默认 `high` |
-| `--recent-event-scope` | `lookback/latest_report_period` | 脚本默认 `lookback` |
-| `--recent-event-max-age-days` | 当前财报季最近公告窗口 | 默认不传，日常为 `7` |
-| `--disable-event-dedupe` | 关闭事件去重 | 默认关闭 |
-| `--capital-profile-ttl-seconds` | 资金画像 TTL | 独立脚本默认较短，日常为 `86400` |
-| `--skip-db-persist` | 仅导出文件不落库 | 默认落库 |
-
-## 9. 推荐命令
+从仓库根目录执行，`<交易日>` 换成实际日期；会抓数、导出并默认落库，`--skip-db-persist` 才跳过写库：
 
 ```bash
-python scripts/select_earnings_surprise_candidates.py --snapshot-date 2026-04-29 --strategy-profile balanced --scan-depth low --recent-event-scope latest_report_period --recent-event-max-age-days 7
+python scripts/select_earnings_surprise_candidates.py --snapshot-date <交易日> --strategy-profile balanced --scan-depth low --recent-event-scope latest_report_period --recent-event-max-age-days 7
 ```
 
-```bash
-python scripts/run_fast_review_bundle.py --snapshot-date 2026-04-29 --include-signals earnings
-```
+`--disable-event-dedupe` 会关闭默认事件去重，仅研究时明确决定后使用。指定历史日期不等于输入为当时可得数据。
+日常链路入口为 `scripts/run_fast_review_bundle.py`，启停仍由 `config/local_strategy_profile.json` 维护，本文不额外设置运行开关。
+
+## 4. 复盘边界
+
+- 核事件后1日 / 3日反应、多季度增长与 surprise 连续性、质量和行业确认；单季低基数暴增不能替代质量。
+- 财报期末日不是公告日；没有真实公开时点，不当作干净的 PIT / 前向事件。
+- 和趋势、题材交叉只能补证据，不重复记样本，也不自动提高仓位。
+- 评估复用现有信号评估工具，写清规则版本、时间、成本和可交易性；历史回放不补成真实前向。

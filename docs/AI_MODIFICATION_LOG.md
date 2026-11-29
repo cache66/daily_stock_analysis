@@ -2,6 +2,11 @@
 
 本文件保留已有工作台变更记录；个人策略的详细变更记在 `个人策略文档/个人策略修改记录.md`，不再复述旧规划的阅读顺序与施工状态。
 
+## 2026-11-29 个人策略名称核对
+
+- 中英对照保持两列，核实旧名并补齐遗漏的触发规则、研究方法、筛选模板及股息 / 机构资金等观察工具；区分待确认状态、模板定义和独立策略。仅文档，不改代码 / 配置 / 启停，保留工作区其它改动。
+- 名称、路径、默认三线、冻结状态与本轮差异检查通过；Docs only, tests not run，无对应英文镜像。按本轮差异回退，未提交。
+
 ## 2026-11-29 个人策略文档继续收敛
 
 - 保留用户分类，方法 / 扫描 / 快照按家族合并，业绩四合二，开源研读合为摘记；研究对象评价与历史预登记标准并入已有约定，压缩个人修改记录，删除被吸收的文档，不新增归档或跳转壳。
@@ -700,3 +705,59 @@
   `scan_triggers.py` 存在既有 flake8 F841（`prev` 未使用，HEAD 上就有），本次未顺手改。
 - 回滚：删 `config/triggers.json` 的 `output` 段即可恢复旧输出；`build_reason` 与 ST 剔除
   是独立函数，去掉调用即回退。
+
+## 2026-11-29 单票卡 L0 接行业与财务输入 + 十大股东取数修复
+
+- 改了什么：
+  - `scripts/build_l0_cards.py` 新增「行业内超额」：读本地 `data/cache/reference/tushare_stock_basic_list.csv`
+    （Tushare `stock_basic` 快照，110 类，对本地股票池覆盖 99.5%），个股 20 日收益减同行业可打分
+    个股中位数，行业样本 <3 只不算；只作阅读字段，**不进排序分数**。
+  - 同脚本新增「L1 财务输入」表：营收同比 / 净利同比 / ROE / 毛利率 / 报告期 / 公告日，数据取
+    本地 `data/cache/earnings_divergence/yjbb_<报告期>.csv`（东财 `stock_yjbb_em` 落盘，季报优先），
+    缺该票时用 `signal_fundamental_snapshot` 兜底；同时按《单票卡规格》指标 03 口径机械计算
+    「净利同比连季改善/恶化季数」（相邻季比较、相等计数归零、缺值或断档即停）。
+  - `data_provider/fundamental_adapter.py` 修三处 GBK 乱码关键词（`澧炲噺`/`鍙樺寲`/`鍒嗙孩`），
+    新增 `_market_prefixed_symbol`（十大股东接口裸代码会 KeyError）、`_latest_disclosed_report_period`
+    （接口默认报告期钉死在 2021-06-30）、`_pick_by_keywords_priority`（按关键词优先级取值，
+    避免 `机构数` 与 `机构数变化` 互为子串时取错）、`_extract_top10_summary`（前十大合计占比与
+    合计增减）、`_extract_shareholder_count_summary`（股东户数兜底）。
+- 验证：`pytest tests/test_build_l0_cards.py` 10 passed、`tests/test_fundamental_adapter.py` 25 passed、
+  `tests/test_fundamental_context.py` 40 passed；真实调用 600519 得到前十大合计 67.74%、
+  2026Q3 合计增持 147.5 万股（+0.17%）、3 增 1 减、机构持股 0.39%（+0.03pp）；
+  L0 实测 5251 只 → 可打分 3818 → 趋势观察 837 → 取 30 只，耗时 13.5s。
+- 未验证：行业内超额用当期成分等权中位数，不是 PIT 行业指数，不能充当指标 15 的正式判据；
+  L1 季报只有本地已缓存的 3 个报告期，更长序列未补；股东户数兜底依赖
+  `stock_zh_a_gdhs_detail_em`，未做全市场覆盖验证。
+- 风险：L0 分数权重仍未验证，行业与财务字段只增加阅读维度，不改变入选条件；
+  十大股东汇总口径为「合计增减股数 / 期初合计持股」，与单个大股东变动不是同一语义。
+- 回滚：`scripts/build_l0_cards.py` 与 `tests/test_build_l0_cards.py` 为新增文件，删除即回退；
+  `fundamental_adapter.py` 改动集中在 top10/institution 两个块与四个新增 helper，回退该文件即可。
+
+## 2026-11-29 复盘页接「策略精选」+ 中英对照补入口与每日列
+
+- 改了什么：
+  - `api/v1/endpoints/workbench.py` 新增 `MATRIX_RUNS_DIR`、`_matrix_snapshot()`、`_strategy_picks()`，
+    `_build_home` 的 `sections` 增加 `strategy_picks`；`HOME_CACHE_SCHEMA` 6→7。
+    只读 `data/manual_runs/personal_strategy_matrix/<date>/review/` 产物，复用
+    `PersonalStrategyMatrixService`，不重算策略阈值。
+  - 取数规则：按「不晚于复盘日」取最近一份矩阵产物，历史页面绝不读未来；缺产物返回 `pending`；
+    服务异常返回 `error` 并带原因，都不阻断首页。
+  - 摘要口径：各策略命中数（0 命中的不占版面，但业绩保留以说明「空窗期」）、lane 分组、
+    质检档与高频风险按**全部命中票**统计（只统计前 8 只会让「全部偏弱」这类结论失真）。
+  - `apps/dsa-web/src/api/workbench.ts` 增 `WorkbenchStrategyPicks`；`WorkbenchPage.tsx` 在 ⑤ 之后、
+    个股快讯之前插入卡片，表格列：代码 / 命中策略 / 位置 / 质检 / 趋势分 / 风险，底部链到 `/personal-strategies`。
+  - 文档：`个人策略中英对照.md` 补「入口脚本」「每日复盘」两列并把 9 个触发扫描项拆成独立一节；
+    `个人策略界面接口关系图.md` 补数据流与「负责 / 不负责」；目录、修改记录、CHANGELOG 同步。
+- 验证：新增 `tests/test_workbench_strategy_picks.py` 6 passed；`tests/test_workbench_trigger_scan.py`
+  + `test_workbench_contracts.py` + `test_workbench_regressions.py` + 新测试共 70 passed；
+  `tsc -b` / `npm run lint`（仅既有 2 warning）/ `npm run build` 通过；
+  `scripts/build_workbench_home.py --date 2026-11-27` 实跑 66s，页面实测卡片显示
+  「23 只（新高 22 · 趋势 2 · 业绩 0 空窗期）· 质检：偏弱 23 · 高频风险：图形质检未通过 23 / 单策略孤证 22」。
+- 未验证：集成浏览器面板视口只有 227px 宽，未在真实桌面宽度下截图核对表格换行；
+  卡片未覆盖「当天矩阵没跑」的真实场景（只用单测覆盖 pending 分支）。
+  `vitest src/pages/__tests__/` 有 1 个既有失败（`DecisionSignalsPage` 的
+  「expired signal refresh」用例，连续两次复现，该页与测试本次均未改动），与本次改动无关。
+- 风险：卡片只读产物，矩阵没跑就没有候选；「趋势分」与 `/personal-strategies` 的排序键不完全一致
+  （那边 lane → 质检档 → 质量分），本卡沿用同一顺序截前 8 只，未单独重排。
+- 回滚：删 `sections.strategy_picks` 一行 + 前端卡片与类型即可；`HOME_CACHE_SCHEMA` 需保留 7
+  （或回退到 6 并删缓存 `data/cache/workbench/home_*.json`）。

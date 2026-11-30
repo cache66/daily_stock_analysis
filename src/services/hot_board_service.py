@@ -22,10 +22,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CACHE_DIR = PROJECT_ROOT / "data" / "cache" / "hot_board"
@@ -304,9 +307,32 @@ def build_hot_board(
     }
 
 
+def is_empty_payload(payload: Optional[Dict[str, Any]]) -> bool:
+    """快照里两榜都没有实际名单（抓取失败或用例空跑）。
+
+    东财人气榜/飙升榜偶发 ``RemoteDisconnected``，此时脚本仍会写出一个
+    ``status=limited``、``rows=[]`` 的快照。这种快照不能当成「今天没有热榜」，
+    更不能覆盖掉当天已经成功的快照。
+    """
+    if not isinstance(payload, dict):
+        return True
+    return not (payload.get("rows") or []) and not (payload.get("up_rows") or [])
+
+
 def save_hot_board(as_of: str, payload: Dict[str, Any]) -> Path:
     path = _cache_path(as_of)
     path.parent.mkdir(parents=True, exist_ok=True)
+    # 抓取失败不许把当天已有快照清空：失败留 *.failed.json 供排查，好的保留
+    if is_empty_payload(payload) and not is_empty_payload(load_hot_board(as_of)):
+        failed = path.with_suffix(".failed.json")
+        failed.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+        logger.warning(
+            "热榜本轮抓取为空，保留 %s 的已有快照；失败记录见 %s（failures=%s）",
+            as_of,
+            failed.name,
+            payload.get("failures"),
+        )
+        return path
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
     tmp.replace(path)
@@ -327,7 +353,11 @@ def load_hot_board(as_of: str) -> Optional[Dict[str, Any]]:
 
 
 def latest_hot_board(as_of: str) -> Optional[Dict[str, Any]]:
-    """不晚于 as_of 的最近一份（历史页面绝不读未来数据）。"""
+    """不晚于 as_of 的最近一份（历史页面绝不读未来数据）。
+
+    空快照（两榜都没有名单）会被跳过：宁可回退到上一份有数据的快照并标 stale，
+    也不让卡片直接变空——「抓取失败」和「今天没热点」是两件事。
+    """
     if not CACHE_DIR.is_dir():
         return None
     compact = as_of.replace("-", "")
@@ -340,6 +370,8 @@ def latest_hot_board(as_of: str) -> Optional[Dict[str, Any]]:
         except (OSError, json.JSONDecodeError):
             continue
         if isinstance(payload, dict) and payload.get("schema") == SCHEMA:
+            if is_empty_payload(payload):
+                continue
             return payload
     return None
 

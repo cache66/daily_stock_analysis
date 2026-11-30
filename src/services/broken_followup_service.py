@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -29,11 +30,13 @@ from typing import Any, Dict, List, Optional
 
 from src.services.broken_score import compute_break_score
 
+logger = logging.getLogger(__name__)
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CACHE_DIR = PROJECT_ROOT / "data" / "cache" / "broken_followup"
 FLOW_DIR = PROJECT_ROOT / "data" / "cache" / "fund_flow_hist"
 CLOSES_DIR = PROJECT_ROOT / "data" / "cache" / "daily_closes"
-FOLLOWUP_SCHEMA = 11
+FOLLOWUP_SCHEMA = 12
 FLOW_SCHEMA = 1
 CLOSES_SCHEMA = 1
 
@@ -290,6 +293,45 @@ def _label(
     return f"{money}·{price}"
 
 
+def _reseal_after_break(codes: List[str], dates: List[str], as_of: str) -> Dict[str, List[str]]:
+    """这些代码在窗口内「收盘涨停」的全部日期（升序），供逐事件判断「炸板后又涨停」。
+
+    用户口径（2026-11-30）：炸板观察要知道「后面有没有再涨停」——这是判断能不能低吸
+    的第一层事实。只描述发生过什么，不给买卖结论；查询失败返回空字典，不影响主判定。
+    """
+    if not codes or not dates:
+        return {}
+    from sqlalchemy import text
+
+    from src.storage import DatabaseManager
+
+    try:
+        db = DatabaseManager.get_instance()
+        params: Dict[str, Any] = {"as_of": as_of}
+        placeholders = []
+        for position, code in enumerate(codes):
+            key = f"c{position}"
+            params[key] = code
+            placeholders.append(f":{key}")
+        sql = text(
+            "select code, trade_date from limit_touch_event "
+            f"where kind = 'seal' and code in ({', '.join(placeholders)}) "
+            "and trade_date <= :as_of order by trade_date"
+        )
+        with db.session_scope() as session:
+            rows = session.execute(sql, params).fetchall()
+    except Exception as exc:  # noqa: BLE001 - 再涨停只是附加事实，查不到不影响主判定
+        logger.warning("炸板后再涨停查询失败: %s", exc)
+        return {}
+
+    out: Dict[str, List[str]] = {}
+    for code, day in rows:
+        out.setdefault(str(code), []).append(str(day)[:10])
+    for key in out:
+        out[key].sort()
+    return out
+
+
 def build_broken_followup(
     as_of: str,
     *,
@@ -350,6 +392,10 @@ def build_broken_followup(
 
     # 2) 拉取这些票的每日资金分档（并发 + 缓存）
     codes = sorted({item["code"] for item in events})
+
+    # 2.1) 炸板之后有没有再次收盘涨停（用户口径：「今天有些涨停的，就是以前炸板的」）
+    reseal_map = _reseal_after_break(codes, dates, as_of)
+
     flows: Dict[str, Dict[str, Dict[str, Any]]] = {}
     close_fallback: Dict[str, Dict[str, float]] = {}
     fallback = {"n": 0}
@@ -429,6 +475,18 @@ def build_broken_followup(
             )
             previous_close = close
         track = track_progress(item["break_date"], as_of, dates, series)
+        # 炸板之后再涨停：给「能不能低吸」提供事实依据（不改主判定）
+        date_index = {day: position for position, day in enumerate(dates)}
+        reseal_days = [
+            day for day in (reseal_map.get(item["code"]) or []) if day > item["break_date"]
+        ]
+        first_reseal = reseal_days[0] if reseal_days else None
+        days_to_reseal = None
+        if first_reseal:
+            position = date_index.get(first_reseal)
+            base_position = date_index.get(item["break_date"])
+            if position is not None and base_position is not None:
+                days_to_reseal = position - base_position
         main = base.get("main")
         main_ratio = base.get("main_ratio")
         fund_source = "eastmoney" if base else "none"
@@ -499,6 +557,16 @@ def build_broken_followup(
                 },
                 "label": _label(main, retail, recovered, held, bool(closes), fund_source),
                 "amount_ratio": amount_ratio,
+                # 炸板后是否又收盘涨停（用户口径：先看得见这条链路）
+                "reseal": {
+                    "sealed_again": bool(first_reseal),
+                    "first_date": first_reseal,
+                    "days_after": days_to_reseal,
+                    "times": len(reseal_days),
+                    "within_window": bool(
+                        days_to_reseal is not None and days_to_reseal <= OBSERVE_WINDOW_DAYS
+                    ),
+                },
                 "break_window": {
                     "status": window.get("status"),
                     "method": window.get("method"),
@@ -634,6 +702,12 @@ def build_broken_followup(
             "triggered": track_counts.get("triggered", 0),
             "expired": track_counts.get("expired", 0),
             "no_data": track_counts.get("no_data", 0),
+            # 炸板后是否又收盘涨停（能不能低吸的第一层事实）
+            "resealed": sum(1 for row in all_rows if row["reseal"]["sealed_again"]),
+            "resealed_within_window": sum(
+                1 for row in all_rows if row["reseal"]["within_window"]
+            ),
+            "observe_window_days": OBSERVE_WINDOW_DAYS,
         },
         "watchlist": watchlist,
         "hot_industries": hot_industries,
@@ -650,6 +724,8 @@ def build_broken_followup(
             "炸板时段 = 首封之后、价格低于涨停价的区间；历史用 5 分钟线近似（无买卖方向），当日用 3 秒分笔",
             "炸板日之前没有更早的收盘序列时，T+1/T+2 可能为空（停牌或数据缺失）",
             "逐笔买/卖笔数只有最近交易日可取，只出现在当日炸板的票上",
+            "「炸板后再次涨停」只看收盘涨停（limit_touch_event 的 seal），不含盘中回封；"
+            "天数按交易日计，只说明事后发生过，不代表炸板当天就该买",
             "「试盘10」= 近 10 个交易日里该票封板或炸板的天数（同一天多次开板只算 1 次），"
             "来自 limit_touch_event 表；东财触板接口只保留最近约 15 个交易日，更早数据靠每日落库累积",
             "「板块涨停」= 该票所属行业在炸板日的封板家数；≥7 只属于板块过热（历史后续表现最差）",

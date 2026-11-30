@@ -15,7 +15,8 @@ const pct = (value?: number | null, digits = 1) => (value === null || value === 
 export const ShortlinePage: React.FC = () => {
   const [params, setParams] = useSearchParams();
   const methodId = params.get('method') ?? '';
-  const [date, setDate] = useState('');
+  const date = params.get('date') ?? '';
+  const [resolvedDate, setResolvedDate] = useState('');
   const [methods, setMethods] = useState<WorkbenchMethodSummary[]>([]);
   const [intersections, setIntersections] = useState<WorkbenchIntersection[]>([]);
   const [detail, setDetail] = useState<WorkbenchMethodDetail | null>(null);
@@ -32,6 +33,7 @@ export const ShortlinePage: React.FC = () => {
     setError(null);
     try {
       const list = await workbenchApi.getMethods(date || undefined);
+      setResolvedDate(list.as_of);
       setMethods(list.methods);
       setIntersections(list.intersections);
       const target = methodId || list.methods[0]?.id;
@@ -58,34 +60,38 @@ export const ShortlinePage: React.FC = () => {
         title="短线研究"
         description="每种方法只回答一个问题：找什么、现在到哪一步、什么条件下算确认或失效"
         actions={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Link
-              to="/workbench"
-              className="inline-flex items-center gap-1 rounded-md border border-input px-2 py-1 text-sm hover:bg-accent"
+              to={`/workbench${date || resolvedDate ? `?date=${date || resolvedDate}` : ''}`}
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-input px-2 py-1 text-sm hover:bg-accent"
             >
               ← 返回工作台
             </Link>
             {methodId ? (
               <button
                 type="button"
-                onClick={() => setParams({})}
-                className="inline-flex items-center gap-1 rounded-md border border-input px-2 py-1 text-sm hover:bg-accent"
+                onClick={() => setParams((previous) => { const next = new URLSearchParams(previous); next.delete('method'); return next; })}
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-input px-2 py-1 text-sm hover:bg-accent"
               >
                 ← 全部方法
               </button>
             ) : null}
-            <CalendarDays className="h-4 w-4 text-muted-foreground" />
+            <CalendarDays className="h-4 w-4 shrink-0 text-muted-foreground" />
             <input
               type="date"
-              value={date}
-              onChange={(event) => setDate(event.target.value)}
+              value={date || resolvedDate}
+              onChange={(event) => setParams((previous) => {
+                const next = new URLSearchParams(previous);
+                if (event.target.value) next.set('date', event.target.value); else next.delete('date');
+                return next;
+              })}
               className="rounded-md border border-input bg-background px-2 py-1 text-sm"
               aria-label="切换交易日"
             />
             <button
               type="button"
               onClick={() => void load()}
-              className="inline-flex items-center gap-1 rounded-md border border-input px-2 py-1 text-sm hover:bg-accent"
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-input px-2 py-1 text-sm hover:bg-accent"
             >
               <RefreshCw className="h-3.5 w-3.5" /> 刷新
             </button>
@@ -103,7 +109,7 @@ export const ShortlinePage: React.FC = () => {
             <button
               key={method.id}
               type="button"
-              onClick={() => setParams({ method: method.id })}
+              onClick={() => setParams((previous) => { const next = new URLSearchParams(previous); next.set('method', method.id); return next; })}
               className={`rounded-full border px-3 py-1 text-sm ${active ? 'border-primary bg-primary/10 text-primary' : 'border-border hover:bg-accent'}`}
             >
               {method.name}
@@ -159,7 +165,7 @@ export const ShortlinePage: React.FC = () => {
                 {detail.candidates.map((item) => (
                   <div key={`${item.code}-${item.source_signal ?? ''}`} className="rounded-lg border border-border p-3">
                     <div className="flex flex-wrap items-center gap-2">
-                      <Link className="font-medium text-primary hover:underline" to={`/workbench/stock/${item.code}?as_of=${detail.as_of}`}>
+                      <Link className="font-medium text-primary hover:underline" to={`/workbench/stock/${item.code}?as_of=${detail.as_of}&date=${date || resolvedDate}`}>
                         {item.code}
                       </Link>
                       <span>{item.name}</span>

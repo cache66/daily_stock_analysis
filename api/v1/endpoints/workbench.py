@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Literal, Optional, Sequence
 
 from fastapi import APIRouter, Body, HTTPException, Query
+from pydantic import BaseModel, Field
 
 from src.services.broken_followup_service import (
     DEFAULT_LOOKBACK_DAYS as BROKEN_FOLLOWUP_DEFAULT_DAYS,
@@ -34,6 +36,8 @@ TRIGGERS_DIR = PROJECT_ROOT / "data" / "cache" / "triggers"
 RECEIPTS_DIR = PROJECT_ROOT / "data" / "cache" / "workbench" / "receipts"
 # 策略矩阵（业绩强势 / 百日新高 / 趋势龙头）的每日产物：只读，不跑扫描
 MATRIX_RUNS_DIR = PROJECT_ROOT / "data" / "manual_runs" / "personal_strategy_matrix"
+# 长线假设分类（hypothesis_key 枚举）：建长线跟踪时按它校验与展示
+LONGTERM_HYPOTHESES_FILE = PROJECT_ROOT / "config" / "longterm_hypotheses.json"
 # §5.1 覆盖：这些步骤每轮都该有回执（缺了要显式说缺）
 EXPECTED_STEPS = (
     "cache_sync",
@@ -51,12 +55,24 @@ EXPECTED_STEPS = (
 )
 HOME_CACHE_DIR = PROJECT_ROOT / "data" / "cache" / "workbench"
 HOME_MEMO_TTL = 300  # 进程内缓存秒数：同一 as_of 的首页在 5 分钟内不重算
-HOME_DISK_TTL = 1800  # 磁盘缓存秒数：重启后仍能直接命中上次结果
+HOME_DISK_TTL = 1800  # 磁盘缓存秒数：在这个时间内直接当新鲜结果返回
+# 过期后不阻塞请求：先把旧结果顶上去，后台重建。实测冷算 24s、热算 5.6s，
+# 每 30 分钟让用户等一次是不合理的。
+HOME_DISK_STALE_TTL = 24 * 3600
+HOME_REBUILD_MIN_INTERVAL = 60  # 同一 key 60s 内只排一次后台重建，避免请求风暴
 # 首页载荷结构或内嵌文案变了就 bump：老缓存结构不同（例如炸板跟踪从 sections 里拆走）
 # 或内嵌说明文字已改写（例如转折灯 baseline），必须重算，不能直接返回旧文本
 # 7：新增 sections.strategy_picks（策略矩阵精选）
-HOME_CACHE_SCHEMA = 7
+# 8：⑦ 长线区补 disclosure / tracked / hypothesis_options（披露指纹判定「有没有新变化」）
+# 9：⑦ 长线行补 status / branch（区分系统筛出的待确认与已确认跟踪）
+# 10：单条跟踪复核身份 / revision，以及全量变化明细的独立裁剪
+# 11：⑦披露缺数 / 回退显式待更新，区分本地未变与无新公告
+# 12：⑦ 行级 track_id / revision 真正写入（同代码多条长线假设取主跟踪）
+# 13：新增 sections.recent_breaks（近 N 日炸过板、今天涨停的交叉名单）
+HOME_CACHE_SCHEMA = 13
 _HOME_MEMO: Dict[str, Any] = {}
+_HOME_REBUILD_LOCK = threading.Lock()
+_HOME_REBUILD_AT: Dict[str, float] = {}
 
 
 def _home_disk_path(review_date: str) -> Path:
@@ -297,7 +313,8 @@ def _aggregate_cases(
             moment = _as_datetime(item[7])
             return moment.timestamp() if moment else 0.0
 
-        latest = max(items, key=lambda item: (_checked_at(item), item[0]))
+        active = [item for item in items if item[5] in ("pending", "tracking", "quiescent")]
+        latest = max(active or items, key=lambda item: (_checked_at(item), item[0]))
         try:
             from src.services.stock_name_index import name_of
 
@@ -311,6 +328,14 @@ def _aggregate_cases(
                 "code": code,
                 "name": stock_name,
                 "samples": len(items),
+                # 保留一股一行；没有 case 的每个假设仍有独立、可操作的身份。
+                "review_tracks": [
+                    {
+                        "track_id": item[1], "hypothesis_key": item[8],
+                        "status": item[5], "revision": item[10],
+                    }
+                    for item in active if item[9] is None
+                ],
                 "track_id": latest[1],
                 "hypothesis_key": latest[8],
                 "invalidation": latest[4],
@@ -333,7 +358,7 @@ def _case_snapshot(as_of: str) -> List[Dict[str, Any]]:
         rows = session.execute(
             text(
                 "select id, track_id, market, code, invalidation, status, next_review_at, "
-                "       last_checked_at, hypothesis_key, case_id from research_tracks"
+                "       last_checked_at, hypothesis_key, case_id, revision from research_tracks"
             )
         ).fetchall()
     return _aggregate_cases(as_of, rows, _overdue_counts())
@@ -591,6 +616,7 @@ def _research_observe(as_of: str, limit: int = 20) -> Dict[str, Any]:
             "total": 0,
             "matured": 0,
             "changed": 0,
+            "changed_rows": [],
             "rows": [],
             "waiting": _waiting_tracks(as_of, cases=cases),
             "quiescent_total": _quiescent_total(cases),
@@ -653,6 +679,7 @@ def _research_observe(as_of: str, limit: int = 20) -> Dict[str, Any]:
         # 只做参照：关注度补在行上，不参与任何判定
         row["attention"] = extra.get("attention")
         row["inst_participation"] = extra.get("inst_participation")
+    changed_rows = [row for row in rows if _is_changed(row)]
     return {
         "status": "ok" if rows else "limited",
         "as_of": current.get("as_of") or dates[-1],
@@ -662,7 +689,8 @@ def _research_observe(as_of: str, limit: int = 20) -> Dict[str, Any]:
         "skipped_already_observed": current.get("skipped_already_observed"),
         "by_quality": current.get("by_quality") or {},
         "matured": sum(1 for row in rows if row.get("ret20_pct") is not None),
-        "changed": sum(1 for row in rows if _is_changed(row)),
+        "changed": len(changed_rows),
+        "changed_rows": changed_rows[:limit],
         "total": len(rows),
         "rows": rows[:limit],
         "waiting": _waiting_tracks(as_of, cases=cases),
@@ -698,8 +726,8 @@ def _invalidate_home_cache() -> None:
         pass
 
 
-def _case_tracks(case_id: int) -> List[Any]:
-    """案名下仍在跟踪的样本（pending/tracking/quiescent）。"""
+def _case_tracks(case_id: int, *, include_inactive: bool = False) -> List[Any]:
+    """默认只取活跃样本；撤销时包含已结束记录，以便恢复关闭动作。"""
     from src.storage import DatabaseManager
     from sqlalchemy import text
 
@@ -708,8 +736,9 @@ def _case_tracks(case_id: int) -> List[Any]:
         rows = session.execute(
             text(
                 "select track_id from research_tracks "
-                "where case_id = :case_id and status in ('pending', 'tracking', 'quiescent') "
-                "order by id"
+                "where case_id = :case_id "
+                + ("" if include_inactive else "and status in ('pending', 'tracking', 'quiescent') ")
+                + "order by id"
             ),
             {"case_id": int(case_id)},
         ).fetchall()
@@ -777,7 +806,7 @@ def case_undo(case_id: int, payload: Dict[str, Any] = Body(...)) -> Dict[str, An
     action_id = str(payload.get("action_id") or "").strip()
     if not action_id:
         raise HTTPException(status_code=400, detail="缺 action_id")
-    track_ids = _case_tracks(case_id)
+    track_ids = _case_tracks(case_id, include_inactive=True)
     service = ResearchTrackingService()
     reverted: List[str] = []
     for track_id in track_ids:
@@ -788,6 +817,104 @@ def case_undo(case_id: int, payload: Dict[str, Any] = Body(...)) -> Dict[str, An
             continue
     _invalidate_home_cache()
     return {"ok": bool(reverted), "case_id": case_id, "action_id": action_id, "reverted": len(reverted)}
+
+DEFAULT_REVIEW_DAYS = 7
+
+
+class TrackReviewRequest(BaseModel):
+    decision: Literal["continue", "extend", "close", "quiescent"]
+    expected_revision: int = Field(ge=1)
+    days: Optional[int] = Field(default=None, ge=1, le=365)
+    note: str = Field(default="", max_length=1000)
+
+
+class TrackUndoRequest(BaseModel):
+    action_id: str = Field(min_length=1, max_length=64)
+    expected_revision: int = Field(ge=1)
+
+
+@router.post("/tracks/{track_id}/review")
+def review_track(track_id: str, payload: TrackReviewRequest) -> Dict[str, Any]:
+    """只复核指定假设，不依赖 case，也不影响同股的其它跟踪。"""
+    import uuid
+
+    from src.services.research_tracking_service import ResearchTrackingService, TrackRevisionConflict
+
+    service = ResearchTrackingService()
+    track = service.repo.get_by_track_id(track_id)
+    if track is None:
+        raise HTTPException(status_code=404, detail="找不到这条跟踪")
+    if track.status not in {"pending", "tracking", "quiescent"}:
+        raise HTTPException(status_code=409, detail="这条跟踪已结束，请刷新后查看")
+    note = payload.note.strip()
+    if payload.decision == "close" and not note:
+        raise HTTPException(status_code=400, detail="停止跟踪需要填写原因")
+    days = payload.days or (
+        _longterm_review_days() if track.horizon == "long" else DEFAULT_REVIEW_DAYS
+    )
+    base = date.today()
+    if payload.decision == "extend" and track.next_review_at:
+        base = max(base, track.next_review_at.date())
+    next_review = datetime.combine(base + timedelta(days=days), datetime.min.time())
+    action_id = uuid.uuid4().hex[:12]
+    try:
+        updated = service.record_review(
+            track_id, decision=payload.decision, note=note,
+            next_review_at=next_review, expected_revision=payload.expected_revision,
+            action_id=action_id,
+        )
+    except TrackRevisionConflict as exc:
+        raise HTTPException(status_code=409, detail="跟踪已更新，请刷新后再操作") from exc
+    _invalidate_home_cache()
+    return {
+        "ok": True, "track_id": track_id, "action_id": action_id,
+        "status": updated.status, "revision": updated.revision,
+        "next_review_at": updated.next_review_at.isoformat() if updated.next_review_at else None,
+    }
+
+
+@router.post("/tracks/{track_id}/undo")
+def undo_track_review(track_id: str, payload: TrackUndoRequest) -> Dict[str, Any]:
+    """撤销刚才的单条复核；版本变化后不能覆盖更新的决定或证据。"""
+    from src.services.research_tracking_service import ResearchTrackingService, TrackRevisionConflict
+
+    service = ResearchTrackingService()
+    if service.repo.get_by_track_id(track_id) is None:
+        raise HTTPException(status_code=404, detail="找不到这条跟踪")
+    try:
+        restored = service.revert_action(
+            track_id, payload.action_id, expected_revision=payload.expected_revision
+        )
+    except TrackRevisionConflict as exc:
+        raise HTTPException(status_code=409, detail="跟踪已更新，不能撤销旧动作，请刷新后查看") from exc
+    if restored is None:
+        raise HTTPException(status_code=404, detail="找不到可撤销的动作")
+    _invalidate_home_cache()
+    return {"ok": True, "track_id": track_id, "revision": restored.revision}
+
+
+def _schedule_home_rebuild(date_str: Optional[str]) -> bool:
+    """后台重算首页缓存（stale-while-revalidate）；同一 key 每分钟最多排一次。
+
+    冷算实测约 24s（全市场横截面 + 5 张单票卡），热算约 5.6s。缓存过期时先把旧结果
+    返回，再在后台刷新，用户就不会每 30 分钟等一次。
+    """
+    cache_key = date_str or "__latest__"
+    now = time.monotonic()
+    with _HOME_REBUILD_LOCK:
+        if now - _HOME_REBUILD_AT.get(cache_key, 0.0) < HOME_REBUILD_MIN_INTERVAL:
+            return False
+        _HOME_REBUILD_AT[cache_key] = now
+
+    def worker() -> None:
+        try:
+            _build_home(date_str, refresh=True)
+            logger.info("首页后台重算完成 date=%s", date_str or "latest")
+        except Exception as exc:  # noqa: BLE001 - 后台失败只记日志，旧缓存继续服务
+            logger.warning("首页后台重算失败 date=%s: %s", date_str or "latest", exc)
+
+    threading.Thread(target=worker, daemon=True, name="workbench-home-rebuild").start()
+    return True
 
 
 def _build_home(date_str: Optional[str] = None, *, refresh: bool = False) -> Dict[str, Any]:
@@ -807,6 +934,17 @@ def _build_home(date_str: Optional[str] = None, *, refresh: bool = False) -> Dic
         cached = _home_cache_get(key, review_date, HOME_DISK_TTL)
         if cached:
             return cached
+        # 过期也不让用户等：先用旧结果顶上，后台重算（冷算实测 24s）
+        stale = _home_cache_get(key, review_date, HOME_DISK_STALE_TTL)
+        if stale:
+            scheduled = _schedule_home_rebuild(date_str)
+            return {
+                **stale,
+                "cached": True,
+                "stale": True,
+                "rebuilding": scheduled,
+                "stale_reason": "首页缓存已过期，正在后台重算；下面先显示上一轮结果，几秒后刷新即为最新",
+            }
 
     index = _methods_index(as_of)
     review = _market_review(review_date)
@@ -884,6 +1022,8 @@ def _build_home(date_str: Optional[str] = None, *, refresh: bool = False) -> Dic
             "source_health": _source_health(review_date),
             "lhb": _lhb(review_date),
             "review_ledger": _review_ledger(review_date),
+            # 炸板→再涨停的交叉：今天涨停里有哪些票近 N 日炸过板
+            "recent_breaks": _recent_breaks(as_of),
             "shortline": index.get("methods") or [],
             "longterm_changes": _longterm_changes(as_of),
             "research_observe": payload_observe,
@@ -1472,6 +1612,133 @@ def _longterm_watchlist() -> List[str]:
     return [str(code).strip() for code in (config.get("watch_codes") or []) if str(code).strip()]
 
 
+def _longterm_hypothesis_options() -> List[Dict[str, str]]:
+    """长线假设分类：config/longterm_hypotheses.json 的 items（读不到就返回空）。"""
+    config = _load_json(LONGTERM_HYPOTHESES_FILE) or {}
+    options: List[Dict[str, str]] = []
+    for item in config.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key") or "").strip()
+        if not key:
+            continue
+        options.append(
+            {
+                "key": key,
+                "label": str(item.get("label") or key),
+                "hint": str(item.get("hint") or ""),
+            }
+        )
+    return options
+
+
+def _longterm_review_days() -> int:
+    """默认复核间隔：长线按季度，配置缺省 90 天。"""
+    config = _load_json(LONGTERM_HYPOTHESES_FILE) or {}
+    try:
+        return max(1, min(365, int(config.get("default_review_days") or 90)))
+    except (TypeError, ValueError):
+        return 90
+
+
+def _stock_name(code: str) -> Optional[str]:
+    """stock_basic 快照里的股票名；查不到返回 None（建案前用它挡住代码笔误）。"""
+    from src.services.profile_card_service import basic_info
+
+    row = basic_info(code)
+    return str(row.get("name") or "") or None if row else None
+
+
+@router.get("/longterm/hypotheses")
+def workbench_longterm_hypotheses() -> Dict[str, Any]:
+    """建长线跟踪可选的假设分类（前端下拉用，配置驱动，不写死在页面里）。"""
+    options = _longterm_hypothesis_options()
+    return {
+        "status": "ok" if options else "missing",
+        "items": options,
+        "default_review_days": _longterm_review_days(),
+        "reason": "" if options else "config/longterm_hypotheses.json 没有可用的假设分类",
+    }
+
+
+@router.post("/tracks/longterm")
+def workbench_create_longterm_track(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    """人工建一条长线跟踪（horizon=long，business_layer=longterm）。
+
+    这是长线区唯一的建案入口：身份 = market + code + hypothesis_key，重复提交
+    返回既有记录而不是再建一条。建完直接置为 tracking（人工建案即已确认跟）。
+    """
+    from src.services.research_tracking_service import ResearchTrackingService
+
+    code = str(payload.get("code") or "").strip()
+    hypothesis_key = str(payload.get("hypothesis_key") or "").strip()
+    if not code or not hypothesis_key:
+        raise HTTPException(status_code=400, detail="code 与 hypothesis_key 必填")
+
+    options = {item["key"]: item for item in _longterm_hypothesis_options()}
+    if options and hypothesis_key not in options:
+        raise HTTPException(status_code=400, detail=f"hypothesis_key 必须是 {sorted(options)}")
+
+    name = _stock_name(code)
+    if not name:
+        raise HTTPException(status_code=404, detail=f"stock_basic 无 {code}，确认代码后再建")
+
+    review_days = _longterm_review_days()
+    if payload.get("review_days") is not None:
+        try:
+            review_days = max(1, min(365, int(payload["review_days"])))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="review_days 必须是 1~365 的整数") from exc
+    next_review_at = datetime.combine(date.today() + timedelta(days=review_days), datetime.min.time())
+
+    option = options.get(hypothesis_key) or {}
+    hypothesis = str(payload.get("hypothesis") or "").strip() or str(option.get("hint") or "")
+    invalidation = str(payload.get("invalidation") or "").strip()
+
+    service = ResearchTrackingService()
+    track, created = service.create_or_get(
+        market="cn",
+        code=code,
+        hypothesis_key=hypothesis_key,
+        title=f"{code} {name} · 长线 · {option.get('label') or hypothesis_key}",
+        business_layer="longterm",
+        horizon="long",
+        branch="manual",
+        capital_role="guard",
+        hypothesis=hypothesis,
+        invalidation=invalidation,
+        next_review_at=next_review_at,
+        source_type="manual",
+        source_ref="workbench_longterm_create",
+    )
+    if created:
+        track = service.record_review(
+            track.track_id,
+            decision="continue",
+            note="工作台人工建长线跟踪",
+            next_review_at=next_review_at,
+        )
+    _invalidate_home_cache()
+    return {
+        "status": "created" if created else "existing",
+        "reason": "" if created else "该假设已存在同一条长线跟踪，返回既有记录，没有重复建案",
+        "track": {
+            "track_id": track.track_id,
+            "code": track.code,
+            "name": name,
+            "title": track.title,
+            "hypothesis_key": track.hypothesis_key,
+            "horizon": track.horizon,
+            "business_layer": track.business_layer,
+            "status": track.status,
+            "hypothesis": track.hypothesis or "",
+            "invalidation": track.invalidation or "",
+            "next_review_at": track.next_review_at.isoformat() if track.next_review_at else None,
+        },
+        "default_review_days": review_days,
+    }
+
+
 @router.post("/stock-news/refresh")
 def workbench_stock_news_refresh(
     date_str: Optional[str] = Query(default=None, alias="date"),
@@ -1690,23 +1957,233 @@ def _strategy_picks(as_of: str, limit: int = 8) -> Dict[str, Any]:
     }
 
 
+def _recent_breaks(as_of: str, *, days: int = 10, limit: int = 60) -> Dict[str, Any]:
+    """「以前炸过板、今天涨停了」的交叉名单（炸板跟踪最常被问到的问题）。
+
+    用户口径（2026-11-30）：「今天有些涨停的，就是以前炸板的」——炸板后能不能低吸，
+    先要看得见这条链路。这里从 ``limit_touch_event`` 直接取事实：
+    `as_of` 当天 ``kind='seal'``（收盘涨停）× 最近 ``days`` 个交易日 ``kind='break'``。
+    只描述发生过什么，不给买卖结论。
+    """
+    from sqlalchemy import text
+
+    from src.storage import DatabaseManager
+
+    db = DatabaseManager.get_instance()
+    try:
+        with db.session_scope() as session:
+            dates = [
+                str(row[0])[:10]
+                for row in session.execute(
+                    text(
+                        "select distinct trade_date from limit_touch_event "
+                        "where trade_date <= :as_of order by trade_date desc limit :n"
+                    ),
+                    {"as_of": as_of, "n": days + 1},
+                ).fetchall()
+            ]
+            if not dates or dates[0] != as_of:
+                return {
+                    "status": "pending",
+                    "reason": f"{as_of} 还没有触板事件记录（跑 scripts/sync_limit_touch.py）",
+                    "rows": [],
+                    "counts": {},
+                }
+            prev = dates[1:]
+            if not prev:
+                return {"status": "limited", "reason": "只有当天事件，没有可比的历史窗口", "rows": [], "counts": {}}
+            params: Dict[str, Any] = {"as_of": as_of}
+            placeholders = []
+            for index, day in enumerate(prev):
+                key = f"d{index}"
+                params[key] = day
+                placeholders.append(f":{key}")
+            sql = text(
+                "select s.code, s.name, b.trade_date, max(b.break_count) as break_count, "
+                "       min(b.close_price) as break_close, max(s.close_price) as seal_close, "
+                "       max(s.first_seal) as first_seal, max(s.amount) as amount "
+                "from limit_touch_event s "
+                "join limit_touch_event b on b.code = s.code and b.kind = 'break' "
+                f"    and b.trade_date in ({', '.join(placeholders)}) "
+                "where s.trade_date = :as_of and s.kind = 'seal' "
+                "group by s.code, s.name, b.trade_date "
+                "order by b.trade_date desc, s.code"
+            )
+            rows = session.execute(sql, params).fetchall()
+            total = session.execute(
+                text("select count(*) from limit_touch_event where trade_date = :as_of and kind = 'seal'"),
+                {"as_of": as_of},
+            ).scalar() or 0
+    except Exception as exc:  # noqa: BLE001 - 交叉名单失败不影响复盘主体
+        logger.warning("近期炸板交叉盘点失败 as_of=%s: %s", as_of, exc)
+        return {"status": "error", "reason": f"{type(exc).__name__}: {exc}"[:160], "rows": [], "counts": {}}
+
+    items = []
+    for row in rows:
+        break_close = row[4]
+        seal_close = row[5]
+        ret = None
+        if break_close and seal_close:
+            try:
+                ret = round((float(seal_close) / float(break_close) - 1) * 100, 1)
+            except (TypeError, ValueError, ZeroDivisionError):
+                ret = None
+        items.append(
+            {
+                "code": str(row[0]),
+                "name": str(row[1] or ""),
+                "break_date": str(row[2])[:10],
+                "break_count": int(row[3] or 0),
+                "break_close": float(break_close) if break_close is not None else None,
+                "seal_close": float(seal_close) if seal_close is not None else None,
+                "first_seal": str(row[6] or ""),
+                "amount_yi": round(float(row[7]) / 1e8, 2) if row[7] else None,
+                "ret_from_break_pct": ret,
+                # 1 = 上一个交易日炸的
+                "days_since_break": (
+                    prev.index(str(row[2])[:10]) + 1 if str(row[2])[:10] in prev else None
+                ),
+            }
+        )
+    matched = len(items)
+    return {
+        "status": "ok",
+        "as_of": as_of,
+        "window_days": len(prev),
+        "limit_up_total": int(total),
+        "matched": matched,
+        "ratio_pct": round(matched / total * 100, 1) if total else None,
+        "rows": items[:limit],
+        "limitation": (
+            "只统计「收盘涨停 × 近 N 日曾炸板」，不含盘中回封；"
+            "炸板日收盘→今日收盘的涨幅只说明事后结果，不代表当时能买到这个价"
+        ),
+    }
+
+
+def _longterm_primary_key(track: Any) -> tuple:
+    """同一代码多条长线假设时，决定哪条做「主跟踪」。
+
+    已确认（tracking）优先于待确认（pending），同状态下复核日早的优先，最后按创建时间。
+    """
+    status_rank = {"tracking": 0, "pending": 1, "quiescent": 2}.get(getattr(track, "status", ""), 3)
+    next_review = getattr(track, "next_review_at", None)
+    created = getattr(track, "created_at", None)
+    return (
+        status_rank,
+        next_review.isoformat() if next_review else "9999",
+        created.isoformat() if created else "9999",
+    )
+
+
+def _longterm_fingerprint(as_of: str, codes: Sequence[str], revisions: Sequence[str]) -> str:
+    """长线区的「输入指纹」：as_of + 跟踪身份/版本 + 证据源文件的时间戳。
+
+    机构（十大流通股东）和股东户数是低频披露，同一份输入没必要每次打开页面重算：
+    夜间 ``build_workbench_home.py`` 会把它算好落盘，白天的请求只要指纹没变就直接读。
+    """
+    stamps: List[str] = []
+    for pattern in (
+        "data/cache/gdfx/free_analyse_*.csv",
+        "data/cache/profile/fina_indicator_*.csv",
+        "data/cache/earnings_divergence/yjbb_*.csv",
+        "data/cache/profile/gdhs_detail_*.csv",
+        "data/cache/reference/tushare_stock_basic_list.csv",
+    ):
+        for path in sorted(PROJECT_ROOT.glob(pattern)):
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            stamps.append(f"{path.name}:{int(stat.st_mtime)}:{stat.st_size}")
+    return "|".join([as_of, ",".join(codes), ",".join(revisions), *stamps])
+
+
 def _longterm_changes(as_of: str, limit: int = 20) -> Dict[str, Any]:
-    """长线区：跟踪中的长线假设 + 关注池，逐票补业绩/机构/户数证据（只取已披露期）。"""
-    from src.services.profile_card_service import build_profile_card
+    """长线区：跟踪中的长线假设 + 关注池，逐票补业绩/机构/户数证据（只取已披露期）。
+
+    「有没有新变化」按披露指纹判定（``src/services/longterm_evidence.py``）：
+    有效披露日期前进才标「有新披露」；缺失/回退保留基线，不把缓存未变当没有新公告。
+
+    性能：机构/户数是低频数据，逐票建卡在冷路径上要 8~10 秒。这里把整个分区结果按
+    「as_of + 跟踪身份/版本 + 源文件时间戳」缓存到磁盘，夜间预热一次，白天直接命中。
+    """
     from src.services.research_tracking_service import ResearchTrackingService
 
     service = ResearchTrackingService()
+    tracks = service.repo.list_tracks(horizon="long", statuses=("tracking", "pending"), limit=300)
+    fingerprint = _longterm_fingerprint(
+        as_of,
+        [track.code for track in tracks],
+        [f"{track.track_id}:{track.revision}" for track in tracks],
+    )
+    cache_path = HOME_CACHE_DIR / f"longterm_{as_of.replace('-', '')}.json"
+    cached = _load_json(cache_path)
+    if cached and cached.get("fingerprint") == fingerprint and cached.get("section"):
+        return {**cached["section"], "from_cache": True, "computed_at": cached.get("computed_at")}
+
+    section = _build_longterm_changes(as_of, limit=limit, service=service, tracks=tracks)
+    if section.get("status") == "ok":
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache_path.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps(
+                    {
+                        "fingerprint": fingerprint,
+                        "computed_at": datetime.now().isoformat(timespec="seconds"),
+                        "section": section,
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            tmp.replace(cache_path)  # 原子替换：后台线程与请求线程可能同时写
+        except OSError as exc:  # noqa: BLE001 - 写缓存失败不影响返回
+            logger.warning("长线区缓存写入失败: %s", exc)
+    return {**section, "from_cache": False}
+
+
+def _build_longterm_changes(
+    as_of: str,
+    *,
+    limit: int,
+    service: Any,
+    tracks: Sequence[Any],
+) -> Dict[str, Any]:
+    """真正建卡（冷路径）：只在缓存未命中或指纹变化时执行。"""
+    from src.services.longterm_evidence import disclosure_state
+    from src.services.profile_card_service import build_profile_card
+
     track_map: Dict[str, Dict[str, Any]] = {}
-    for track in service.repo.list_tracks(limit=300):
-        if track.status not in ("tracking", "pending") or track.horizon != "long":
-            continue
-        track_map[track.code] = {
-            "code": track.code,
-            "hypothesis_key": track.hypothesis_key,
-            "hypothesis": track.hypothesis or "",
-            "last_checked_at": track.last_checked_at.isoformat() if track.last_checked_at else None,
-            "next_review_at": track.next_review_at.isoformat() if track.next_review_at else None,
-        }
+    track_objects: Dict[str, Any] = {}
+    for track in tracks:
+        entry = track_map.setdefault(track.code, {"code": track.code, "review_tracks": []})
+        entry["review_tracks"].append(
+            {
+                "track_id": track.track_id,
+                "hypothesis_key": track.hypothesis_key,
+                "status": track.status,
+                "revision": track.revision,
+                "next_review_at": track.next_review_at.isoformat() if track.next_review_at else None,
+            }
+        )
+        # 同一代码可能有多条长线假设：行级字段取「主跟踪」（已确认优先、再按复核日早）
+        primary = track_objects.get(track.code)
+        if primary is None or _longterm_primary_key(track) < _longterm_primary_key(primary):
+            track_objects[track.code] = track
+            entry.update(
+                {
+                    "track_id": track.track_id,
+                    "revision": track.revision,
+                    "hypothesis_key": track.hypothesis_key,
+                    "hypothesis": track.hypothesis or "",
+                    "status": track.status,
+                    "branch": track.branch,
+                    "last_checked_at": track.last_checked_at.isoformat() if track.last_checked_at else None,
+                    "next_review_at": track.next_review_at.isoformat() if track.next_review_at else None,
+                }
+            )
 
     codes: List[str] = list(track_map)
     for code in _longterm_watchlist():
@@ -1715,19 +2192,28 @@ def _longterm_changes(as_of: str, limit: int = 20) -> Dict[str, Any]:
     if not codes:
         return {
             "status": "limited",
-            "reason": "还没有长线跟踪，也没有关注池：在「⑧ 今天待处理」里对一只票点「确认跟」（或建 horizon=long 的跟踪）就会出现在这里；"
-                      "临时想看某只票的证据，把代码加进 config/workbench_longterm.json 的 watch_codes。",
+            "reason": "当前没有长线关注对象：config/workbench_longterm.json 的 "
+                      "watch_codes 为空，research_tracks 里也没有 horizon=long 的跟踪记录。"
+                      "把代码加进 watch_codes 只会补该票的业绩／机构／户数证据，不会建跟踪；"
+                      "研究页的「确认跟」只更新已有研究案的复核状态，也不会创建长线跟踪。",
+            "tracking_count": 0,
+            "hypothesis_options": _longterm_hypothesis_options(),
+            "default_review_days": _longterm_review_days(),
             "rows": [],
         }
 
     rows = []
     for code in codes[:limit]:
         base_row = track_map.get(code, {"code": code, "hypothesis_key": "", "hypothesis": ""})
+        track = track_objects.get(code)
         try:
             card = build_profile_card(code, as_of=as_of)
             sections = card.get("sections") or {}
         except Exception as exc:  # noqa: BLE001 - 单票失败不阻断长线区
-            rows.append({**base_row, "evidence_status": "error", "evidence_reason": str(exc)[:120]})
+            rows.append({
+                **base_row, "evidence_status": "error", "evidence_reason": str(exc)[:120],
+                "disclosure": {"status": "error", "reason": "证据读取失败，待更新；请稍后重试"},
+            })
             continue
         earnings = sections.get("earnings") or {}
         institution = sections.get("institution") or {}
@@ -1739,6 +2225,17 @@ def _longterm_changes(as_of: str, limit: int = 20) -> Dict[str, Any]:
                 "name": (basis.get("data") or {}).get("name"),
                 "industry": (basis.get("data") or {}).get("industry"),
                 "evidence_status": "ok",
+                "tracked": track is not None,
+                "disclosure": disclosure_state(service, track, sections=sections) if track is not None else {
+                    "status": "not_tracked",
+                    "parts": {},
+                    "description": "",
+                    "fingerprint_at": None,
+                    "is_change": False,
+                    "has_new_disclosure": False,
+                    "last_checked_at": None,
+                    "reason": "来自 watch_codes 关注池，没有跟踪记录，因此不做披露差异判定",
+                },
                 "earnings": {
                     "status": earnings.get("status"),
                     "report_period": earnings.get("report_period"),
@@ -1767,8 +2264,13 @@ def _longterm_changes(as_of: str, limit: int = 20) -> Dict[str, Any]:
     return {
         "status": "ok",
         "count": len(rows),
+        "tracking_count": sum(len(item["review_tracks"]) for item in track_map.values()),
+        "hypothesis_options": _longterm_hypothesis_options(),
+        "default_review_days": _longterm_review_days(),
         "rows": rows,
-        "limitation": "业绩按已公告报告期、机构按已披露十大流通股东；权重变化不等于主动加减仓",
+        "limitation": "业绩按已公告报告期、机构按已披露十大流通股东；权重变化不等于主动加减仓；"
+                      "「有新披露」= 有效披露日期前进且晚于人工复核时间；仅比较本地已缓存记录，"
+                      "缺失或日期回退不覆盖有效基线，缓存未变不代表已核实没有新公告",
     }
 
 
@@ -1893,15 +2395,34 @@ def _hot_board(anchor: str, *, latest_trade: Optional[str] = None) -> Dict[str, 
     ``anchor`` 是热度快照的自然日（周六也看当天热度）；行情类字段（涨幅、涨停/炸板、
     连板、换手）只能按交易日解释，用 ``quote_date`` 单独返回。
     """
-    from src.services.hot_board_service import latest_hot_board, resolve_quote_date
+    from src.services.hot_board_service import is_empty_payload, latest_hot_board, load_hot_board, resolve_quote_date
 
     payload = latest_hot_board(anchor)
     today = date.today().isoformat()
     trade_day = latest_trade or _latest_trade_date(today)
+    # 当天这轮抓取失败（两榜都没返回）时，latest 会跳过它退回上一份：
+    # 这里把失败原因带出去，别让「抓取失败」看起来像「今天没热点」。
+    attempt = load_hot_board(anchor)
+    grab_failed_note = ""
+    if attempt is not None and is_empty_payload(attempt):
+        failures = "；".join(str(item)[:80] for item in (attempt.get("failures") or [])[:2])
+        grab_failed_note = f"{anchor} 这轮热榜没抓到（{failures or '接口无返回'}）"
     if not payload:
+        if grab_failed_note:
+            return {
+                "status": "pending",
+                "reason": f"{grab_failed_note}；点「刷新热榜」重试，或稍后再跑 scripts/build_hot_board.py",
+                "grab_failed": True,
+                "rows": [],
+                "up_rows": [],
+                "hot_concepts": [],
+                "today": today,
+                "today_is_trading": trade_day == today,
+            }
         return {
             "status": "pending",
             "reason": "还没有热榜快照（运行 scripts/build_hot_board.py --as-of <日期>）",
+            "grab_failed": False,
             "rows": [],
             "up_rows": [],
             "hot_concepts": [],
@@ -1912,7 +2433,9 @@ def _hot_board(anchor: str, *, latest_trade: Optional[str] = None) -> Dict[str, 
     quote_date = str(payload.get("quote_date") or resolve_quote_date(as_of) or as_of)
     stale = as_of != anchor
     calendar_note = ""
-    if trade_day != today:
+    # 只有「行情口径确实不是今天」才提示休市；交易日历对未知日期容易误判，
+    # 用快照自己的 quote_date 判断，避免出现「非交易日…按上一交易日（同一天）」。
+    if quote_date != today:
         calendar_note = (
             f"{today} 非交易日：热榜/快讯是当天数据，"
             f"涨幅、涨停/炸板、连板、换手按上一交易日 {quote_date} 解释"
@@ -1923,8 +2446,12 @@ def _hot_board(anchor: str, *, latest_trade: Optional[str] = None) -> Dict[str, 
         "as_of": as_of,
         "quote_date": quote_date,
         "today": today,
-        "today_is_trading": trade_day == today,
+        # 与 calendar_note 同源：以快照的行情口径判断，不用可能缺数据的交易日历
+        "today_is_trading": quote_date == today,
         "calendar_note": calendar_note,
+        "grab_failed_note": (
+            f"{grab_failed_note}，下面是 {as_of} 的快照" if grab_failed_note and stale else ""
+        ),
         "generated_at": payload.get("generated_at"),
         "source": payload.get("source"),
         "rows": payload.get("rows") or [],
@@ -2061,6 +2588,7 @@ def workbench_profile(
                 "status": track.status,
                 "horizon": track.horizon,
                 "business_layer": track.business_layer,
+                "revision": track.revision,
                 "hypothesis": track.hypothesis or "",
                 "invalidation": track.invalidation or "",
                 "next_review_at": track.next_review_at.isoformat() if track.next_review_at else None,

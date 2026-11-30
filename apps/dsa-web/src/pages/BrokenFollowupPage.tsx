@@ -142,7 +142,25 @@ const FollowupTable: React.FC<{
                   {row.code}
                 </Link>
               </td>
-              <td>{row.name ?? '—'}</td>
+              <td>
+                <span className="inline-flex flex-wrap items-center gap-1">
+                  <span>{row.name ?? '—'}</span>
+                  {row.reseal?.sealed_again ? (
+                    <span
+                      className={`rounded px-1 text-[10px] ${
+                        row.reseal.within_window
+                          ? 'bg-amber-100 text-amber-700'
+                          : 'bg-elevated text-muted-foreground'
+                      }`}
+                      title={`炸板后 ${row.reseal.days_after ?? '—'} 个交易日再次收盘涨停（${row.reseal.first_date ?? '—'}${
+                        (row.reseal.times ?? 1) > 1 ? `，共 ${row.reseal.times} 次` : ''
+                      }）`}
+                    >
+                      {row.reseal.days_after ?? '—'} 日后涨停
+                    </span>
+                  ) : null}
+                </span>
+              </td>
               <td title={(row.score_reasons ?? []).join('；')}>
                 {row.grade === '重点观察' ? (
                   <Badge variant="success">{row.score ?? '—'} 重点</Badge>
@@ -349,6 +367,14 @@ export const BrokenFollowupPage: React.FC = () => {
               ) : null}
               <span className="text-rose-600">大单承接 {data.summary.supported ?? 0}</span>
               <span className="text-emerald-600">大单出货 {data.summary.dumped ?? 0}</span>
+              {(data.summary.resealed ?? 0) > 0 ? (
+                <span className="text-amber-700">
+                  后来又涨停 {data.summary.resealed} 个（其中 {data.summary.resealed_within_window ?? 0} 个在{
+                    data.summary.observe_window_days ?? 5
+                  }{' '}
+                  个交易日内）
+                </span>
+              ) : null}
             </div>
             <p className="mt-2 text-xs text-muted-foreground">
               观察窗口 {DAY_COLUMNS} 个交易日：窗口内任一日涨幅 ≥5% 或相对炸板日收盘累计 ≥3% 记「已触发」；

@@ -206,8 +206,31 @@ export type WorkbenchHotBoardRow = {
   } | null;
 };
 
-export type WorkbenchHotBoard = {
+/** 「近 N 日炸过板、今天涨停」的交叉名单：只描述事实，不给买卖结论。 */
+export type WorkbenchRecentBreaks = {
   status: string;
+  reason?: string;
+  as_of?: string;
+  window_days?: number;
+  limit_up_total?: number;
+  matched?: number;
+  ratio_pct?: number | null;
+  limitation?: string;
+  rows?: Array<{
+    code: string;
+    name: string;
+    break_date: string;
+    break_count: number;
+    break_close?: number | null;
+    seal_close?: number | null;
+    first_seal?: string;
+    amount_yi?: number | null;
+    ret_from_break_pct?: number | null;
+    days_since_break?: number | null;
+  }>;
+};
+
+export type WorkbenchHotBoard = {  status: string;
   reason?: string;
   stale?: boolean;
   as_of?: string;
@@ -219,6 +242,9 @@ export type WorkbenchHotBoard = {
   today_is_trading?: boolean;
   /** 休市时的说明：「2026-11-28 非交易日：热榜是当天数据，涨幅按 11-27」 */
   calendar_note?: string;
+  /** 当天这轮抓取失败、退回上一份快照时的说明（抓取失败 ≠ 今天没热点） */
+  grab_failed_note?: string;
+  grab_failed?: boolean;
   generated_at?: string;
   source?: string;
   rows?: WorkbenchHotBoardRow[];
@@ -364,6 +390,14 @@ export type WorkbenchFollowupRow = {
   turnover?: number | null;
   limit_stat?: string | null;
   base_close?: number | null;
+  /** 炸板后是否又收盘涨停（能不能低吸的第一层事实） */
+  reseal?: {
+    sealed_again: boolean;
+    first_date?: string | null;
+    days_after?: number | null;
+    times?: number;
+    within_window?: boolean;
+  };
   funds: {
     source?: string;
     main?: number | null;
@@ -481,6 +515,12 @@ export type WorkbenchBrokenFollowup = {
     grades?: Record<string, number>;
     repeat_touch?: number;
     first_touch?: number;
+    /** 炸板后又收盘涨停的事件数（不区分窗口） */
+    resealed?: number;
+    /** 其中落在观察窗口内的 */
+    resealed_within_window?: number;
+    /** 观察窗口（交易日），与 resealed_within_window 同口径 */
+    observe_window_days?: number;
   };
   watchlist?: WorkbenchTouchWatch[];
   hot_industries?: { industry: string; count: number }[];
@@ -746,6 +786,26 @@ export type WorkbenchReviewLedger = {
   generated_from?: string;
 };
 
+export const REVIEW_DELAY_DAYS = 7;
+
+export type TrackReviewTarget = {
+  track_id: string;
+  hypothesis_key: string;
+  status: string;
+  revision: number;
+};
+
+export type TrackReviewDecision = 'continue' | 'extend' | 'close';
+
+export type TrackReviewResult = {
+  ok: boolean;
+  track_id: string;
+  action_id: string;
+  revision: number;
+  status: string;
+  next_review_at: string | null;
+};
+
 export type WorkbenchResearchObserveRow = {
   code?: string | null;
   name?: string | null;
@@ -784,8 +844,11 @@ export type WorkbenchResearchObserve = {
   changed?: number;
   total?: number;
   rows?: WorkbenchResearchObserveRow[];
+  /** 与 changed 同口径，从全量中筛选后再裁剪，不是在 rows 上重算。 */
+  changed_rows?: WorkbenchResearchObserveRow[];
   waiting?: Array<{
     track_id: string;
+    review_tracks?: TrackReviewTarget[];
     code: string;
     name?: string;
     hypothesis_key: string;
@@ -859,6 +922,11 @@ export type WorkbenchHome = {
   data_coverage?: { date?: string | null; bars?: number; peak?: number; ratio?: number };
   /** 后端缓存标记：true 表示直接返回了缓存结果（进程内 5 分钟 / 磁盘 30 分钟） */
   cached?: boolean;
+  /** 磁盘缓存已过期：先返回上一轮结果，后端正在后台重算（stale-while-revalidate） */
+  stale?: boolean;
+  /** 是否已排上后台重算（同 key 每分钟最多一次） */
+  rebuilding?: boolean;
+  stale_reason?: string;
   generated_at?: string;
   cache_ttl_seconds?: number;
   market: WorkbenchMarket;
@@ -880,6 +948,8 @@ export type WorkbenchHome = {
     source_health?: WorkbenchSourceHealth;
     lhb?: WorkbenchLhb;
     review_ledger?: WorkbenchReviewLedger;
+    /** 近 N 日炸过板、今天涨停的交叉名单（炸板跟踪能不能低吸的第一层事实） */
+    recent_breaks?: WorkbenchRecentBreaks;
     research_observe?: WorkbenchResearchObserve;
   trigger_scan?: WorkbenchTriggerScan;
     /** §5.1 步骤回执：失败/缺失会同时进 limitations */
@@ -913,14 +983,28 @@ export type WorkbenchHome = {
       status: string;
       reason?: string;
       count?: number;
+      tracking_count?: number;
       limitation?: string;
+      /** 机构/户数等低频证据是否直接读了磁盘缓存（夜间预热） */
+      from_cache?: boolean;
+      /** 缓存计算时间（ISO） */
+      computed_at?: string;
+      hypothesis_options?: WorkbenchLongtermHypothesis[];
+      default_review_days?: number;
       rows: Array<{
         code: string;
         name?: string | null;
         industry?: string | null;
         hypothesis_key: string;
         hypothesis: string;
+        review_tracks?: TrackReviewTarget[];
         evidence_status?: string;
+        tracked?: boolean;
+        status?: string;
+        branch?: string;
+        last_checked_at?: string | null;
+        next_review_at?: string | null;
+        disclosure?: WorkbenchLongtermDisclosure;
         earnings?: {
           status?: string;
           report_period?: string;
@@ -944,6 +1028,7 @@ export type WorkbenchHome = {
     todos: Array<{
       type: string;
       track_id?: string;
+      review_tracks?: TrackReviewTarget[];
       code: string;
       hypothesis_key: string;
       due?: string | null;
@@ -1148,6 +1233,7 @@ export type WorkbenchTrack = {
   status: string;
   horizon: string;
   business_layer: string;
+  revision: number;
   hypothesis: string;
   invalidation: string;
   next_review_at?: string | null;
@@ -1160,6 +1246,53 @@ export type WorkbenchProfile = {
   sections: Record<string, WorkbenchCardSection>;
   limitations: string[];
   tracks: WorkbenchTrack[];
+};
+
+/** 长线假设分类（config/longterm_hypotheses.json）：建案下拉用，不在页面里写死。 */
+export type WorkbenchLongtermHypothesis = {
+  key: string;
+  label: string;
+  hint?: string;
+};
+
+export type WorkbenchLongtermHypotheses = {
+  status: string;
+  items: WorkbenchLongtermHypothesis[];
+  default_review_days: number;
+  reason?: string;
+};
+
+/** 披露指纹：新披露 / 本地记录未变 / 数据待更新；保留最近人工核验时间。 */
+export type WorkbenchLongtermDisclosure = {
+  status: string;
+  parts?: Record<string, string>;
+  description?: string;
+  fingerprint_at?: string | null;
+  is_change?: boolean;
+  has_new_disclosure?: boolean;
+  last_checked_at?: string | null;
+  reason?: string;
+};
+
+export type WorkbenchLongtermTrack = {
+  track_id: string;
+  code: string;
+  name: string;
+  title: string;
+  hypothesis_key: string;
+  horizon: string;
+  business_layer: string;
+  status: string;
+  hypothesis: string;
+  invalidation: string;
+  next_review_at?: string | null;
+};
+
+export type CreateLongtermTrackResult = {
+  status: 'created' | 'existing';
+  reason?: string;
+  track: WorkbenchLongtermTrack;
+  default_review_days: number;
 };
 
 export type WorkbenchBar = {
@@ -1184,6 +1317,27 @@ export const workbenchApi = {
   async getHome(date?: string, refresh?: boolean): Promise<WorkbenchHome> {
     const { data } = await apiClient.get<WorkbenchHome>('/api/v1/workbench/home', {
       params: { ...(date ? { date } : {}), ...(refresh ? { refresh: true } : {}) },
+    });
+    return data;
+  },
+
+  async reviewTrack(
+    track: TrackReviewTarget,
+    decision: TrackReviewDecision,
+    days?: number,
+    note?: string,
+  ): Promise<TrackReviewResult> {
+    const { data } = await apiClient.post<TrackReviewResult>(
+      `/api/v1/workbench/tracks/${encodeURIComponent(track.track_id)}/review`,
+      { decision, expected_revision: track.revision, ...(days ? { days } : {}), ...(note ? { note } : {}) },
+    );
+    return data;
+  },
+
+  async undoTrackReview(trackId: string, actionId: string, revision: number): Promise<{ ok: boolean; revision: number }> {
+    const { data } = await apiClient.post(`/api/v1/workbench/tracks/${encodeURIComponent(trackId)}/undo`, {
+      action_id: actionId,
+      expected_revision: revision,
     });
     return data;
   },
@@ -1261,6 +1415,23 @@ export const workbenchApi = {
     const { data } = await apiClient.get('/api/v1/workbench/methods', {
       params: date ? { date } : undefined,
     });
+    return data;
+  },
+
+  async getLongtermHypotheses(): Promise<WorkbenchLongtermHypotheses> {
+    const { data } = await apiClient.get<WorkbenchLongtermHypotheses>('/api/v1/workbench/longterm/hypotheses');
+    return data;
+  },
+
+  /** 人工建一条长线跟踪（horizon=long）。同代码同假设重复提交返回既有记录。 */
+  async createLongtermTrack(payload: {
+    code: string;
+    hypothesis_key: string;
+    hypothesis?: string;
+    invalidation?: string;
+    review_days?: number;
+  }): Promise<CreateLongtermTrackResult> {
+    const { data } = await apiClient.post<CreateLongtermTrackResult>('/api/v1/workbench/tracks/longterm', payload);
     return data;
   },
 

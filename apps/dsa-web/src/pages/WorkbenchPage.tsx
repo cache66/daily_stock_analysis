@@ -1,6 +1,6 @@
 import type React from 'react';
 import { useCallback, useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { ArrowRight, CalendarDays, RefreshCw } from 'lucide-react';
 import { AppPage, Badge, Card, InlineAlert, Loading, PageHeader, Tooltip } from '../components/common';
 import {
@@ -10,6 +10,8 @@ import {
   type WorkbenchSourceHealth,
   type WorkbenchTriggerItem,
 } from '../api/workbench';
+import { useTrackReviewActions } from '../hooks/useTrackReviewActions';
+import { TrackReviewActions, TrackReviewFeedback } from '../components/workbench/TrackReviewActions';
 
 const STATUS_TONE: Record<string, 'default' | 'success' | 'warning' | 'danger'> = {
   ok: 'success',
@@ -213,7 +215,8 @@ const Sparkline: React.FC<{ points?: number[] }> = ({ points }) => {
 };
 
 export const WorkbenchPage: React.FC = () => {
-  const [date, setDate] = useState('');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const date = searchParams.get('date') ?? '';
   const [data, setData] = useState<WorkbenchHome | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -230,6 +233,7 @@ export const WorkbenchPage: React.FC = () => {
   const [hotRefreshing, setHotRefreshing] = useState(false);
   // 个股快讯：收盘后新闻还在更新 + 需要按多空筛
   const [newsRefreshing, setNewsRefreshing] = useState(false);
+  const [newsError, setNewsError] = useState<string | null>(null);
   const [newsPolarity, setNewsPolarity] = useState<string>('全部');
   // ④ 涨停 / ③ 炸板两张表支持点表头排序；默认沿用后端口径（主动性 / 炸板次数）
   const [limitUpSort, setLimitUpSort] = useState<SortState>({ key: 'initiative', dir: 'desc' });
@@ -247,6 +251,8 @@ export const WorkbenchPage: React.FC = () => {
     }
   }, [date]);
 
+  const trackActions = useTrackReviewActions(() => load(true));
+
   const refreshHotBoard = useCallback(async () => {
     setHotRefreshing(true);
     try {
@@ -262,12 +268,16 @@ export const WorkbenchPage: React.FC = () => {
   // 快讯快照是夜间抓的，收盘后仍在更新：给一个手动重抓入口（只抓不评估，约 5~10 秒）
   const refreshStockNews = useCallback(async () => {
     setNewsRefreshing(true);
+    setNewsError(null);
     try {
       const result = await workbenchApi.refreshStockNews(date || undefined);
-      if (!result.ok) setError(result.reason ? `快讯刷新失败：${result.reason}` : '快讯刷新失败');
+      if (!result.ok) {
+        setNewsError(result.reason ? `快讯刷新失败：${result.reason}` : '快讯刷新失败');
+        return;
+      }
       await load(true);
     } catch (exc) {
-      setError(exc instanceof Error ? exc.message : String(exc));
+      setNewsError(exc instanceof Error ? exc.message : String(exc));
     } finally {
       setNewsRefreshing(false);
     }
@@ -279,27 +289,42 @@ export const WorkbenchPage: React.FC = () => {
 
   const review = data?.sections.market_review ?? null;
   const brief = data?.sections.broken_followup_brief ?? null;
+  const recentBreaks = data?.sections.recent_breaks ?? null;
+  // ④ 涨停榜里标出「近 N 日炸过板」：炸板→再涨停是炸板跟踪最常被问的链路
+  const recentBreakMap = new Map((recentBreaks?.rows ?? []).map((item) => [item.code, item]));
+  const contextDate = date || data?.review_as_of || data?.as_of || '';
 
   return (
     <AppPage>
       <PageHeader
         title="每日复盘"
-        description="先看今天谁封住、谁炸了、板块怎么走；再看热榜 / 聚焦池 / 强势票挑出十几只；研究案与待办收在折叠区"
+        description="先看今天谁封住、谁炸了、板块怎么走；再看热榜 / 聚焦池 / 强势票挑出十几只；研究案与待办在独立研究页处理"
         actions={
-          <div className="flex items-center gap-2">
-            <CalendarDays className="h-4 w-4 text-muted-foreground" />
+          <div className="flex flex-wrap items-center gap-2">
+            <CalendarDays className="h-4 w-4 shrink-0 text-muted-foreground" />
             <input
               type="date"
-              value={date}
-              onChange={(event) => setDate(event.target.value)}
+              value={date || data?.review_as_of || data?.as_of || ''}
+              onChange={(event) => {
+                const next = new URLSearchParams(searchParams);
+                if (event.target.value) next.set('date', event.target.value);
+                else next.delete('date');
+                setSearchParams(next);
+              }}
               className="rounded-md border border-input bg-background px-2 py-1 text-sm"
               aria-label="切换交易日"
             />
+            <button type="button" className="shrink-0 whitespace-nowrap text-sm text-primary disabled:opacity-50" disabled={!date}
+              onClick={() => {
+                const next = new URLSearchParams(searchParams);
+                next.delete('date');
+                setSearchParams(next);
+              }}>最新</button>
             <button
               type="button"
               onClick={() => void load(true)}
               title="强制重算（默认直接读缓存）"
-              className="inline-flex items-center gap-1 rounded-md border border-input px-2 py-1 text-sm hover:bg-accent"
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-input px-2 py-1 text-sm hover:bg-accent"
             >
               <RefreshCw className="h-3.5 w-3.5" /> 重算
             </button>
@@ -308,6 +333,18 @@ export const WorkbenchPage: React.FC = () => {
       />
 
       {loading ? <Loading /> : null}
+      {data?.stale ? (
+        <div className="mb-3 flex flex-wrap items-center gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+          <span>{data.stale_reason ?? '缓存已过期，正在后台重算（先显示上一轮结果）'}</span>
+          <button
+            type="button"
+            className="rounded border border-amber-400 px-2 py-0.5 hover:bg-amber-100"
+            onClick={() => void load(true)}
+          >
+            立即重算
+          </button>
+        </div>
+      ) : null}
       {error ? <InlineAlert variant="danger" title="加载失败" message={error} /> : null}
 
       {data && review ? (
@@ -567,7 +604,7 @@ export const WorkbenchPage: React.FC = () => {
                         return (
                           <tr key={row.code} className="border-t border-border/50">
                             <td className="py-1">
-                              <Link className="text-primary hover:underline" to={`/workbench/stock/${row.code}?as_of=${review.as_of}`}>
+                              <Link className="text-primary hover:underline" to={`/workbench/stock/${row.code}?as_of=${review.as_of}&date=${contextDate}`}>
                                 {row.code}
                               </Link>
                             </td>
@@ -697,11 +734,23 @@ export const WorkbenchPage: React.FC = () => {
                       return (
                         <tr key={row.code} className="border-t border-border/50">
                           <td className="py-1">
-                            <Link className="text-primary hover:underline" to={`/workbench/stock/${row.code}?as_of=${review.as_of}`}>
+                            <Link className="text-primary hover:underline" to={`/workbench/stock/${row.code}?as_of=${review.as_of}&date=${contextDate}`}>
                               {row.code}
                             </Link>
                           </td>
-                          <td>{row.name}</td>
+                          <td>
+                            <span className="inline-flex flex-wrap items-center gap-1">
+                              <span>{row.name}</span>
+                              {recentBreakMap.has(row.code) ? (
+                                <span
+                                  className="rounded bg-amber-100 px-1 text-[10px] text-amber-700"
+                                  title={`${recentBreakMap.get(row.code)?.break_date} 炸板 ${recentBreakMap.get(row.code)?.break_count} 次，炸板日收盘→今天 ${recentBreakMap.get(row.code)?.ret_from_break_pct ?? '—'}%`}
+                                >
+                                  {recentBreakMap.get(row.code)?.days_since_break ?? '—'} 日前炸板
+                                </span>
+                              ) : null}
+                            </span>
+                          </td>
                           <td title={(init.reasons ?? []).join('；')}>
                             {init.score == null ? (
                               <span className="text-muted-foreground">数据不足</span>
@@ -810,6 +859,9 @@ export const WorkbenchPage: React.FC = () => {
                   {hot.calendar_note ? (
                     <p className="mb-2 text-xs text-muted-foreground">{hot.calendar_note}</p>
                   ) : null}
+                  {hot.grab_failed_note ? (
+                    <p className="mb-2 text-xs text-amber-600">{hot.grab_failed_note}</p>
+                  ) : null}
                   {hot.stale ? (
                     <p className="mb-2 text-xs text-muted-foreground">
                       当前显示 {hot.as_of} 的热度快照
@@ -893,7 +945,11 @@ export const WorkbenchPage: React.FC = () => {
                           </span>
                         </div>
                         {group.rows.length === 0 ? (
-                          <p className="text-xs text-muted-foreground">这一组今天为空</p>
+                          <p className="text-xs text-amber-600">
+                            {(hot.failures ?? []).length > 0
+                              ? `这一组这次没抓到：${(hot.failures ?? []).slice(0, 2).join('；')}`
+                              : '这一组今天为空'}
+                          </p>
                         ) : (
                           <div className="max-h-[340px] overflow-y-auto">
                             <table className="w-full text-left text-xs">
@@ -916,7 +972,7 @@ export const WorkbenchPage: React.FC = () => {
                                     <td>
                                       <Link
                                         className="text-primary hover:underline"
-                                        to={`/workbench/stock/${row.code}?as_of=${data.as_of}`}
+                                        to={`/workbench/stock/${row.code}?as_of=${data.as_of}&date=${contextDate}`}
                                       >
                                         {row.code}
                                       </Link>
@@ -986,7 +1042,7 @@ export const WorkbenchPage: React.FC = () => {
                   <p className="mt-2 text-xs text-muted-foreground">
                     热度关键词是东财给个股绑定的概念标签 + 热度值，客观但不等于是涨因。名字后面的「⑥ 聚焦 / ⑧ 强势 /
                     ⑧ 领涨」表示这只票同时出现在对应名单里；涨停股还会带出连板数、涨停统计、行业、换手与成交额。
-                    名字下面的「为什么热」是用 **今天可核对的事实** 拼的：今日涨停（含涨幅）、近 5 日涨幅、龙虎榜净买、
+                    名字下面的「为什么热」是用今天可核对的事实拼的：今日涨停（含涨幅）、近 5 日涨幅、龙虎榜净买、
                     相关快讯标题、概念标签；悬停看完整证据。东财涨停池不返回「涨停原因」，所以这里不给涨因结论。
                     顽主杯（淘股吧实盘赛）持仓明细需登录，本仓库不抓。
                   </p>
@@ -1015,6 +1071,28 @@ export const WorkbenchPage: React.FC = () => {
                 {brief?.reason ?? '炸板后跟踪还没生成，进独立页面会现算（较慢）'}
               </p>
             )}
+            {recentBreaks?.status === 'ok' && (recentBreaks.matched ?? 0) > 0 ? (
+              <div className="mt-2 rounded-md border border-border bg-accent/30 p-2 text-xs">
+                <p>
+                  <b>炸板过又涨停</b>：今天涨停 {recentBreaks.limit_up_total ?? 0} 只里，
+                  <b className="text-rose-600"> {recentBreaks.matched} 只</b>近 {recentBreaks.window_days} 个交易日炸过板
+                  （{recentBreaks.ratio_pct ?? '—'}%）。
+                </p>
+                <p className="mt-1 text-muted-foreground">
+                  {[
+                    ...(recentBreaks.rows ?? []).slice(0, 4).map(
+                      (item) =>
+                        `${item.name}（${item.break_date.slice(5)} 炸板，距今天 ${item.days_since_break ?? '—'} 个交易日，${
+                          item.ret_from_break_pct == null ? '—' : `炸板日收盘→今天 ${item.ret_from_break_pct}%`
+                        }）`,
+                    ),
+                  ].join('；')}
+                </p>
+                <p className="mt-1 text-[11px] text-muted-foreground">
+                  {recentBreaks.limitation ?? ''}
+                </p>
+              </div>
+            ) : null}
             <Link
               className="mt-3 inline-flex items-center gap-1 rounded-md border border-input px-3 py-1 text-sm text-primary hover:bg-accent"
               to={`/workbench/broken-followup?date=${data.review_as_of ?? data.as_of}`}
@@ -1088,7 +1166,7 @@ export const WorkbenchPage: React.FC = () => {
                             <td className="py-1">
                               <Link
                                 className="text-primary hover:underline"
-                                to={`/workbench/stock/${row.code}?as_of=${data.as_of}`}
+                                to={`/workbench/stock/${row.code}?as_of=${data.as_of}&date=${contextDate}`}
                               >
                                 {row.code}
                               </Link>
@@ -1128,12 +1206,27 @@ export const WorkbenchPage: React.FC = () => {
                 : '个股快讯（和我在看的票相关）'
             }
           >
+            <div className="mb-2 flex flex-wrap items-center gap-2">
+              <Tooltip className="ml-auto" content="快照是夜间抓的，收盘后新闻还在更新：这里只重抓快讯，不做 AI 评估">
+                <button
+                  type="button"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-input px-2 py-0.5 text-xs hover:bg-accent disabled:opacity-50"
+                  disabled={newsRefreshing || data.sections.stock_news?.status === 'no_watchlist'}
+                  onClick={() => void refreshStockNews()}
+                >
+                  <RefreshCw className={`h-3 w-3 ${newsRefreshing ? 'animate-spin' : ''}`} />
+                  {newsRefreshing ? '抓取中…' : '刷新快讯'}
+                </button>
+              </Tooltip>
+            </div>
+            {newsError ? <p role="alert" className="mb-2 text-sm text-[hsl(var(--color-danger-alert-text))]">{newsError}</p> : null}
             {(() => {
               const stockNews = data.sections.stock_news;
-              if (!stockNews || stockNews.status === 'pending' || stockNews.status === 'no_watchlist') {
+              if (!stockNews || stockNews.status !== 'ok') {
                 return (
                   <p className="text-sm text-muted-foreground">
                     {stockNews?.reason ?? '当日快讯未抓取'}
+                    {stockNews?.status === 'no_watchlist' ? '；当前没有关注对象，重复抓取不会生成关注对象。' : ''}
                   </p>
                 );
               }
@@ -1172,16 +1265,7 @@ export const WorkbenchPage: React.FC = () => {
                         : ''}
                       {latestAt ? ` · 最新 ${latestAt.slice(5, 16)}` : ''}。
                     </p>
-                    <button
-                      type="button"
-                      className="ml-auto inline-flex shrink-0 items-center gap-1 rounded-md border border-input px-2 py-0.5 text-xs hover:bg-accent disabled:opacity-50"
-                      disabled={newsRefreshing}
-                      onClick={() => void refreshStockNews()}
-                      title="快照是夜间抓的，收盘后新闻还在更新：这里只重抓快讯，不做 AI 评估"
-                    >
-                      <RefreshCw className={`h-3 w-3 ${newsRefreshing ? 'animate-spin' : ''}`} />
-                      {newsRefreshing ? '抓取中…' : '刷新快讯'}
-                    </button>
+
                   </div>
                   <div className="mt-2 flex flex-wrap items-center gap-1">
                     {chips.map((chip) => {
@@ -1247,7 +1331,7 @@ export const WorkbenchPage: React.FC = () => {
                           <Link
                             key={`${code}-${index}`}
                             className="shrink-0 text-primary hover:underline"
-                            to={`/workbench/stock/${code}?as_of=${data.as_of}`}
+                            to={`/workbench/stock/${code}?as_of=${data.as_of}&date=${contextDate}`}
                           >
                             {code} {item.names?.[index] ?? ''}
                           </Link>
@@ -1399,7 +1483,7 @@ export const WorkbenchPage: React.FC = () => {
                                               <td className="py-0.5">
                                                 <Link
                                                   className="text-primary hover:underline"
-                                                  to={`/workbench/stock/${detail.code}?as_of=${data.as_of}`}
+                                                  to={`/workbench/stock/${detail.code}?as_of=${data.as_of}&date=${contextDate}`}
                                                 >
                                                   {detail.code}
                                                 </Link>
@@ -1495,8 +1579,8 @@ export const WorkbenchPage: React.FC = () => {
               return (
                 <>
                   <p className="text-xs text-muted-foreground">
-                    三条线取交集：**注意力**（人气榜/飙升榜）＋ **资金**（龙虎榜净买、涨停主动性）＋
-                    **结构**（跑赢全市场、站稳 MA20）。只回答「今天先看哪几只」，不是买卖建议。
+                    三条线取交集：注意力（人气榜/飙升榜）＋ 资金（龙虎榜净买、涨停主动性）＋
+                    结构（跑赢全市场、站稳 MA20）。只回答「今天先看哪几只」，不是买卖建议。
                   </p>
                   {focus.stale ? (
                     <p className="mt-1 text-xs text-amber-600">当前显示 {focus.as_of} 的快照（不是所选交易日）</p>
@@ -1534,7 +1618,7 @@ export const WorkbenchPage: React.FC = () => {
                               <td>
                                 <Link
                                   className="text-primary hover:underline"
-                                  to={`/workbench/stock/${row.code}?as_of=${data.as_of}`}
+                                  to={`/workbench/stock/${row.code}?as_of=${data.as_of}&date=${contextDate}`}
                                 >
                                   {row.code}
                                 </Link>
@@ -1577,7 +1661,7 @@ export const WorkbenchPage: React.FC = () => {
                 {data.sections.shortline.map((method) => (
                   <Link
                     key={method.id}
-                    to={`/workbench/shortline?method=${method.id}`}
+                    to={`/workbench/shortline?method=${method.id}&date=${contextDate}`}
                     className="rounded-lg border border-border p-3 transition hover:bg-accent"
                   >
                     <div className="flex items-center justify-between">
@@ -1603,20 +1687,92 @@ export const WorkbenchPage: React.FC = () => {
           </Card>
 
           <Card title="⑦ 长线公司有什么新变化">
+            <TrackReviewFeedback actions={trackActions} />
             {data.sections.longterm_changes.status !== 'ok' ? (
-              <p className="text-sm text-muted-foreground">{data.sections.longterm_changes.reason}</p>
+              <>
+                <p className="text-sm text-muted-foreground">{data.sections.longterm_changes.reason}</p>
+                <p className="mt-2 text-xs text-muted-foreground">
+                  建长线跟踪：点下面任意股票代码进个股页，在「长线跟踪（horizon=long）」里选假设分类即可。
+                </p>
+              </>
             ) : (
-              <ul className="space-y-1 text-sm">
-                {data.sections.longterm_changes.rows.slice(0, 8).map((row) => (
-                  <li key={`${row.code}-${row.hypothesis_key}`}>
-                    <Link className="text-primary hover:underline" to={`/workbench/stock/${row.code}?as_of=${data.as_of}`}>
-                      {row.code}
-                    </Link>
-                    {row.name ? <span className="ml-1 text-foreground">{row.name}</span> : null}
-                    <span className="ml-2 text-muted-foreground">{row.hypothesis || row.hypothesis_key}</span>
-                  </li>
-                ))}
-              </ul>
+              <>
+                <p className="text-xs text-muted-foreground">
+                  跟踪 {data.sections.longterm_changes.tracking_count ?? 0} 条长线假设 ·
+                  有效披露日期更新才标「有新披露」；仅比较本地已缓存记录，缺数不代表没有新披露
+                  {data.sections.longterm_changes.from_cache && data.sections.longterm_changes.computed_at ? (
+                    <span className="ml-2 text-muted-foreground/80">
+                      （机构/户数证据已于 {data.sections.longterm_changes.computed_at.replace('T', ' ').slice(0, 16)} 算好，源文件未变不重算）
+                    </span>
+                  ) : null}
+                </p>
+                <ul className="mt-1 space-y-1.5 text-sm">
+                  {data.sections.longterm_changes.rows.slice(0, 8).map((row) => {
+                    const disclosure = row.disclosure;
+                    const checkedAt = (disclosure?.last_checked_at ?? disclosure?.fingerprint_at)?.slice(0, 10);
+                    const detail = [
+                      disclosure?.description ? `披露口径：${disclosure.description}` : '',
+                      disclosure?.reason,
+                    ].filter(Boolean).join('；');
+                    // 披露口径里已经写了报告期，就不再单独重复一次
+                    const showReportPeriod =
+                      Boolean(row.earnings?.report_period) && !disclosure?.description?.includes(row.earnings?.report_period ?? '');
+                    return (
+                      <li
+                        key={`${row.code}-${row.hypothesis_key}`}
+                        className="border-b border-border/30 pb-1 last:border-0"
+                      >
+                        <div className="flex flex-wrap items-baseline gap-x-2">
+                          <Link
+                            className="text-primary hover:underline"
+                            to={`/workbench/stock/${row.code}?as_of=${data.as_of}&date=${contextDate}`}
+                          >
+                            {row.code}
+                          </Link>
+                          {row.name ? <span className="text-foreground">{row.name}</span> : null}
+                          <span className="text-muted-foreground">{row.hypothesis || row.hypothesis_key}</span>
+                          {row.status === 'pending' ? (
+                            <span className="rounded bg-elevated px-1 text-[11px] text-muted-foreground">待确认</span>
+                          ) : null}
+                          {disclosure?.has_new_disclosure ? (
+                            <span className="rounded bg-amber-100 px-1 text-[11px] text-amber-700">有新披露</span>
+                          ) : disclosure?.status === 'not_tracked' ? (
+                            <span className="rounded bg-elevated px-1 text-[11px] text-muted-foreground">关注池</span>
+                          ) : disclosure?.status === 'pending' ? (
+                            <span className="text-[11px] text-muted-foreground">尚无披露指纹</span>
+                          ) : disclosure?.status === 'limited' || disclosure?.status === 'error' ? (
+                            <span className="text-[11px] text-muted-foreground">数据待更新</span>
+                          ) : (
+                            <span className="text-[11px] text-muted-foreground">
+                              {disclosure?.last_checked_at
+                                ? `最近核验 ${checkedAt} · 本地披露记录未变化`
+                                : checkedAt
+                                  ? `指纹记录于 ${checkedAt} · 本地披露记录未变化`
+                                  : '尚无披露核验记录'}
+                            </span>
+                          )}
+                        </div>
+                        {(row.review_tracks ?? []).map((track) => (
+                          <div key={track.track_id} className="mt-1 flex flex-wrap items-center gap-2">
+                            {(row.review_tracks?.length ?? 0) > 1 ? <span className="text-xs text-muted-foreground">{track.hypothesis_key}</span> : null}
+                            <TrackReviewActions track={track} actions={trackActions} />
+                          </div>
+                        ))}
+                        <div className="mt-0.5 break-words pl-0 text-[11px] text-muted-foreground">
+                          {[
+                            detail,
+                            showReportPeriod ? `业绩报告期 ${row.earnings?.report_period}` : null,
+                            row.earnings?.profit_yoy != null ? `净利同比 ${row.earnings.profit_yoy}%` : null,
+                            row.next_review_at ? `下次复核 ${row.next_review_at.slice(0, 10)}` : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ') || '—'}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </>
             )}
           </Card>
 
@@ -1670,7 +1826,7 @@ export const WorkbenchPage: React.FC = () => {
                           <td className="py-1">
                             <Link
                               className="text-primary hover:underline"
-                              to={`/workbench/stock/${row.code}?as_of=${data.as_of}`}
+                              to={`/workbench/stock/${row.code}?as_of=${data.as_of}&date=${contextDate}`}
                             >
                               {row.code}
                             </Link>
@@ -1710,7 +1866,7 @@ export const WorkbenchPage: React.FC = () => {
                     <ul className="mt-1 space-y-1 text-xs">
                       {(data.sections.strong_watch?.leader_rows ?? []).map((row) => (
                         <li key={`leader-${row.code}`} className="flex flex-wrap items-baseline gap-2">
-                          <Link className="text-primary hover:underline" to={`/workbench/stock/${row.code}?as_of=${data.as_of}`}>
+                          <Link className="text-primary hover:underline" to={`/workbench/stock/${row.code}?as_of=${data.as_of}&date=${contextDate}`}>
                             {row.code}
                           </Link>
                           <span>{row.name}</span>
@@ -1793,7 +1949,7 @@ export const WorkbenchPage: React.FC = () => {
                   <ul className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs">
                     {(data.sections.trigger_scan?.confirm?.confirmed ?? []).map((item) => (
                       <li key={`confirm-${item.code}`} className="text-emerald-700">
-                        <Link className="text-primary hover:underline" to={`/workbench/stock/${item.code}?as_of=${data.as_of}`}>
+                        <Link className="text-primary hover:underline" to={`/workbench/stock/${item.code}?as_of=${data.as_of}&date=${contextDate}`}>
                           {item.code}
                         </Link>
                         {item.name ? ` ${item.name}` : ''}
@@ -1843,7 +1999,7 @@ export const WorkbenchPage: React.FC = () => {
                               </span>
                               <Link
                                 className="text-primary hover:underline"
-                                to={`/workbench/stock/${item.code}?as_of=${data.as_of}`}
+                                to={`/workbench/stock/${item.code}?as_of=${data.as_of}&date=${contextDate}`}
                               >
                                 {item.code}
                               </Link>
@@ -1918,7 +2074,7 @@ export const WorkbenchPage: React.FC = () => {
                           <ul className="mt-1 flex flex-col gap-y-0.5 text-[11px] text-muted-foreground">
                             {expiredRows.map((item) => (
                               <li key={`${name}-expired-${item.code}`} className="flex flex-wrap items-baseline gap-2">
-                                <Link className="text-primary hover:underline" to={`/workbench/stock/${item.code}?as_of=${data.as_of}`}>
+                                <Link className="text-primary hover:underline" to={`/workbench/stock/${item.code}?as_of=${data.as_of}&date=${contextDate}`}>
                                   {item.code}
                                 </Link>
                                 {item.name ? <span className="text-foreground">{item.name}</span> : null}
@@ -1947,11 +2103,19 @@ export const WorkbenchPage: React.FC = () => {
                     </div>
                   );
                 })}
-                {(data.sections.trigger_scan?.limitations ?? []).map((item) => (
-                  <p key={item} className="mt-2 text-xs text-muted-foreground">
-                    {item}
-                  </p>
-                ))}
+                {/* 口径与回放说明默认收起（用户 2026-11-30：点进去看看就行，不要铺开） */}
+                {(data.sections.trigger_scan?.limitations ?? []).length > 0 ? (
+                  <details className="mt-2">
+                    <summary className="cursor-pointer text-[11px] text-muted-foreground">
+                      口径与回放说明（{data.sections.trigger_scan?.limitations?.length ?? 0} 条，点开看）
+                    </summary>
+                    <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] leading-relaxed text-muted-foreground">
+                      {(data.sections.trigger_scan?.limitations ?? []).map((item) => (
+                        <li key={item}>{item}</li>
+                      ))}
+                    </ul>
+                  </details>
+                ) : null}
               </>
             )}
           </Card>

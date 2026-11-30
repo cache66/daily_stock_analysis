@@ -38,6 +38,7 @@ def _row(
         checked,
         f"signal:hotspot:{code}",
         case_id,
+        1,  # revision
     )
 
 
@@ -155,3 +156,20 @@ def test_pending_cases_are_not_counted_as_overdue() -> None:
     assert summary["cases"] == 1, "只有 tracking/quiescent 算逾期"
     assert summary["pending_due"] == 1
     assert summary["oldest_due"] == "2026-11-10"
+
+
+def test_all_active_orphans_keep_independent_review_identities_in_mixed_case() -> None:
+    rows = [
+        _row(1, "600519", case_id=42, status="pending"),
+        _row(2, "600519", status="pending"),
+        _row(3, "600519", status="quiescent"),
+        _row(4, "600519", status="closed", checked=datetime(2026, 11, 29)),
+    ]
+    case = wb._aggregate_cases("2026-11-30", rows, {})[0]
+    assert case["case_id"] == 42
+    assert case["track_id"] == "track-3", "已关闭的最新记录不是可操作的代表"
+    assert case["review_tracks"] == [
+        {"track_id": "track-2", "hypothesis_key": "signal:hotspot:600519", "status": "pending", "revision": 1},
+        {"track_id": "track-3", "hypothesis_key": "signal:hotspot:600519", "status": "quiescent", "revision": 1},
+    ]
+    assert wb._todos("2026-11-30", cases=[case])[0]["review_tracks"] == case["review_tracks"]

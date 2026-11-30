@@ -276,3 +276,37 @@ def test_waiting_tracks_use_due_date_and_limit(tmp_path: Path, monkeypatch: pyte
     finally:
         DatabaseManager.reset_instance()
         Config.reset_instance()
+
+
+def test_changed_summary_and_rows_are_filtered_before_display_limit(observe_root: Path) -> None:
+    """变化在总明细第20条以外，且仅T+20小于3pp的变化，也不能漏报。"""
+    previous = [
+        {"track_pk": idx, "code": f"{600000 + idx}", "event_date": "2026-10-01",
+         "ret5_pct": 1.0, "ret20_pct": 2.0}
+        for idx in range(25)
+    ]
+    current = [dict(row) for row in previous]
+    # code倒序：变化这两行排在通常明细的末尾。
+    current[0]["ret20_pct"] = 2.1
+    current[1]["ret5_pct"] = 1.01
+    _write_observe(observe_root, "2026-11-19", previous)
+    _write_observe(observe_root, "2026-11-20", current)
+    section = wb._research_observe("2026-11-20")
+    assert section["total"] == 25
+    assert len(section["rows"]) == 20
+    assert all(row["code"] not in {"600000", "600001"} for row in section["rows"])
+    assert section["changed"] == 2
+    assert {row["code"] for row in section["changed_rows"]} == {"600000", "600001"}
+    assert wb._research_observe("2026-11-20", limit=1)["changed"] == 2
+    assert len(wb._research_observe("2026-11-20", limit=1)["changed_rows"]) == 1
+
+
+def test_first_observation_has_no_comparable_changes(observe_root: Path) -> None:
+    _write_observe(observe_root, "2026-11-20", [
+        {"track_pk": 1, "code": "600519", "ret5_pct": 5.0, "ret20_pct": 10.0},
+        {"track_pk": 2, "code": "000001", "ret5_pct": None, "ret20_pct": None},
+    ])
+    section = wb._research_observe("2026-11-20")
+    assert section["total"] == 2
+    assert section["changed"] == 0
+    assert section["changed_rows"] == []

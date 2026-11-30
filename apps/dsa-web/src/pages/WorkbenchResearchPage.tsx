@@ -4,9 +4,8 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { CalendarDays, RefreshCw } from 'lucide-react';
 import { AppPage, Badge, Card, Loading, PageHeader } from '../components/common';
 import { workbenchApi, type WorkbenchHome } from '../api/workbench';
-
-/** 只有较上轮 T+5 变动 ≥N 个百分点才算「有变化」，否则一律归到折叠区。 */
-const CHANGED_MIN_PCT = 3;
+import { useTrackReviewActions } from '../hooks/useTrackReviewActions';
+import { TrackReviewActions, TrackReviewFeedback } from '../components/workbench/TrackReviewActions';
 
 function pctRaw(value?: number | null, digits = 2): string {
   if (value === null || value === undefined) return '—';
@@ -50,6 +49,8 @@ const WorkbenchResearchPage: React.FC = () => {
     void load();
   }, [load]);
 
+  const trackActions = useTrackReviewActions(() => load(true));
+
   const runCaseAction = useCallback(
     async (caseId: number, action: 'track' | 'close' | 'snooze', label: string) => {
       setActingCase(caseId);
@@ -80,7 +81,8 @@ const WorkbenchResearchPage: React.FC = () => {
   const observe = data?.sections.research_observe;
   const todos = data?.sections.todos ?? [];
   const rows = observe?.rows ?? [];
-  const changed = rows.filter((row) => Math.abs(row.delta_ret5_pct ?? 0) >= CHANGED_MIN_PCT);
+  const changed = observe?.changed_rows ?? [];
+  const contextDate = date || data?.review_as_of || data?.as_of || '';
 
   return (
     <AppPage>
@@ -88,11 +90,11 @@ const WorkbenchResearchPage: React.FC = () => {
         title="研究案跟踪"
         description="我之前的假设现在怎么样了：只看有变化的，其它按复核日排队"
         actions={
-          <div className="flex items-center gap-2">
-            <CalendarDays className="h-4 w-4 text-muted-foreground" />
+          <div className="flex flex-wrap items-center gap-2">
+            <CalendarDays className="h-4 w-4 shrink-0 text-muted-foreground" />
             <input
               type="date"
-              value={date}
+              value={date || data?.review_as_of || data?.as_of || ''}
               onChange={(event) => {
                 const next = event.target.value;
                 setSearchParams(next ? { date: next } : {});
@@ -103,13 +105,13 @@ const WorkbenchResearchPage: React.FC = () => {
             <button
               type="button"
               onClick={() => void load(true)}
-              className="inline-flex items-center gap-1 rounded-md border border-input px-2 py-1 text-sm hover:bg-accent"
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-input px-2 py-1 text-sm hover:bg-accent"
             >
               <RefreshCw className="h-3.5 w-3.5" /> 重算
             </button>
             <Link
-              className="inline-flex items-center gap-1 rounded-md border border-input px-2 py-1 text-sm text-primary hover:bg-accent"
-              to={`/workbench${date ? `?date=${date}` : ''}`}
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-input px-2 py-1 text-sm text-primary hover:bg-accent"
+              to={`/workbench${contextDate ? `?date=${contextDate}` : ''}`}
             >
               返回每日复盘
             </Link>
@@ -123,127 +125,142 @@ const WorkbenchResearchPage: React.FC = () => {
         <Card title="加载失败">
           <p className="text-sm text-rose-600">{error}</p>
         </Card>
-      ) : observe?.status === 'pending' ? (
-        <Card title="还没有观察产物">
-          <p className="text-sm text-muted-foreground">
-            {observe?.reason ?? '运行 scripts/observe_research_tracks.py'}
-          </p>
-        </Card>
       ) : (
         <>
-          <Card title="有变化的案">
-            <p className="text-xs text-muted-foreground">
-              观察日 {observe?.as_of ?? '—'}
-              {observe?.previous_as_of ? ` · 对比 ${observe.previous_as_of}` : ' · 首次观察'}
-              {' · '}观察 {observe?.observed ?? 0} 案
-              {' · '}跑满 T+20 {observe?.matured ?? 0} 案
-              {' · '}较上轮 T+5 变动 ≥{CHANGED_MIN_PCT}pct 的 {changed.length} 案
-              {(observe?.quiescent_total ?? 0) > 0
-                ? ` · 已降频 ${observe?.quiescent_total} 案（周查）`
-                : ''}
-            </p>
-            {changed.length === 0 ? (
-              <p className="mt-2 text-sm text-muted-foreground">
-                本轮没有明显变化——研究案按复核日推进，没变化就不用逐只翻。
-              </p>
-            ) : (
-              <table className="mt-2 w-full text-left text-xs">
-                <thead>
-                  <tr className="text-muted-foreground">
-                    <th className="py-1">代码</th>
-                    <th>事件日</th>
-                    <th className="text-right">T+5</th>
-                    <th className="text-right">较上轮</th>
-                    <th className="text-right">T+20</th>
-                    <th>质量</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {changed.map((row) => (
-                    <tr key={`changed-${row.code}-${row.event_date}`} className="border-t border-border/50">
-                      <td className="py-1">
-                        <Link
-                          className="text-primary hover:underline"
-                          to={`/workbench/stock/${row.code}?as_of=${data?.as_of ?? ''}`}
-                        >
-                          {row.code}
-                        </Link>
-                        {row.name ? <span className="ml-1">{row.name}</span> : null}
-                      </td>
-                      <td className="text-muted-foreground">{row.event_date ?? '—'}</td>
-                      <td className="text-right">{pctRaw(row.ret5_pct)}</td>
-                      <td
-                        className={`text-right ${(row.delta_ret5_pct ?? 0) >= 0 ? 'text-rose-600' : 'text-emerald-600'}`}
-                      >
-                        {pctRaw(row.delta_ret5_pct)}
-                      </td>
-                      <td className="text-right">{pctRaw(row.ret20_pct)}</td>
-                      <td className="text-muted-foreground">{row.quality ?? '—'}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </Card>
-
-          <Card title={`全部观察（${rows.length} 案）`}>
-            {rows.length === 0 ? (
+          {observe?.status === 'pending' ? (
+            <Card title="还没有观察产物">
               <p className="text-sm text-muted-foreground">
-                本轮没有可观察的案（新案建好后，下一次后处理才会进观察）。
+                {observe?.reason ?? '运行 scripts/observe_research_tracks.py'}
               </p>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[720px] text-left text-xs">
-                  <thead>
-                    <tr className="text-muted-foreground">
-                      <th className="py-1">代码</th>
-                      <th>事件日</th>
-                      <th className="text-right">T+5</th>
-                      <th className="text-right">较上轮</th>
-                      <th className="text-right">T+20</th>
-                      <th className="text-right">回撤</th>
-                      <th className="text-right">关注</th>
-                      <th>质量</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {rows.map((row) => (
-                      <tr key={`${row.code}-${row.event_date}`} className="border-t border-border/50">
-                        <td className="py-1">
-                          <Link
-                            className="text-primary hover:underline"
-                            to={`/workbench/stock/${row.code}?as_of=${data?.as_of ?? ''}`}
-                          >
-                            {row.code}
-                          </Link>
-                          {row.name ? <span className="ml-1">{row.name}</span> : null}
-                        </td>
-                        <td className="text-muted-foreground">{row.event_date ?? '—'}</td>
-                        <td className="text-right">{pctRaw(row.ret5_pct)}</td>
-                        <td className="text-right">{pctRaw(row.delta_ret5_pct)}</td>
-                        <td className="text-right">{pctRaw(row.ret20_pct)}</td>
-                        <td className="text-right">{pctRaw(row.max_drawdown_pct)}</td>
-                        <td className="text-right">
-                          {row.attention === null || row.attention === undefined
-                            ? '—'
-                            : row.attention.toFixed(0)}
-                        </td>
-                        <td className="text-muted-foreground">{row.quality ?? '—'}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-            <p className="mt-2 text-xs text-muted-foreground">{observe?.limitation}</p>
-            {observe?.external_comment?.status === 'ok' ? (
-              <p className="mt-1 text-xs text-muted-foreground">
-                关注度来自千股千评 {observe.external_comment.trade_date ?? ''}，只作参照，不参与判定。
-              </p>
-            ) : null}
-          </Card>
+            </Card>
+          ) : (
+            <>
+              <Card title="收益有变化的样本">
+                <p className="text-xs text-muted-foreground">
+                  观察日 {observe?.as_of ?? '—'}
+                  {observe?.previous_as_of ? ` · 对比 ${observe.previous_as_of}` : ' · 首次观察'}
+                  {' · '}本轮观察覆盖 {observe?.total ?? 0} 条样本
+                  {' · '}跑满 T+20 {observe?.matured ?? 0} 条
+                  {' · '}较上轮有变化 {observe?.changed ?? 0} 条（T+5／T+20 任一收益变化）
+                  {(observe?.quiescent_total ?? 0) > 0
+                    ? ` · 已降频 ${observe?.quiescent_total} 案（周查）`
+                    : ''}
+                </p>
+                {changed.length === 0 ? (
+                  <p className="mt-2 text-sm text-muted-foreground">
+                    {(observe?.changed ?? 0) > 0
+                      ? '变化统计已返回，明细暂未返回，请重算刷新。'
+                      : observe?.previous_as_of
+                        ? '本轮观察覆盖的样本没有收益变化；假设是否仍成立，按复核日核验。'
+                        : '首次观察，尚无上一轮可比较。'}
+                  </p>
+                ) : (
+                  <>
+                    <p className="mt-1 text-xs text-muted-foreground">变化明细展示 {changed.length} / {observe?.changed ?? 0} 条；差值单位为百分点。</p>
+                    <div className="overflow-x-auto">
+                      <table className="mt-2 w-full min-w-[640px] text-left text-xs">
+                        <thead>
+                          <tr className="text-muted-foreground">
+                            <th className="py-1">代码</th>
+                            <th>事件日</th>
+                            <th className="text-right">T+5</th>
+                            <th className="text-right">T+5 变化</th>
+                            <th className="text-right">T+20</th>
+                            <th className="text-right">T+20 变化</th>
+                            <th>质量</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {changed.map((row) => (
+                            <tr key={`changed-${row.code}-${row.event_date}`} className="border-t border-border/50">
+                              <td className="py-1">
+                                <Link
+                                  className="text-primary hover:underline"
+                                  to={`/workbench/stock/${row.code}?as_of=${data?.as_of ?? ''}&date=${contextDate}`}
+                                >
+                                  {row.code}
+                                </Link>
+                                {row.name ? <span className="ml-1">{row.name}</span> : null}
+                              </td>
+                              <td className="text-muted-foreground">{row.event_date ?? '—'}</td>
+                              <td className="text-right">{pctRaw(row.ret5_pct)}</td>
+                              <td
+                                className={`text-right ${(row.delta_ret5_pct ?? 0) >= 0 ? 'text-rose-600' : 'text-emerald-600'}`}
+                              >
+                                {row.delta_ret5_pct?.toFixed(2) ?? '—'}
+                              </td>
+                              <td className="text-right">{pctRaw(row.ret20_pct)}</td>
+                              <td className="text-right">{row.delta_ret20_pct?.toFixed(2) ?? '—'}</td>
+                              <td className="text-muted-foreground">{row.quality ?? '—'}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
+                )}
+              </Card>
 
-          <Card title={`还没定要不要跟（${todos.length} 条）`}>
+              <Card title={`观察明细（展示 ${rows.length} / ${observe?.total ?? 0} 条）`}>
+                {rows.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">
+                    本轮没有可观察的样本（新建跟踪后，下一次后处理才会进观察）。
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full min-w-[720px] text-left text-xs">
+                      <thead>
+                        <tr className="text-muted-foreground">
+                          <th className="py-1">代码</th>
+                          <th>事件日</th>
+                          <th className="text-right">T+5</th>
+                          <th className="text-right">较上轮（百分点）</th>
+                          <th className="text-right">T+20</th>
+                          <th className="text-right">回撤</th>
+                          <th className="text-right">关注</th>
+                          <th>质量</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {rows.map((row) => (
+                          <tr key={`${row.code}-${row.event_date}`} className="border-t border-border/50">
+                            <td className="py-1">
+                              <Link
+                                className="text-primary hover:underline"
+                                to={`/workbench/stock/${row.code}?as_of=${data?.as_of ?? ''}&date=${contextDate}`}
+                              >
+                                {row.code}
+                              </Link>
+                              {row.name ? <span className="ml-1">{row.name}</span> : null}
+                            </td>
+                            <td className="text-muted-foreground">{row.event_date ?? '—'}</td>
+                            <td className="text-right">{pctRaw(row.ret5_pct)}</td>
+                            <td className="text-right">{row.delta_ret5_pct?.toFixed(2) ?? '—'}</td>
+                            <td className="text-right">{pctRaw(row.ret20_pct)}</td>
+                            <td className="text-right">{pctRaw(row.max_drawdown_pct)}</td>
+                            <td className="text-right">
+                              {row.attention === null || row.attention === undefined
+                                ? '—'
+                                : row.attention.toFixed(0)}
+                            </td>
+                            <td className="text-muted-foreground">{row.quality ?? '—'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+                <p className="mt-2 text-xs text-muted-foreground">{observe?.limitation}</p>
+                {observe?.external_comment?.status === 'ok' ? (
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    关注度来自千股千评 {observe.external_comment.trade_date ?? ''}，只作参照，不参与判定。
+                  </p>
+                ) : null}
+              </Card>
+            </>
+          )}
+          <Card title={`待确认／到期复核（${todos.length} 只）`}>
+            <TrackReviewFeedback actions={trackActions} />
             {(observe?.overdue_summary?.cases ?? 0) > 0 ? (
               <p className="mb-2 text-xs text-rose-600">
                 到期未复核 {observe?.overdue_summary?.cases} 案，最老到期日{' '}
@@ -279,7 +296,7 @@ const WorkbenchResearchPage: React.FC = () => {
                   >
                     <Link
                       className="text-primary hover:underline"
-                      to={`/workbench/stock/${todo.code}?as_of=${data?.as_of ?? ''}`}
+                      to={`/workbench/stock/${todo.code}?as_of=${data?.as_of ?? ''}&date=${contextDate}`}
                     >
                       {todo.code}
                     </Link>
@@ -320,6 +337,12 @@ const WorkbenchResearchPage: React.FC = () => {
                         </button>
                       </span>
                     ) : null}
+                    {(todo.review_tracks ?? []).map((track) => (
+                      <span key={track.track_id} className="flex w-full flex-wrap items-center gap-2 pl-3">
+                        <span className="text-xs text-muted-foreground">这条假设：{track.hypothesis_key}</span>
+                        <TrackReviewActions track={track} actions={trackActions} />
+                      </span>
+                    ))}
                   </li>
                 ))}
               </ul>
@@ -335,6 +358,12 @@ const WorkbenchResearchPage: React.FC = () => {
                     {item.name ? <span className="ml-1">{item.name}</span> : null} 下次看{' '}
                     {item.due ?? '未设置'}
                     {item.invalidation ? ` · 失效条件：${item.invalidation}` : ''}
+                    {(item.review_tracks ?? []).map((track) => (
+                      <div key={track.track_id} className="mt-1 flex flex-wrap items-center gap-2">
+                        <span>这条假设：{track.hypothesis_key}</span>
+                        <TrackReviewActions track={track} actions={trackActions} />
+                      </div>
+                    ))}
                   </li>
                 ))}
               </ul>

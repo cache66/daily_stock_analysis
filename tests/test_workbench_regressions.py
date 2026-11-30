@@ -521,14 +521,20 @@ def test_import_retry_preserves_manual_pending_status(screening):
 def test_real_matrix_wrapper_keeps_exit_contract_and_final_board_order(tmp_path, main_exit, post_exit):
     if not shutil.which("bash") or not shutil.which("flock"):
         pytest.skip("runtime wrapper requires bash/flock")
-    source = Path(__file__).resolve().parents[1] / "data/runtime/matrix_daily.sh"
+    source = Path(__file__).resolve().parents[1] / "scripts/daily/matrix_daily.sh"
     if not source.is_file():
-        pytest.skip("local runtime wrapper is not installed in this checkout")
+        pytest.skip("matrix wrapper is not installed in this checkout")
     script = tmp_path / "matrix.sh"
-    script.write_text("\n".join(
-        f"cd {shlex.quote(str(tmp_path))} || exit 1" if line.startswith("cd ") else line
-        for line in source.read_text().splitlines()
-    ) + "\n")
+
+    def _redirect(line: str) -> str:
+        # 真正的 wrapper 用 BASH_SOURCE 推导仓库根；沙箱里把它钉到 tmp_path
+        if line.startswith("REPO_ROOT=$(cd --"):
+            return f"REPO_ROOT={shlex.quote(str(tmp_path))}"
+        if line.startswith("cd "):
+            return f"cd {shlex.quote(str(tmp_path))} || exit 1"
+        return line
+
+    script.write_text("\n".join(_redirect(line) for line in source.read_text().splitlines()) + "\n")
     tracked_script = Path(__file__).resolve().parents[1] / "scripts/run_workbench_postprocess.sh"
     (tmp_path / "scripts").mkdir()
     shutil.copy2(tracked_script, tmp_path / "scripts/run_workbench_postprocess.sh")

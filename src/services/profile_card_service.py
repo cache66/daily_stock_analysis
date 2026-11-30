@@ -102,6 +102,16 @@ def _basic_map() -> Dict[str, Dict[str, str]]:
     return out
 
 
+def basic_info(code: str) -> Optional[Dict[str, str]]:
+    """stock_basic 快照里该代码的基本信息（name/industry/market/area）。
+
+    给「建案前校验代码是否存在」这类调用用：只读本地 CSV 快照，不联网、不建卡。
+    查不到返回 ``None``，调用方据此拒绝而不是猜。
+    """
+    row = _basic_map().get(str(code or "").strip())
+    return dict(row) if row else None
+
+
 def _basic_section(code: str) -> Dict[str, Any]:
     row = _basic_map().get(code)
     if not row:
@@ -255,24 +265,26 @@ def _earnings_section(code: str, *, as_of: Optional[str]) -> Dict[str, Any]:
             reason="本地无该票财务缓存；运行 scripts/fetch_profile_data.py --earnings --codes <code>",
         )
     rows: List[Dict[str, str]] = []
-    assumed_lag_used = False
+    cutoff = _fmt_date(as_of)
+    if as_of and not cutoff:
+        raise ValueError("as_of 必须是有效日期")
     with path.open(encoding="utf-8") as handle:
         for row in csv.DictReader(handle):
-            ann = str(row.get("ann_date") or "")
+            end = _fmt_date(row.get("end_date"))
+            if not end or (cutoff and end > cutoff):
+                continue
+            ann = _fmt_date(row.get("ann_date"))
             if ann:
-                if as_of and ann > as_of.replace("-", ""):
+                if cutoff and ann > cutoff:
                     continue  # 公告日晚于截止日 → 当时不可知，不能前视
-            elif as_of:
+            elif cutoff:
                 # AKShare 无公告日：用「报告期 + 90 天」保守判定，并在返回里标注这是假设
-                end = str(row.get("end_date") or "")
-                if not _available_after_lag(end, 90, as_of):
-                    assumed_lag_used = True
+                if not _available_after_lag(end.replace("-", ""), 90, cutoff):
                     continue
-                assumed_lag_used = True
             rows.append(row)
     if not rows:
         return _section(STATUS_PENDING, source="fina_indicator", reason="截止日前无已公告报告期")
-    latest = max(rows, key=lambda r: str(r.get("end_date") or ""))
+    latest = max(rows, key=lambda r: _fmt_date(r.get("end_date")) or "")
     data = {
         "revenue_yoy": _round(_f(latest.get("or_yoy")), 2),
         "profit_yoy": _round(_f(latest.get("netprofit_yoy")), 2),
@@ -288,7 +300,7 @@ def _earnings_section(code: str, *, as_of: Optional[str]) -> Dict[str, Any]:
         data=data,
         report_period=_fmt_date(latest.get("end_date")),
         ann_date=_fmt_date(latest.get("ann_date")),
-        available_rule="report_period+90d（公告日未知，保守估计）" if assumed_lag_used else "ann_date",
+        available_rule="ann_date" if _fmt_date(latest.get("ann_date")) else "report_period+90d（公告日未知，保守估计）",
     )
 
 
@@ -309,8 +321,13 @@ def _available_after_lag(end_date: str, lag_days: int, as_of: str) -> bool:
 def _fmt_date(value: Any) -> Optional[str]:
     raw = str(value or "").strip()
     if len(raw) == 8 and raw.isdigit():
-        return f"{raw[:4]}-{raw[4:6]}-{raw[6:]}"
-    return raw or None
+        raw = f"{raw[:4]}-{raw[4:6]}-{raw[6:]}"
+    from datetime import date
+
+    try:
+        return date.fromisoformat(raw).isoformat()
+    except ValueError:
+        return None
 
 
 # --------------------------------------------------------------------------- 股东户数
@@ -464,19 +481,41 @@ def _free_analyse_files() -> List[Tuple[str, Path]]:
     return out
 
 
-def _inst_rows(path: Path, code: str, *, as_of: Optional[str]) -> List[Dict[str, str]]:
-    out: List[Dict[str, str]] = []
+@lru_cache(maxsize=8)
+def _inst_index(path_str: str, mtime: float) -> Dict[str, List[Dict[str, str]]]:
+    """按股票代码索引一份 free_analyse CSV（十大流通股东，全市场约 5 万行）。
+
+    首页长线区会为每只跟踪票取业绩/机构/户数，逐个代码全表扫一遍会变成 O(股票数 ×
+    行数)：实测 5 只票 40 次扫描要 7.5s。这里按文件建索引并缓存，``mtime`` 参与缓存
+    键，文件更新后自动失效。
+    """
+    index: Dict[str, List[Dict[str, str]]] = {}
     try:
-        with path.open(encoding="utf-8") as handle:
+        with Path(path_str).open(encoding="utf-8") as handle:
             for row in csv.DictReader(handle):
-                if str(row.get("股票代码") or "").strip() != code:
+                code = str(row.get("股票代码") or "").strip()
+                if not code:
                     continue
-                ann = _fmt_date(row.get("公告日"))
-                if as_of and ann and ann > as_of:
-                    continue
-                out.append(row)
+                index.setdefault(code, []).append(row)
+    except OSError:
+        return {}
+    return index
+
+
+def _inst_rows(path: Path, code: str, *, as_of: Optional[str]) -> List[Dict[str, str]]:
+    try:
+        mtime = path.stat().st_mtime
     except OSError:
         return []
+    rows = _inst_index(str(path), mtime).get(str(code).strip(), [])
+    if not as_of:
+        return list(rows)
+    out: List[Dict[str, str]] = []
+    for row in rows:
+        ann = _fmt_date(row.get("公告日"))
+        if as_of and ann and ann > as_of:
+            continue
+        out.append(row)
     return out
 
 

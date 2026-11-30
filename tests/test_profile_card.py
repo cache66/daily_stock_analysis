@@ -181,3 +181,20 @@ def test_unknown_code_is_missing_and_cli_exit_code(sandbox, capsys):
     rc = stock_card.main(["999999", "--as-of", "2026-09-25"])
     assert rc == 1
     assert "999999" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("ann_date", ["20261026", "2026-10-26"])
+@pytest.mark.parametrize("cutoff", ["2026-09-01", "20260901", "2026-10-25"])
+def test_earnings_never_reads_future_announcement(sandbox, ann_date, cutoff):
+    _seed_earnings(sandbox, end_date="20260930", ann_date=ann_date)
+    result = pcs._earnings_section("600100", as_of=cutoff)
+    assert result["status"] == "pending"
+
+
+@pytest.mark.parametrize("ann_date", ["20261026", "2026-10-26"])
+def test_earnings_announcement_day_is_inclusive(sandbox, ann_date):
+    _seed_earnings(sandbox, end_date="20260930", ann_date=ann_date)
+    result = pcs._earnings_section("600100", as_of="2026-10-26")
+    assert result["status"] == "ok"
+    assert result["ann_date"] == "2026-10-26"
+    assert result["available_rule"] == "ann_date"

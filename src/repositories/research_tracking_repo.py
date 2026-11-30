@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from sqlalchemy import func, select, update
 
@@ -63,6 +63,8 @@ class ResearchTrackingRepository:
         *,
         status: Optional[str] = None,
         code: Optional[str] = None,
+        horizon: Optional[str] = None,
+        statuses: Optional[Sequence[str]] = None,
         limit: int = 100,
     ) -> List[ResearchTrack]:
         stmt = select(ResearchTrack)
@@ -70,6 +72,10 @@ class ResearchTrackingRepository:
             stmt = stmt.where(ResearchTrack.status == status)
         if code:
             stmt = stmt.where(ResearchTrack.code == code)
+        if horizon:
+            stmt = stmt.where(ResearchTrack.horizon == horizon)
+        if statuses is not None:
+            stmt = stmt.where(ResearchTrack.status.in_(statuses))
         stmt = stmt.order_by(ResearchTrack.updated_at.desc(), ResearchTrack.id.desc()).limit(limit)
         with self.db.get_session() as session:
             return list(session.execute(stmt).scalars().all())

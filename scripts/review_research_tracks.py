@@ -7,7 +7,7 @@
 - 逾期次数 = ``research_track_events`` 里 ``event_type='overdue'`` 的条数（每天最多 1 条）；
 - 连续 ``--threshold``（默认 3）次逾期仍没人复核 → 自动降 ``quiescent`` + 下次复核顺延 7 天，
   **不自动关闭**；
-- 人工 ``continue`` / ``extend`` 会把 ``quiescent`` 拉回 ``tracking``；
+- 人工 ``continue`` 会把 ``quiescent`` 拉回 ``tracking``；``extend`` 只延后，不改状态；
 - 所有决定都写 ``research_track_events(event_type='review')``，错误靠追加纠正。
 
 用法：

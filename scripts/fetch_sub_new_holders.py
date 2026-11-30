@@ -64,10 +64,16 @@ def fetch_with_retry(label: str, fn, *, retries: int = 3, sleep: float = 5.0):
     return None
 
 
-def fetch_quarterly_float_holders() -> None:
-    for quarter in QUARTERS:
+def fetch_quarterly_float_holders(
+    *, quarters: Optional[Iterable[str]] = None, max_age_days: Optional[int] = None,
+) -> List[str]:
+    """默认沿用历史补齐模式；长线调用可指定报告期和缓存有效期。"""
+    failed = []
+    for quarter in QUARTERS if quarters is None else quarters:
         path = OUT / f"free_analyse_{quarter}.csv"
-        if path.exists() and path.stat().st_size > 0:
+        if path.exists() and path.stat().st_size > 0 and (
+            max_age_days is None or _detail_is_fresh(path, max_age_days)
+        ):
             log(f"[SKIP] {path.name} exists")
             continue
         df = fetch_with_retry(
@@ -77,6 +83,9 @@ def fetch_quarterly_float_holders() -> None:
         if df is not None and not df.empty:
             df.to_csv(path, index=False)
             log(f"[SAVE] {path}")
+        else:
+            failed.append(quarter)
+    return failed
 
 
 def fetch_institute_hold() -> None:
@@ -227,10 +236,11 @@ def fetch_gdhs_detail_codes(
     *,
     force: bool = False,
     max_age_days: int = DETAIL_MAX_AGE_DAYS,
-) -> None:
+) -> List[str]:
     """逐票拉完整户数历史（东财 detail 接口，通常 10+ 年）。"""
     codes = list(codes)
     code_total = len(codes)
+    failed = []
     for idx, code in enumerate(codes, 1):
         path = _detail_path(code)
         if not force and _detail_is_fresh(path, max_age_days):
@@ -246,9 +256,12 @@ def fetch_gdhs_detail_codes(
             df["code"] = code
             df.to_csv(path, index=False)
             log(f"[SAVE] {path.name} rows={len(df)}")
+        else:
+            failed.append(code)
         if idx % 10 == 0:
             log(f"[..] gdhs detail {idx}/{code_total}")
         time.sleep(0.3)
+    return failed
 
 
 def _tushare_token() -> Optional[str]:

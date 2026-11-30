@@ -90,9 +90,14 @@ def _cache_path(q: str) -> Path:
     return CACHE_DIR / f"yjbb_{q}.csv"
 
 
-def load_earnings(q: str, refresh: bool = False, no_network: bool = False) -> Optional[pd.DataFrame]:
+def load_earnings(
+    q: str, refresh: bool = False, no_network: bool = False, *, max_age_days: Optional[int] = None,
+) -> Optional[pd.DataFrame]:
     path = _cache_path(q)
-    if path.exists() and not refresh:
+    fresh = path.exists() and (
+        max_age_days is None or time.time() - path.stat().st_mtime <= max_age_days * 86400
+    )
+    if path.exists() and not refresh and (fresh or no_network):
         df = pd.read_csv(path, dtype={"股票代码": str})
         print(f"[cache] {q}: {len(df)} 行")
         return df
@@ -106,6 +111,8 @@ def load_earnings(q: str, refresh: bool = False, no_network: bool = False) -> Op
     for i in range(3):
         try:
             df = ak.stock_yjbb_em(date=q)
+            if df is None or df.empty:
+                raise ValueError("业绩接口未返回记录，保留旧缓存")
             df["股票代码"] = df["股票代码"].astype(str).str.zfill(6)
             df = df.drop_duplicates(subset=["股票代码"])
             df.to_csv(path, index=False)

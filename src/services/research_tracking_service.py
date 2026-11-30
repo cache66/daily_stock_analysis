@@ -358,7 +358,7 @@ class ResearchTrackingService:
     ) -> ResearchTrack:
         """人工复核：只记录决定与下次复核时间，不重算判定。
 
-        ``decision``：``continue``（继续跟）/ ``extend``（延长观察）/
+        ``decision``：``continue``（确认／继续跟）/ ``extend``（仅延后，保留原状态）/
         ``close``（人工结束，必须给原因）/ ``quiescent``（主动降频）。
         """
         if decision not in REVIEW_DECISIONS:
@@ -367,7 +367,8 @@ class ResearchTrackingService:
             raise ValueError("关闭研究案必须给出原因")
 
         track = self._require(track_id)
-        fields: Dict[str, Any] = {"last_checked_at": utc_naive_now()}
+        # 延后仅改计划，不代表已读过新证据，也不能清掉披露提醒。
+        fields: Dict[str, Any] = {} if decision == "extend" else {"last_checked_at": utc_naive_now()}
         if decision == "close":
             fields.update(status="closed", closed_reason=note[:200], next_review_at=None)
         elif decision == "quiescent":
@@ -375,8 +376,8 @@ class ResearchTrackingService:
             if next_review_at is not None:
                 fields["next_review_at"] = next_review_at
         else:
-            # 「确认跟 / 延后」= 正式进入跟踪：pending 与 quiescent 都要回到 tracking
-            if track.status in {"pending", "quiescent"}:
+            # 只有明确确认才进入跟踪；延后既不确认 pending，也不唤醒已降频的跟踪。
+            if decision == "continue" and track.status in {"pending", "quiescent"}:
                 fields["status"] = "tracking"
             if next_review_at is not None:
                 fields["next_review_at"] = next_review_at
@@ -400,6 +401,7 @@ class ResearchTrackingService:
                         "action_id": action_id or None,
                         "previous": {
                             "status": track.status,
+                            "last_checked_at": track.last_checked_at.isoformat() if track.last_checked_at else None,
                             "next_review_at": track.next_review_at.isoformat() if track.next_review_at else None,
                             "closed_reason": track.closed_reason,
                         },
@@ -487,7 +489,9 @@ class ResearchTrackingService:
             and (last_review is None or (event.created_at and event.created_at > last_review))
         )
 
-    def revert_action(self, track_id: str, action_id: str) -> Optional[ResearchTrack]:
+    def revert_action(
+        self, track_id: str, action_id: str, *, expected_revision: Optional[int] = None
+    ) -> Optional[ResearchTrack]:
         """撤销一次人工动作（按 ``action_id`` 找回该批次改前的状态并写回）。
 
         撤销本身也写一条 ``revert`` 事件，历史仍可追溯；找不到批次时返回 None。
@@ -511,9 +515,13 @@ class ResearchTrackingService:
             "closed_reason": previous.get("closed_reason"),
             "next_review_at": datetime.fromisoformat(due) if due else None,
         }
+        if "last_checked_at" in previous:
+            checked = previous["last_checked_at"]
+            fields["last_checked_at"] = datetime.fromisoformat(checked) if checked else None
         ok = self.repo.update_track(
             track.id,
             fields,
+            expected_revision=expected_revision,
             event={
                 "event_type": "revert",
                 "source_type": "manual",

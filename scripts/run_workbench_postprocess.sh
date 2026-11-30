@@ -61,6 +61,22 @@ if [ "${OBSERVE_TRACKS_ENABLED:-true}" = "true" ]; then
 else
   echo "[workbench_postprocess] step=observe_tracks skipped=disabled"
 fi
+# 长线候选自动建案：按「三个报告期累计净利同比改善 + ROE + 经营现金流为正」自己挑，
+# 口径复用 watch_earnings_divergence（同一份规则只有一个真源）；建出的是 pending 待确认
+if [ "${LONGTERM_CANDIDATES_ENABLED:-true}" = "true" ]; then
+  run_step longterm_candidates scripts/select_longterm_candidates.py \
+    --as-of "$board_date" --limit "${LONGTERM_CANDIDATES_LIMIT:-5}" --allow-network --write || true
+else
+  echo "[workbench_postprocess] step=longterm_candidates skipped=disabled"
+fi
+# 长线披露指纹：有效报告期/公告日/机构报告期/户数截至日前进才记一条，
+# 首页 ⑦ 区分「有新披露 / 本地记录未变 / 数据待更新」，缓存未变不代表没有新公告
+if [ "${LONGTERM_EVIDENCE_ENABLED:-true}" = "true" ]; then
+  run_step longterm_evidence scripts/refresh_longterm_evidence.py \
+    --as-of "$board_date" --limit "${LONGTERM_EVIDENCE_LIMIT:-50}" --refresh-sources || true
+else
+  echo "[workbench_postprocess] step=longterm_evidence skipped=disabled"
+fi
 # 流通市值快照：两类超跌都要求「盘子小 + 换手活跃」，缺快照就整类跳过
 if [ "${MARKET_CAP_ENABLED:-true}" = "true" ]; then
   run_step market_cap scripts/fetch_market_cap.py --as-of "$board_date" || true

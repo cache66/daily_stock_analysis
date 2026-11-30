@@ -78,6 +78,22 @@ function pctRaw(value?: number | null, digits = 2): string {
   return `${value.toFixed(digits)}%`;
 }
 
+// 后端给的是 main / chinext / star / bse，页面上不要直接显示英文枚举
+function boardLabel(board?: string | null): string {
+  switch (board) {
+    case 'main':
+      return '主板';
+    case 'chinext':
+      return '创业板';
+    case 'star':
+      return '科创板';
+    case 'bse':
+      return '北交所';
+    default:
+      return board ?? '';
+  }
+}
+
 type SortDir = 'asc' | 'desc';
 type SortState = { key: string; dir: SortDir };
 
@@ -1622,6 +1638,17 @@ export const WorkbenchPage: React.FC = () => {
                     ? ` · 快照为 ${data.sections.strong_watch.as_of}`
                     : ''}
                 </p>
+                {(data.sections.strong_watch?.leader_rows ?? []).length > 0 ? (
+                  <p className="mt-1 text-xs text-amber-700">
+                    另有 {(data.sections.strong_watch?.leader_rows ?? []).length} 只近 5 日也在涨，但 20 日涨幅已 ≥45%
+                    或已从 20 日高点回落 8% 以上，不重复占主榜，列在下方「领涨参照」：
+                    {(data.sections.strong_watch?.leader_rows ?? [])
+                      .slice(0, 3)
+                      .map((row) => `${row.name ?? row.code} ${pct(row.ret5, 1)}`)
+                      .join(' / ')}
+                    …
+                  </p>
+                ) : null}
                 {(data.sections.strong_watch?.rows ?? []).length === 0 ? (
                   <p className="mt-2 text-sm text-muted-foreground">今天没有近 5 日涨幅 ≥8% 且还没走完的票。</p>
                 ) : (
@@ -1748,7 +1775,7 @@ export const WorkbenchPage: React.FC = () => {
                 </p>
                 <p className="mt-1 text-xs text-muted-foreground">
                   已剔除 ST / 退市整理股（整组）；走强只展示量比最大的前 20 只；
-                  「走强待确认」不进清单——它本来就是**自动复核**（次日续强 + 大单才升级），
+                  「走强待确认」不进清单——它本来就是自动复核（次日续强 + 大单才升级），
                   不需要你手动点确认，下面那行就是复核结果。
                   只想看十几只的话，用 ⑥ 聚焦池 / ⑧ 强势票，⑩ 是全市场扫描的补充。
                 </p>
@@ -1784,7 +1811,11 @@ export const WorkbenchPage: React.FC = () => {
                   const rows = data.sections.trigger_scan?.items?.[name] ?? [];
                   if (rows.length === 0) return null;
                   const expanded = scanExpanded[name] ?? false;
-                  const visible = expanded ? rows.slice(0, 300) : rows.slice(0, SCAN_PREVIEW_ROWS);
+                  // 用户口径（2026-11-30）：crash_stall 里反弹失败的默认折叠，
+                  // 否则同一只票每天挂着，看不出「已经走坏了」。
+                  const expiredRows = name === 'crash_stall' ? rows.filter((row) => row.bounce_state === '失效') : [];
+                  const activeRows = expiredRows.length > 0 ? rows.filter((row) => row.bounce_state !== '失效') : rows;
+                  const visible = expanded ? activeRows.slice(0, 300) : activeRows.slice(0, SCAN_PREVIEW_ROWS);
                   const label =
                     name === 'slow_climb'
                       ? '小涨连绵（类九阳/冰山：20 日一直小涨 + 回撤 ≤15% 且快速收回 + 流通盘 40~300 亿 + 龙虎榜看资金有没有来回接力）'
@@ -1805,7 +1836,8 @@ export const WorkbenchPage: React.FC = () => {
                       <div className="mt-1 max-h-60 overflow-y-auto">
                         <ul className="flex flex-col gap-y-0.5 text-xs text-muted-foreground">
                           {visible.map((item, index) => (
-                            <li key={`${name}-${item.code}`} className="flex items-baseline gap-2">
+                            <li key={`${name}-${item.code}`} className="flex flex-col border-b border-border/30 pb-1 last:border-0">
+                              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                               <span className="w-6 shrink-0 text-right text-[10px] text-muted-foreground">
                                 {index + 1}
                               </span>
@@ -1818,7 +1850,9 @@ export const WorkbenchPage: React.FC = () => {
                               {item.name ? (
                                 <span className="shrink-0 text-foreground">{item.name}</span>
                               ) : null}
-                              <span className="shrink-0 text-[10px] text-muted-foreground">{item.board}</span>
+                              <span className="shrink-0 rounded bg-elevated px-1 text-[10px] text-muted-foreground">
+                                {boardLabel(item.board)}
+                              </span>
                               {name === 'slow_climb' && item.spark ? (
                                 <Sparkline points={item.spark} />
                               ) : null}
@@ -1837,29 +1871,76 @@ export const WorkbenchPage: React.FC = () => {
                                   净卖
                                 </span>
                               ) : null}
-                              {item.why ? (
-                                <span className="min-w-0 flex-1 text-muted-foreground">{item.why}</span>
+                              {name === 'stall' && item.today_limit_up ? (
+                                <span className="shrink-0 text-[10px] font-medium text-rose-600" title="横盘期间当天涨停：可能有资金开始做">
+                                  涨停
+                                </span>
                               ) : null}
-                              {name === 'slow_climb'
-                                ? ` · ${item.stage === 'extended' ? '高位' : item.stage === 'mid' ? '中段' : '起步'} · ${item.phase === 'pullback' ? '回踩中' : '沿均线上行'} · ${item.grade === 'B' ? 'B 档' : 'A 档'} · 大盘 20 日 ${pctRaw(item.market_ret20_pct)} · ${slowClimbFlowText(item)}`
-                                : null}
+                              {name === 'stall' && !item.today_limit_up && item.today_strong ? (
+                                <span
+                                  className="shrink-0 text-[10px] font-medium text-amber-600"
+                                  title="横盘期间出现明显异动：涨幅 ≥3%，或阳线 + 涨幅 ≥1% + 成交额放大 1.2 倍"
+                                >
+                                  今日异动
+                                </span>
+                              ) : null}
+                              {name === 'stall' && (item.streak_days ?? 0) > 1 ? (
+                                <span className="shrink-0 text-[10px] text-muted-foreground">
+                                  连续 {item.streak_days} 天
+                                </span>
+                              ) : null}
+                              {name === 'crash_stall' && item.bounce_state === '二波启动' ? (
+                                <span className="shrink-0 text-[10px] font-medium text-emerald-600" title="反弹过、回踩过、又开始走：二波启动">
+                                  二波启动
+                                </span>
+                              ) : null}
                               {name === 'slide_stall' && item.severity === 'extreme' ? (
                                 <span className="shrink-0 text-[10px] text-rose-600">极值</span>
                               ) : null}
-                            </li>
-                          ))}
-                        </ul>
+                            </div>
+                            {item.why || (name === 'slow_climb' && item.stage) ? (
+                              <div className="mt-0.5 break-words pl-8 text-[11px] leading-relaxed text-muted-foreground">
+                                {item.why}
+                                {name === 'slow_climb'
+                                  ? ` · ${item.stage === 'extended' ? '高位' : item.stage === 'mid' ? '中段' : '起步'} · ${item.phase === 'pullback' ? '回踩中' : '沿均线上行'} · ${item.grade === 'B' ? 'B 档' : 'A 档'} · 大盘 20 日 ${pctRaw(item.market_ret20_pct)} · ${slowClimbFlowText(item)}`
+                                  : ''}
+                              </div>
+                            ) : null}
+                          </li>
+                        ))}
+                      </ul>
                       </div>
+                      {expiredRows.length > 0 ? (
+                        <details className="mt-1 border-t border-border/40 pt-1">
+                          <summary className="cursor-pointer text-[10px] text-muted-foreground">
+                            已失效 {expiredRows.length} 只（跌破信号日低点，不再当反弹候选）
+                          </summary>
+                          <ul className="mt-1 flex flex-col gap-y-0.5 text-[11px] text-muted-foreground">
+                            {expiredRows.map((item) => (
+                              <li key={`${name}-expired-${item.code}`} className="flex flex-wrap items-baseline gap-2">
+                                <Link className="text-primary hover:underline" to={`/workbench/stock/${item.code}?as_of=${data.as_of}`}>
+                                  {item.code}
+                                </Link>
+                                {item.name ? <span className="text-foreground">{item.name}</span> : null}
+                                <span className="text-[10px]">
+                                  进榜第 {item.age_days ?? 1} 天 · 最高反弹 {pctRaw(item.max_bounce_pct, 1)} · 相对信号日{' '}
+                                  {pctRaw(item.ret_since_signal_pct, 1)}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        </details>
+                      ) : null}
                       <p className="mt-1 text-[10px] text-muted-foreground">
-                        显示前 {Math.min(rows.length, expanded ? 300 : SCAN_PREVIEW_ROWS)} / 共{' '}
+                        显示前 {Math.min(activeRows.length, expanded ? 300 : SCAN_PREVIEW_ROWS)} / 共{' '}
                         {data.sections.trigger_scan?.counts?.[name] ?? rows.length} 只
-                        {rows.length > SCAN_PREVIEW_ROWS ? (
+                        {activeRows.length > SCAN_PREVIEW_ROWS ? (
                           <button
                             type="button"
                             className="ml-2 text-primary hover:underline"
                             onClick={() => setScanExpanded((prev) => ({ ...prev, [name]: !expanded }))}
                           >
-                            {expanded ? '收起' : `显示全部 ${rows.length} 只`}
+                            {expanded ? '收起' : `显示全部 ${activeRows.length} 只`}
                           </button>
                         ) : null}
                       </p>

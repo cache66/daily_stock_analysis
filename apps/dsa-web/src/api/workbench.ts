@@ -1120,6 +1120,25 @@ export type WorkbenchTriggerItem = {
   lhb_retail_days?: number;
   /** stall：20 日均换手低于阈值 → 筹码稳定，只展示不加过滤 */
   chips_stable?: boolean;
+  /** stall（2026-11-30）：今天动没动 —— 收阳 / 明显异动（≥3% 或阳线放量）/ 涨停 / 今日涨跌 / 成交额放大倍数 */
+  today_yang?: boolean;
+  today_strong?: boolean;
+  today_limit_up?: boolean;
+  today_pct?: number | null;
+  amount_ratio?: number | null;
+  /** stall / crash_stall 在榜历史：连续在榜天数 / 近 N 日出现次数 / 快照覆盖天数 */
+  streak_days?: number;
+  on_list_days?: number;
+  appear_times?: number;
+  history_days?: number;
+  /** crash_stall（2026-11-30）：首次进榜日 / 进榜第几天 / 相对信号日 / 最大反弹 / 反弹状态 */
+  first_seen?: string;
+  age_days?: number;
+  signal_close?: number;
+  ret_since_signal_pct?: number;
+  max_bounce_pct?: number;
+  /** 二波启动 / 未反弹 / 反弹中 / 已反弹 / 失效 */
+  bounce_state?: string;
 };
 
 export type WorkbenchTrack = {

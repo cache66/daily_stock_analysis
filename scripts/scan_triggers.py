@@ -435,7 +435,7 @@ def _stall_bar(
     """最后一根是不是「止跌 K 线」：小涨/小跌、振幅小、不破谷底；可选要求收阳线。"""
     if len(bars) < 2 or len(closes) < 2:
         return None
-    today, prev = bars[-1], bars[-2]
+    today = bars[-1]
     close, prev_close = closes[-1], closes[-2]
     if not prev_close or prev_close <= 0:
         return None
@@ -1158,6 +1158,13 @@ def build_reason(item: Dict[str, Any]) -> str:
             parts.append(cap_text)
         if item.get("turn20_pct") is not None:
             parts.append(f"20 日均换手 {item['turn20_pct']}%" + ("（筹码稳）" if item.get("chips_stable") else ""))
+        if item.get("today_pct") is not None:
+            tag = "涨停" if item.get("today_limit_up") else ("异动" if item.get("today_strong") else "")
+            parts.append(f"今日 {item['today_pct']:+.2f}%" + (f"（{tag}）" if tag else ""))
+        if item.get("amount_ratio") is not None:
+            parts.append(f"成交额 {item['amount_ratio']:.2f}× 20 日均")
+        if (item.get("streak_days") or 0) > 1:
+            parts.append(f"连续在榜 {item['streak_days']} 天")
         return "；".join(parts)
 
     if trigger == "slow_climb":
@@ -1173,10 +1180,21 @@ def build_reason(item: Dict[str, Any]) -> str:
         return "；".join(parts)
 
     if trigger == "crash_stall":
-        return (
-            f"起涨 +{item.get('run_up_pct')}% → 峰后 {item.get('drop_pct')}%（{item.get('drop_days')} 日）"
-            f"；昨 {_fmt_money(item.get('stall_pct'))}%；{cap_text}"
-        ).strip("；")
+        parts = [
+            f"起涨 +{item.get('run_up_pct')}% → 峰后 {item.get('drop_pct')}%（{item.get('drop_days')} 日）",
+            f"昨 {_fmt_money(item.get('stall_pct'))}%",
+        ]
+        if item.get("age_days"):
+            state = item.get("bounce_state") or "未反弹"
+            detail = f"进榜第 {item['age_days']} 天 · {state}"
+            if item.get("max_bounce_pct") is not None:
+                detail += f" · 最大反弹 {item['max_bounce_pct']:+.1f}%"
+            if item.get("ret_since_signal_pct") is not None:
+                detail += f" · 相对信号日 {item['ret_since_signal_pct']:+.1f}%"
+            parts.append(detail)
+        if cap_text:
+            parts.append(cap_text)
+        return "；".join(part for part in parts if part)
 
     if trigger == "slide_stall":
         return (
@@ -1296,7 +1314,51 @@ def evaluate(
             cap_available=cap_available,
         )
         if gate:
-            signals.append(dict(base, trigger="stall", **stall, **gate))
+            # 用户口径（2026-11-30）：「如果其中一天复盘，阳线涨停，需要在横盘跌不动靠前
+            # 特别表示，表示可能有资金要玩」。所以除了「横了几天」，还要说清「今天动没动」。
+            last = bars[-1] if bars else {}
+            prev_close = closes[-2] if len(closes) >= 2 else None
+            today_pct = last.get("pct_chg")
+            if today_pct is None and prev_close and last.get("close"):
+                today_pct = (last["close"] / prev_close - 1.0) * 100.0
+            today_pct = None if today_pct is None else float(today_pct)
+            limit_line = LIMIT_UP_PCT_BY_BOARD.get(str(board or ""), 9.5)
+            today_yang = bool(
+                last.get("open") and last.get("close") and last["close"] > last["open"]
+            )
+            # 光「收阳」不够：横盘组里 86% 当天都是阳线，全标等于没标。要有量或要有幅度：
+            # 涨幅 ≥3%，或「阳线 + 涨幅 ≥1% + 成交额放大 ≥1.2 倍」才算「今天动了」。
+            amount_now = amounts[-1] if amounts else None
+            amt20_wan = gate.get("amt20_wan")
+            amount_ratio = (
+                round(amount_now / (float(amt20_wan) * 1e4), 2)
+                if amount_now and amt20_wan
+                else None
+            )
+            today_strong = bool(
+                today_pct is not None
+                and (
+                    today_pct >= STALL_MOVE_PCT
+                    or (
+                        today_yang
+                        and today_pct >= STALL_MOVE_PCT * 0.33
+                        and (amount_ratio or 0) >= STALL_MOVE_AMOUNT_RATIO
+                    )
+                )
+            )
+            signals.append(
+                dict(
+                    base,
+                    trigger="stall",
+                    **stall,
+                    **gate,
+                    today_yang=today_yang,
+                    today_strong=today_strong,
+                    today_limit_up=bool(today_pct is not None and today_pct >= limit_line),
+                    today_pct=None if today_pct is None else round(today_pct, 2),
+                    amount_ratio=amount_ratio,
+                )
+            )
 
     slow_cfg = config.get("slow_climb") or {}
     slow_exclude_st = bool(slow_cfg.get("exclude_st", True))
@@ -1376,6 +1438,150 @@ def _severe_line(bars_by_code: Dict[str, List[Dict[str, Any]]], lookback: int, c
     drawdowns.sort()
     index = max(0, min(len(drawdowns) - 1, int(len(drawdowns) * percentile / 100.0)))
     return drawdowns[index]
+
+
+HISTORY_DAYS = 10
+
+# 横盘跌不动「今天动了」的门槛（2026-11-30）：横盘组里 86% 当天都是阳线，
+# 只标「收阳」等于没标；所以要求「幅度」或「阳线 + 放量」。
+STALL_MOVE_PCT = 3.0
+STALL_MOVE_AMOUNT_RATIO = 1.2
+
+# 反弹状态：用户口径（2026-11-30）「有些超跌反弹了，也许有二波，需要标记，
+# 不然每次显示也不知道情况」。按信号日之后的最高收盘与当前价判定。
+BOUNCE_STATE_ORDER = {"二波启动": 0, "未反弹": 1, "反弹中": 2, "已反弹": 3, "失效": 4}
+BOUNCE_MIN_PCT = 5.0       # 信号后最高收盘较信号日 ≥5% 才算「反弹过」
+BOUNCE_PULLBACK_PCT = 3.0  # 从反弹高点回落 ≥3% 视为回踩
+EXPIRED_LOW_RATIO = 0.99   # 跌破信号日最低价 1% 以上算失效
+
+
+def load_trigger_history(
+    as_of: str,
+    *,
+    days: int = HISTORY_DAYS,
+    out_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """读最近 ``days`` 个交易日的扫描快照（不含当天）：trigger → code → 出现过的日期。
+
+    daily 快照每个约 110KB，取 10 天也不到 1MB，比重新算一遍便宜。
+    没有快照的交易日自然缺失，所以「连续在榜天数」是「在已缓存快照里连续」，
+    不是严格的交易日连续——调用方要把这条写进 limitations 里。
+    """
+    directory = Path(out_dir or OUTPUT_DIR)
+    compact = str(as_of).replace("-", "")
+    paths = sorted(
+        (path for path in directory.glob("scan_*.json") if path.stem.replace("scan_", "") < compact),
+        key=lambda path: path.stem,
+    )[-max(1, int(days)):]
+    day_list: List[str] = []
+    triggers: Dict[str, Dict[str, set]] = {}
+    for path in paths:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        day = str(payload.get("as_of") or path.stem.replace("scan_", ""))
+        day_list.append(day)
+        for trigger, items in (payload.get("items") or {}).items():
+            bucket = triggers.setdefault(str(trigger), {})
+            for item in items or []:
+                code = str((item or {}).get("code") or "")
+                if code:
+                    bucket.setdefault(code, set()).add(day)
+    day_list.sort()
+    return {"days": day_list, "triggers": triggers}
+
+
+def _streak_days(history_days: Sequence[str], code_days: set) -> int:
+    """连续在榜天数（含当天）：从最近一份快照往回走，断一天就停。"""
+    streak = 1
+    for day in reversed(list(history_days)):
+        if day in code_days:
+            streak += 1
+        else:
+            break
+    return streak
+
+
+def _bounce_metrics(
+    bars: Sequence[Dict[str, Any]],
+    first_seen: Optional[str],
+) -> Dict[str, Any]:
+    """信号日之后的反弹进度：当前相对信号日、最大反弹幅度、二波/失效状态。"""
+    if not bars or not first_seen:
+        return {}
+    index = next((i for i, bar in enumerate(bars) if bar.get("date") == first_seen), None)
+    if index is None or index >= len(bars) - 1:
+        return {}
+    signal_close = bars[index].get("close")
+    signal_low = bars[index].get("low") or signal_close
+    if not signal_close:
+        return {}
+    after = bars[index + 1:]
+    closes = [bar.get("close") for bar in after if bar.get("close")]
+    lows = [bar.get("low") or bar.get("close") for bar in after if bar.get("low") or bar.get("close")]
+    if not closes:
+        return {}
+    close_now = closes[-1]
+    max_close = max(closes)
+    max_bounce_pct = (max_close / signal_close - 1.0) * 100.0
+    ret_since_signal_pct = (close_now / signal_close - 1.0) * 100.0
+    broke_low = bool(signal_low) and min(lows) < signal_low * EXPIRED_LOW_RATIO
+
+    if broke_low:
+        state = "失效"
+    elif max_bounce_pct >= BOUNCE_MIN_PCT:
+        # 反弹过之后有没有回踩、回踩之后有没有再起来
+        peak_at = closes.index(max_close)
+        pullback_close = min(closes[peak_at:]) if peak_at < len(closes) else max_close
+        pulled_back = pullback_close < max_close * (1 - BOUNCE_PULLBACK_PCT / 100.0)
+        resumed = close_now >= max_close * (1 - BOUNCE_PULLBACK_PCT / 100.0)
+        state = "二波启动" if pulled_back and resumed else "已反弹"
+    elif max_bounce_pct > 0:
+        state = "反弹中"
+    else:
+        state = "未反弹"
+
+    return {
+        "signal_close": round(signal_close, 2),
+        "ret_since_signal_pct": round(ret_since_signal_pct, 1),
+        "max_bounce_pct": round(max_bounce_pct, 1),
+        "bounce_state": state,
+    }
+
+
+def _apply_trigger_history(
+    buckets: Dict[str, List[Dict[str, Any]]],
+    *,
+    as_of: str,
+    history: Dict[str, Any],
+    bars_by_code: Dict[str, List[Dict[str, Any]]],
+) -> None:
+    """把「在榜历史」补到 stall / crash_stall 上，供页面区分「刚出现 / 已经反弹过」。"""
+    history_days: List[str] = list(history.get("days") or [])
+    triggers: Dict[str, Dict[str, set]] = history.get("triggers") or {}
+
+    for item in buckets.get("stall") or []:
+        code_days = (triggers.get("stall") or {}).get(str(item.get("code"))) or set()
+        item["on_list_days"] = len(code_days)
+        item["streak_days"] = _streak_days(history_days, code_days)
+        item["history_days"] = len(history_days)
+
+    for item in buckets.get("crash_stall") or []:
+        code_days = (triggers.get("crash_stall") or {}).get(str(item.get("code"))) or set()
+        item["appear_times"] = len(code_days)
+        item["history_days"] = len(history_days)
+        if not code_days:
+            item.setdefault("bounce_state", "未反弹")
+            item["age_days"] = 1
+            continue
+        first_seen = min(code_days)
+        item["first_seen"] = first_seen
+        # 进榜第 N 天：已缓存快照里出现过几次（今天是其中一次）
+        item["age_days"] = len(code_days) + (0 if as_of in code_days else 1)
+        metrics = _bounce_metrics(bars_by_code.get(str(item.get("code"))) or [], first_seen)
+        if metrics:
+            item.update(metrics)
 
 
 def _adj_exprs(conn: sqlite3.Connection) -> Dict[str, str]:
@@ -1556,15 +1762,19 @@ def scan(
         if trigger == "flow_dip":
             return (0, -((item.get("lhb_inst_wan") or 0.0) * 2 + (item.get("lhb_net_wan") or 0.0)), item["code"])
         if trigger == "crash_stall":
-            # 有龙虎榜资金交叉的排前面（36 日回放：带×资金次日 ≥9% 12.0% vs 4.2%），
-            # 同组内跌得越深越靠前（drop_pct 是负数，升序 = 最深在前）
+            # 用户口径（2026-11-30）：反弹进度优先于跌幅——二波启动排最前，失效排最后
+            # （页面上失效那批默认折叠），旧的「×资金优先 + 跌得深优先」作为组内次序保留。
+            state_rank = BOUNCE_STATE_ORDER.get(str(item.get("bounce_state") or ""), 9)
             cross_rank = 0 if item.get("cross") else 1
-            return (cross_rank, item.get("drop_pct") or 0.0, item["code"])
+            return (state_rank, cross_rank, item.get("drop_pct") or 0.0, item["code"])
         if trigger == "slide_stall":
             extreme = 0 if item.get("severity") == "extreme" else 1
             return (extreme, item.get("drawdown_pct") or 0.0, item["code"])
         if trigger == "stall":
-            return (0, -(item.get("range_pct") or 0.0), item["code"])
+            # 用户口径（2026-11-30）：今天动了（涨停 / 涨幅≥3% / 阳线放量）的先列；
+            # 然后再比连续在榜天数（盯得越久越值得看），最后才比振幅。
+            moved = 0 if item.get("today_limit_up") else (1 if item.get("today_strong") else 2)
+            return (moved, -int(item.get("streak_days") or 0), item.get("range_pct") or 0.0, item["code"])
         if trigger == "slow_climb":
             return slow_climb_sort_key(item, slow_relay_days_min)
         if trigger == "wave_pullback":
@@ -1588,6 +1798,12 @@ def scan(
     output_cfg = cfg.get("output") or {}
     skip_groups = {str(name) for name in (output_cfg.get("skip") or DEFAULT_SKIP_OUTPUT)}
     group_limits = dict(output_cfg.get("limit") or {})
+    # 在榜历史（2026-11-30）：横盘/超跌两组要能区分「今天刚出现」和「已经挂了好几天、
+    # 反弹过又回来了」。只读本地 scan_*.json，不重复算行情。
+    trigger_history = load_trigger_history(as_of)
+    _apply_trigger_history(
+        buckets, as_of=as_of, history=trigger_history, bars_by_code=bars_by_code
+    )
     for name, items in buckets.items():
         items.sort(key=_sort_key)
         counts[name] = len(items)
@@ -1601,6 +1817,12 @@ def scan(
         top[name] = items[: max(1, limit)]
 
     limitations: List[str] = []
+    history_day_count = len(trigger_history.get("days") or [])
+    if history_day_count:
+        limitations.append(
+            f"横盘 / 超跌两组的「在榜天数、反弹进度」基于最近 {history_day_count} 份日快照"
+            "（缺快照的交易日会中断连续计数），不是全历史"
+        )
     if st_skipped:
         limitations.append(f"{st_skipped} 条命中来自 ST/退市整理股，按用户口径已整组剔除")
     if stale:
@@ -1726,6 +1948,7 @@ def scan(
         "severe_line_pct": severe_line,
         "market_cap_as_of": cap_date,
         "counts": counts,
+        "history_days": history_day_count,
         "extreme_counts": {
             name: sum(1 for item in items if item.get("severity") == "extreme")
             for name, items in buckets.items()

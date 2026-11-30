@@ -820,3 +820,49 @@
 - 风险：摘要与约定是压缩重写，原先散落在地图/集成决策里的逐仓库结论、避坑清单在仓库内
   不再有独立载体，只能查 Git 历史。
 - 回滚：`git revert` 本次提交即恢复 3 篇正文与 5 条链接。
+
+## 2026-11-30 每日复盘 ⑩ / ⑧ 四项改进
+
+- 改了什么：
+  1. `scripts/scan_triggers.py` 新增 `load_trigger_history` / `_streak_days` /
+     `_bounce_metrics` / `_apply_trigger_history`：扫描时回看最近 10 份日快照，
+     `stall` 补 `on_list_days` / `streak_days` / `history_days` 与当日动静
+     （`today_yang` / `today_pct` / `today_limit_up` / `today_strong` /
+     `amount_ratio`），排序改为「今日涨停 → 今日异动 → 连续在榜天数」；
+     `crash_stall` 补 `appear_times` / `first_seen` / `age_days` 与
+     `signal_close` / `ret_since_signal_pct` / `max_bounce_pct` / `bounce_state`，
+     排序改为 二波启动 → 未反弹 → 反弹中 → 已反弹 → 失效。
+  2. `apps/dsa-web/src/pages/WorkbenchPage.tsx` ⑩ 列表由「单行 flex」改成
+     「标题行 + 说明行」，说明行 `break-words` 独立折行；板块值 `main/gem/star`
+     改为中文；新增 `涨停` / `今日异动` / `连续 N 天` / `二波启动` 徽章与底部
+     「已失效 N 只」折叠；⑧ 主榜上方加一行说明「另有 N 只近 5 日也在涨但已被
+     45% / -8% 规则旁路，列在领涨参照」。
+  3. `apps/dsa-web/src/api/workbench.ts` 同步新增 15 个可选字段。
+  4. 顺手修 `_stall_bar` 的 F841（`prev` 未使用）与一处字面 `**自动复核**`。
+- 为什么：
+  - 用户反馈「横盘跌不动看不到哪只今天动了」：58 只里靠肉眼找阳线不现实，需要
+    每日记录 + 把今天有动静的顶到最前。
+  - 用户反馈「急涨急跌后止跌要能看有没有反弹、有没有二波」：原实现只有当日快照，
+    不知道进榜第几天、反弹多少、是否已失效。
+  - 用户反馈「小涨连绵排版有空洞、002584 西陇科学一词一行」：根因是 `why` 说明
+    作为裸字符串留在 `flex` 容器里，成了被右侧内容挤压的匿名 flex item；同批把
+    ⑧ 的「为什么没选中京电子」写成可见说明（用户选 B 方案：保留分组 + 加说明行）。
+- 验证：
+  - `python -m pytest tests/test_scan_triggers.py -q` → 50 passed（新增 7 个用例，
+    覆盖历史快照读取、连续天数断档、二波/失效/反弹中判定、字段回填）。
+  - `flake8 scripts/scan_triggers.py --select=E9,F63,F7,F82,F841` → 干净。
+  - 重跑 `scripts/scan_triggers.py --as-of 2026-11-27 --write`：`stall` 58 只
+    （涨停 0 / 异动 19 / 普通 39）、`crash_stall` 7 只（6 只未反弹第 1 天、
+    301052 果麦文化 失效 第 2 天 最大反弹 4.3%），`history_days` = 10。
+  - `npx tsc -b` 0 报错；`npm run lint` 仅 2 条 `StockScreeningPage.tsx` 既有告警；
+    `npm run build` 通过；`scripts/build_workbench_home.py --date 2026-11-27` 重建
+    首页缓存后浏览器核对：⑩ 首行 600323 瀚蓝环境 主板 / 今日异动 / 连续 6 天 + 说明
+    独立成行，002584 西陇科学 说明为完整长句不再一词一行，出现「已失效 1 只」折叠，
+    ⑧ 出现「创源股份 67.5% / 克来机电 61.1% / 中京电子 57.6%」说明行。
+- 未验证：`bounce_state` 的 5% / 3% / 97% / 0.99 阈值未做历史回放胜率验证，当前只
+  作阅读标记；也没有历史日 `scan_*.json` 之外的数据源，10 日窗口受本地快照数量限制
+  （目前 11 份，满窗）。
+- 风险：`history_days` 依赖历史快照文件，若某天快照缺失或重跑覆盖，「连续在榜」会
+  断档；`_bounce_metrics` 用日线 close/low 近似，日内回撤不精确。
+- 回滚：`git revert` 本次提交即回到「只算当日快照」的旧行为；`data/cache/triggers/
+  scan_20261127.json` 已按新 schema 重写，旧字段全部保留，前端对缺失字段有兜底。

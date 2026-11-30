@@ -769,3 +769,109 @@ def test_slow_climb_still_rejects_volatile_runs(config) -> None:
         bar["high"] = bar["close"]
         bar["low"] = bar["close"]
     assert st.detect_slow_climb(bars, config["slow_climb"], cap=100.0) is None
+
+
+# ---------------------------------------------------------------- 在榜历史（2026-11-30）
+
+
+def _write_scan(directory: Path, day: str, items: dict) -> None:
+    payload = {"as_of": day, "items": items}
+    (directory / f"scan_{day.replace('-', '')}.json").write_text(
+        json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+    )
+
+
+def test_load_trigger_history_reads_previous_snapshots(tmp_path) -> None:
+    _write_scan(tmp_path, "2026-11-24", {"stall": [{"code": "600001"}]})
+    _write_scan(tmp_path, "2026-11-25", {"stall": [{"code": "600001"}, {"code": "600002"}]})
+    _write_scan(tmp_path, "2026-11-26", {"stall": [{"code": "600001"}]})
+    # 当天快照必须排除，否则「在榜天数」会把今天算两次
+    _write_scan(tmp_path, "2026-11-27", {"stall": [{"code": "600001"}]})
+
+    history = st.load_trigger_history("2026-11-27", out_dir=tmp_path)
+
+    assert history["days"] == ["2026-11-24", "2026-11-25", "2026-11-26"]
+    assert history["triggers"]["stall"]["600001"] == {"2026-11-24", "2026-11-25", "2026-11-26"}
+    assert history["triggers"]["stall"]["600002"] == {"2026-11-25"}
+
+
+def test_streak_days_counts_backwards_and_stops_at_gap() -> None:
+    days = ["2026-11-24", "2026-11-25", "2026-11-26"]
+
+    assert st._streak_days(days, {"2026-11-24", "2026-11-25", "2026-11-26"}) == 4
+    # 11-25 缺席就断，不能把 11-24 也接上
+    assert st._streak_days(days, {"2026-11-24", "2026-11-26"}) == 2
+    assert st._streak_days(days, set()) == 1
+
+
+def _signal_bars(after_closes, *, signal_close=10.0, signal_low=9.5, start_day=20):
+    bars = [{"date": f"2026-11-{start_day:02d}", "close": signal_close, "low": signal_low, "open": signal_close}]
+    for index, close in enumerate(after_closes, start=1):
+        bars.append(
+            {
+                "date": f"2026-11-{start_day + index:02d}",
+                "close": close,
+                "low": min(close, signal_low + 0.1),
+                "open": close,
+            }
+        )
+    return bars
+
+
+def test_bounce_metrics_marks_second_leg_after_pullback() -> None:
+    # 反弹到 12.3（+23%）、回踩到 11.2（-9%）、再涨回 12.0 → 二波启动
+    bars = _signal_bars([10.5, 12.3, 11.2, 12.0])
+
+    metrics = st._bounce_metrics(bars, "2026-11-20")
+
+    assert metrics["bounce_state"] == "二波启动"
+    assert metrics["max_bounce_pct"] == 23.0
+    assert metrics["ret_since_signal_pct"] == 20.0
+
+
+def test_bounce_metrics_marks_expired_when_signal_low_broken() -> None:
+    bars = _signal_bars([10.2, 9.0])
+    bars[-1]["low"] = 9.0  # 跌破信号日低点 9.5
+
+    metrics = st._bounce_metrics(bars, "2026-11-20")
+
+    assert metrics["bounce_state"] == "失效"
+
+
+def test_bounce_metrics_distinguishes_bouncing_and_not() -> None:
+    assert st._bounce_metrics(_signal_bars([10.0, 10.3]), "2026-11-20")["bounce_state"] == "反弹中"
+    assert st._bounce_metrics(_signal_bars([9.9, 9.8]), "2026-11-20")["bounce_state"] == "未反弹"
+    # 信号日就是当天：没有后续行情，不给状态
+    assert st._bounce_metrics(_signal_bars([]), "2026-11-21") == {}
+
+
+def test_apply_trigger_history_fills_stall_and_crash_fields() -> None:
+    buckets = {
+        "stall": [{"code": "600001"}],
+        "crash_stall": [{"code": "600002"}, {"code": "600009"}],
+    }
+    history = {
+        "days": ["2026-11-24", "2026-11-25", "2026-11-26"],
+        "triggers": {
+            "stall": {"600001": {"2026-11-24", "2026-11-25", "2026-11-26"}},
+            "crash_stall": {"600002": {"2026-11-24"}},
+        },
+    }
+    bars_by_code = {"600002": _signal_bars([11.0, 11.3], start_day=24)}
+
+    st._apply_trigger_history(
+        buckets, as_of="2026-11-27", history=history, bars_by_code=bars_by_code
+    )
+
+    stall = buckets["stall"][0]
+    assert stall["on_list_days"] == 3
+    assert stall["streak_days"] == 4  # 含当天
+    crash = buckets["crash_stall"][0]
+    assert crash["first_seen"] == "2026-11-24"
+    assert crash["appear_times"] == 1
+    assert crash["age_days"] == 2
+    assert "bounce_state" in crash
+    # 首次出现就是今天：没有历史，默认「未反弹」
+    fresh = buckets["crash_stall"][1]
+    assert fresh["bounce_state"] == "未反弹"
+    assert fresh["age_days"] == 1

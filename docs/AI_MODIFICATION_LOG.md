@@ -2,6 +2,26 @@
 
 本文件保留已有工作台变更记录；个人策略的详细变更记在 `个人策略文档/个人策略修改记录.md`，不再复述旧规划的阅读顺序与施工状态。
 
+## 2026-11-30 ⑦长线证据可信度修复
+
+- 修正公告日期混比、仅复用旧缓存、缺数/回退误报、延后清提醒、短线挤占长线限额；复用既有采集器按7天缓存补齐本轮活跃长线，不限候选前5。API保留字段，首页缓存版本10→11；只改⑦状态文案，策略阈值/启停、定时器和布局不变。
+- 相关后端209项、Web交互14项通过；语法 / flake8 / 确定性检查 / lint / 类型检查 / 临时目录构建通过（lint仅2条既有警告），未跑全量测试。回归用临时SQLite/CSV和模拟第三方端点，浏览器全部拦截API，截图在 `/tmp`。没有运行生产采集或修改真实研究记录，未重启服务、未提交；仅回退本轮增量（`/tmp/dsa-longterm-fixes-20261130.patch`）。同步现行日常说明、目录与基线，无对应英文专题镜像。
+
+## 2026-11-30 每日复盘交互纠偏
+
+- 修正延后误确认、研究变化数被前20行截断、无case跟踪无法复核；补单条停止原因 / 撤销并发保护、日期上下文和快讯空态重试。复用原跟踪事件与缓存，不重构页面、不改策略配置或调度。
+- 临时SQLite下相关后端171项、Web交互11项通过；语法 / flake8 / lint / 类型检查 / 构建通过。全量Web套件1241项通过、4项失败已在修改前备份复现，未处理无关页面；浏览器使用隔离响应，不写真实跟踪。同步现行使用说明与策略留痕，无对应英文镜像；按本轮增量回退，未提交。
+
+## 2026-11-30 文档入口与日期总结收敛
+
+- 四组合并，个人策略文档43→39篇；目录改为分类 / 状态 / 入口，删除重复日期增补与旧章节导航，历史总结保留失败数字、判定与证据来源；同步全局索引和有效引用。
+- 仅Markdown，保留既有单票卡精简和用户分类；不改UI、策略阈值 / 启停、调度或数据。静态路径 / 锚点 / 差异核对，Docs only, tests not run，无英文镜像；按本轮差异回退，未提交。
+
+## 2026-11-30 单票卡文档精简
+
+- 三份文档分工收敛，移除重复案例/逐轮评审叙事，保留规则参数、缺口与历史证据；静态说明批量脚本和严格规格的差异，不改代码/配置/UI/数据/权限。
+- 同步目录、基线、个人修改记录与CHANGELOG；核对参数、路径和章节引用。Docs only, tests not run，无英文镜像；历史样本未重跑，按本轮文档差异回退，未提交。
+
 ## 2026-11-29 个人策略名称核对
 
 - 中英对照保持两列，核实旧名并补齐遗漏的触发规则、研究方法、筛选模板及股息 / 机构资金等观察工具；区分待确认状态、模板定义和独立策略。仅文档，不改代码 / 配置 / 启停，保留工作区其它改动。
@@ -866,3 +886,338 @@
   断档；`_bounce_metrics` 用日线 close/low 近似，日内回撤不精确。
 - 回滚：`git revert` 本次提交即回到「只算当日快照」的旧行为；`data/cache/triggers/
   scan_20261127.json` 已按新 schema 重写，旧字段全部保留，前端对缺失字段有兜底。
+
+## 2026-11-30 长线跟踪闭环（建案入口 + 披露指纹）+ 定时包装入库
+
+- 改了什么：
+  1. `config/longterm_hypotheses.json`（新）：5 个长线假设分类 + `default_review_days=90`。
+  2. `api/v1/endpoints/workbench.py`：
+     - `LONGTERM_HYPOTHESES_FILE` 常量、`_longterm_hypothesis_options()`、
+       `_longterm_review_days()`、`_stock_name()`（走 stock_basic CSV 快照，不查库）。
+     - `GET /workbench/longterm/hypotheses`、`POST /workbench/tracks/longterm`
+       （`create_or_get(horizon="long", business_layer="longterm")` + `record_review(continue)`）。
+     - `_longterm_changes()` 每行补 `tracked` / `disclosure`；空池返回补
+       `hypothesis_options` / `default_review_days` / `tracking_count`；重写空状态文案。
+     - `HOME_CACHE_SCHEMA` 7→8。
+  3. `src/services/longterm_evidence.py`（新）：`evidence_fingerprint` /
+     `describe_fingerprint` / `note_fingerprint`（有变化才写、`touch=False`）/
+     `disclosure_state`（首次记录算基线，不算新披露）。
+  4. `scripts/refresh_longterm_evidence.py`（新）：夜间刷指纹，单票失败不拖垮整批。
+  5. `scripts/run_workbench_postprocess.sh`：新增 `longterm_evidence` 步骤
+     （`LONGTERM_EVIDENCE_ENABLED` / `LONGTERM_EVIDENCE_LIMIT` 可关可限）。
+  6. `src/services/profile_card_service.py`：新增公共 `basic_info(code)`（原来只有
+     私有 `_basic_map`），供建案前校验代码。
+  7. 前端：`api/workbench.ts` 新增长线类型与 `getLongtermHypotheses` /
+     `createLongtermTrack`；`StockProfilePage.tsx` 新增 `LongtermTrackForm`
+     卡片；`WorkbenchPage.tsx` ⑦ 改为两段式行 + `有新披露` / `关注池` /
+     `最近核验 X · 无新披露` 三种状态。
+  8. `scripts/daily/*.sh`（新，4 个）+ `scripts/daily/README.md`：把 cron 包装
+     从 `data/runtime/` 迁入版本库（去绝对路径、解释器回落）；`data/runtime/*.sh`
+     改为一行 `exec` shim，旧文件备份在 `data/runtime/backup/*.sh.20261130`。
+  9. `tests/test_workbench_longterm_tracks.py`（新，15 例）。
+- 为什么：`horizon="long"` 在生产代码里没有任何写入点（唯一 call site 硬编码
+  `short`），所以 ⑦ 永远空、季度复核这一档没有载体；而原实现每次请求都现场
+  渲染当前库值，无法区分「有新披露」和「同一份旧季报」。四个 cron 包装脚本在
+  被 gitignore 的目录里，调度决定无法追溯。
+- 验证：
+  - `pytest tests/test_workbench_longterm_tracks.py` → 15 passed。
+  - 临时库副本端到端：建案 → `created`/`tracking`/`horizon=long`；重复建案 →
+    `existing`；⑦ 渲染 1 行；`refresh` 第一次 `changed=1`、第二次 `changed=0`；
+    `disclosure` 首次为基线（`is_change=False`）。
+  - 真实库（当前 0 条长线跟踪）：`scripts/refresh_longterm_evidence.py` →
+    `scanned=0 changed=0 failed=0`。
+  - `tsc -b` 0 错；`npm run lint` 仅 `StockScreeningPage.tsx` 既有 2 条告警；
+    `npm run build` 通过；重启 `dsa-web.service` 后页面核对：⑦ 空状态与新指引、
+    个股页建案表单 5 个选项（配置驱动）正常。
+- 未验证：指纹只覆盖「披露字段变化」，调研/解禁/大宗等事件不触发；同报告期内
+  的公告文字修正不会改变指纹（只改数值时无法识别）；真实库 0 条长线跟踪，端到端
+  只在临时库副本验证，未替用户建案；新 crontab 未实际触发（shim 只做 `bash -n`
+  语法校验，实际执行仍走原时点）。
+- 风险：`data/runtime/*.sh` 变成 shim 后，若 `scripts/daily/` 被误删/改名，凌晨
+  任务会静默失败（日志会出现 `No such file`）；指纹事件会让长线跟踪的
+  `research_track_events` 在每次真实新披露时多一条记录（设计如此，不清理）。
+- 回滚：`git revert` 本次提交；如需退回原 cron 包装，把
+  `data/runtime/backup/*.sh.20261130` 覆盖回 `data/runtime/`；长线指纹事件可保留
+  （只读事件，不影响判定），如需清除按 `track_pk + source_type=evidence_fingerprint`
+  删除对应行。
+
+## 2026-11-30 长线候选改为按业绩自动筛（补上一轮的人工建案缺口）
+
+- 改了什么：
+  1. `scripts/select_longterm_candidates.py`（新）：复用 `watch_earnings_divergence`
+     的口径（净利≥1亿、最新净利同比 0~200%、ROE≥5%、每股经营现金流>0、**连续三季
+     净利同比改善 y1<y2<y3**），再剔除 ST/退市整理与北交所（4/8/920 开头），按净利
+     同比降序取前 N（默认 5），建 `horizon=long` 跟踪，状态 `pending`（系统挑、待
+     人工确认），`branch=auto_screen`，下次复核 +90 天。
+  2. `write_profile_cache_earnings()`：把选中票的三期业绩写进
+     `data/cache/profile/fina_indicator_<code>.csv`（与 `fetch_profile_data.py
+     --earnings` 同列），同 `end_date` 覆盖、历史行保留。不补的话 ⑦ 只剩机构/户数
+     证据，披露指纹抓不到「业绩报告期 + 公告日」。
+  3. `scripts/run_workbench_postprocess.sh`：新增 `longterm_candidates` 步骤，排在
+     `longterm_evidence` 之前（先建案再算指纹）；`LONGTERM_CANDIDATES_ENABLED` /
+     `LONGTERM_CANDIDATES_LIMIT` 可关可调。
+  4. `_longterm_changes()` / ⑦：行里补 `status`/`branch`，前端加「待确认」徽章；
+     指纹已记录但没人复核时显示「指纹记录于 X · 无新披露」，不再误写成「最近核验」；
+     披露口径已含报告期时不再重复显示业绩报告期。`HOME_CACHE_SCHEMA` 8→9。
+  5. `tests/test_select_longterm_candidates.py`（新，7 例）。
+  6. 删 `tests/test_earnings_projection.py`（用户确认）：该测试 import 的
+     `_apply_earnings_projection` 在 `data_provider/fundamental_adapter.py` 里根本
+     不存在，是 HEAD 上的既有断裂，会让 `pytest tests/ -k ...` 收集阶段直接中断。
+- 为什么：手工建案只能解决「有没有入口」，解决不了「谁来选」。用户口径是「根据当前
+  市场的业绩自己选，一般是业绩」。复用已有业绩口径而不是新写一套规则，避免两份真源。
+- 验证：
+  - `pytest tests/test_select_longterm_candidates.py tests/test_workbench_longterm_tracks.py`
+    → 22 passed。
+  - 真实库 `--dry-run`：扫描 5797 只、命中 213 只；`--write` 建 5 条 pending
+    （301396 宏景科技 / 000636 风华高科 / 600521 华海药业 / 600183 生益科技 /
+    600256 广汇能源），业绩缓存补 5 只；重跑 `created=0`（幂等）。
+  - `refresh_longterm_evidence` → `scanned=5 changed=5`，指纹含
+    `earnings_report_period=2026-09-30|earnings_ann_date=…`。
+  - 重启服务 + 重建首页缓存后浏览器核对：⑦ 显示 5 行，带「待确认」徽章、
+    「指纹记录于 2026-11-30 · 无新披露」、披露口径含业绩报告期/公告日/净利同比。
+  - `tsc -b` 0 错；`npm run lint` 仅 `StockScreeningPage.tsx` 既有 2 条告警；
+    `npm run build` 通过。
+- 未验证：价格位置（距 250 日高 / MA20）取本地行情**最新一天**，不是 `--as-of`
+  当天，补历史日会前视（脚本 docstring 已写明，不要在历史日期用 `--write`）；
+  该口径没有做前向收益回放，属「按业绩挑观察对象」而非已验证 alpha；北交所全剔可能
+  漏掉优质标的（与 ⑧ 强势票同口径，如需保留自行改 `BSE_PREFIXES`）。
+- 风险：默认开启每天最多新建 5 条 pending 跟踪，长期会让 pending 堆积（`review_sweep`
+  会按 90 天复核期提醒）；`fina_indicator_<code>.csv` 被本脚本改写，若以后
+  `fetch_profile_data` 写入更细字段，需确认合并逻辑仍然成立（当前按 end_date 整行覆盖）。
+- 回滚：`git revert` 本次提交；已建的真实跟踪可批量 `record_review(decision="close",
+  note="回滚")` 关闭，或在 `research_tracks` 按 `branch='auto_screen'` 过滤后处理；
+  已补的 `fina_indicator_<code>.csv` 只是缓存，删掉即回到缺字段状态。
+
+## 2026-11-30 单条复核补完（个股页动作 + 行级身份 + 快讯/文案）
+
+- 改了什么：
+  1. `api/v1/endpoints/workbench.py`
+     - `_longterm_primary_key()`：同一代码多条长线假设时按「tracking 优先 → 复核日
+       早 → 创建早」选主跟踪；`_longterm_changes` 的 `track_map` 改为
+       `setdefault` 累积 `review_tracks`，行级 `track_id`/`revision` 现在
+       **真正写入**（此前恒为 None），`tracking_count` 仍按全部活跃跟踪计。
+     - `GET /workbench/profile/{code}` 的 `tracks[]` 补 `revision`，供个股页做
+       乐观并发复核。
+     - `HOME_CACHE_SCHEMA` 11→12。
+  2. `apps/dsa-web`
+     - `StockProfilePage`：「研究过程」每条假设接 `TrackReviewActions`（仅
+       pending/tracking/quiescent 显示）与页面级 `TrackReviewFeedback`（含撤销）。
+     - `api/workbench.ts`：`WorkbenchTrack` 补 `revision`。
+  3. 文档：`docs/CHANGELOG.md` 补一条覆盖本轮剩余改动（个股页动作、⑦ 行级身份、
+     快讯空状态与失败提示、⑥/热榜字面 `**` 清理）。
+- 为什么：上一轮 ⑦ 与研究页已有单条复核，但个股页仍是只读；且 ⑦ 行上留了
+  `track_id`/`revision` 却没赋值，读接口的人会以为没返回 id。
+- 验证：
+  - `py_compile` + `flake8`（workbench.py）干净；重启后
+    `/workbench/home` 每行都能拿到 `track_id`/`revision`（实测 5 行均有值），
+    `tracking_count=5`。
+  - `tsc -b` 0 错；`npm run lint` 仅 `StockScreeningPage.tsx` 既有 2 条告警；
+    `npm run build` 通过。
+  - 早前实测过单条复核闭环：确认 → `tracking` rev3，撤销 → `pending` rev4，
+    两次事件都留痕；测试产生的确认已用 `revert_action` 复原。
+- 未验证：个股页动作按钮只做了类型与构建校验，未在浏览器逐一点击（⑦ 与研究页
+  用的是同一 hook/组件，行为一致）。
+- 风险：`expected_revision` 在夜间脚本每晚追加证据时会自增，页面停留过久再点动作
+  会返回 409「跟踪已更新，请刷新」，属于预期保护；`create_or_get` 每晚对已存在的
+  候选会因假设正文里的「价格位置」变化而追加一条内容更新事件（设计如此，会让
+  revision 每天前进）。
+- 回滚：`git revert` 本次提交；⑦ 行级字段为只读装配，回退不影响已有跟踪与事件。
+
+## 2026-11-30 个股页字段中文化（单位以代码换算为准）
+
+- 改了什么：`apps/dsa-web/src/pages/StockProfilePage.tsx`
+  - 新增 `FIELD_META`（字段 → 中文名 + 渲染类型 + 悬停提示）与 `formatByKind`，
+    `SectionBlock` 改为按元数据渲染；**未知字段仍显示原键**，不隐藏、不瞎猜。
+  - 单位来源全部对齐 `src/services/profile_card_service.py` 的实现，不按常识推断：
+    - `market_cap` / `float_cap` = Tushare `total_mv`/`circ_mv`（万元）÷1e4 → **亿元**
+    - `turnover` = `turnover_rate` 原值 → **%**
+    - `revenue_yoy` / `profit_yoy` / `roe` / `gross_margin` / `chg_pct` /
+      `inst_ratio` / `inst_chg_pct` / `industry_pct` → **%**
+    - `ocf_ps` / `close` → **元**；`holders`/`prev_holders` 千分位；`total_share` /
+      `inst_share` → **亿股**；`avg_holder_value` 按亿/万自动进位
+  - 研究过程的枚举改业务用语：状态（待确认/跟踪中/已降频/已结束/已失效）、周期
+    （长线/短线）、层级（长线/复盘/热点）、事件（建案/新增证据/人工复核/撤销/
+    跨日观察/披露指纹）、来源（人工/系统筛选/披露指纹）；`trackScopeLabel` 处理
+    「长线｜长线」重复。
+- 为什么：页面上 `market_cap`、`revenue_yoy`、`pending`、`longterm` 这些内部标识
+  要人自己翻译，而且看不出是百分数还是小数——这是评审里「数据出来了但要你自己
+  辨认单位」那条。
+- 验证：`tsc -b` 0 错；`npm run lint` 仅 `StockScreeningPage.tsx` 既有 2 条告警；
+  `npm run build` 通过；浏览器核对 600521：总市值 259.72 亿元 / 换手率 1.42% /
+  营收同比 15.86% / 净利同比 178.61% / ROE 10.80% / 股东户数 81,072 / 户数变化
+  -2.64%，研究过程显示「待确认 · earnings_improve · 长线 · 复核 2027-02-28」与
+  「建案（系统筛选）」，页面已无 `market_cap`/`revenue_yoy`/`longterm`/
+  `evidence_fingerprint` 等英文键。
+- 未验证：`price` 节当前未在页面上出现（`SECTION_TITLES` 有余项），字段映射未覆盖；
+  各字段单位取自代码换算，未与东财/交易所口径交叉核对。
+- 风险：`holders_percentile` 按 `num` 渲染并提示「分位 0–100，越低越集中」——若后端
+  改成 0–1 小数，这里会显示成 0/1，需要同步改 `kind`。
+- 回滚：`git revert` 本次提交；`FIELD_META` 是纯展示层映射，回退不影响接口与数据。
+
+## 2026-11-30 热榜空名单根因：失败快照覆盖了成功快照
+
+- 根因（journal 可查）：`dsa-hot-board.service` 15:05 那轮东财两个接口同时
+  `RemoteDisconnected`，`scripts/build_hot_board.py` 仍写出
+  `status=limited picked=0 rank=0 up=0` 的 `hot_20261130.json`，**把 12:05 的成功
+  快照覆盖成空**；`latest_hot_board` 又原样返回这份空快照，首页就渲染成「人气榜 0
+  只 / 飙升榜 0 只」，看起来像「今天没有热榜」。
+- 改了什么：
+  1. `src/services/hot_board_service.py`：新增 `is_empty_payload()`；
+     `save_hot_board` 在「新快照为空且当天已有非空快照」时**不覆盖**，失败写入
+     `hot_<日期>.failed.json` 并 warning；`latest_hot_board` 跳过空快照，退回上一
+     份非空并让调用方标 `stale`。补 `logging` 导入（该模块原先没有 logger）。
+  2. `api/v1/endpoints/workbench.py::_hot_board`：新增 `grab_failed_note` /
+     `grab_failed`；当天有失败尝试时说明「X 这轮热榜没抓到（failures），下面是 Y
+     的快照」；完全没有可用快照时 reason 也带上失败原因而不是通用的「还没有快照」。
+  3. 前端 `WorkbenchPage`：卡片顶部渲染 `grab_failed_note`（琥珀色）；两榜为空的
+     分组提示从「这一组今天为空」改为显示 `failures` 原文。
+  4. `tests/test_hot_board_empty_snapshot.py`（新，4 例）。
+- 为什么：「抓取失败」和「今天没热点」是两件事，空快照覆盖成功快照会让用户以为
+  市场没热度，也会把本来可用的注意力数据丢掉。
+- 验证：`pytest tests/test_hot_board_empty_snapshot.py` 4 passed（空快照不覆盖、
+  读取跳过、仅空快照时返回 None、失败留证）；`py_compile` + `flake8` 干净；
+  `tsc -b` 0 错、`npm run build` 通过；重启后 `/workbench/home?refresh=true` 返回
+  `status ok / rows 12 / failures [] / grab_failed_note ''`，今日热榜恢复正常显示。
+- 附带修掉一处同日自相矛盾的提示（同一轮）：`calendar_note` 原本用
+  `_latest_trade_date(today) != today` 判断休市，而交易日历对 2026 这类缺数据日期
+  会误判，导致出现「2026-11-30 非交易日……按上一交易日 2026-11-30 解释」。现改为
+  用快照自己的 `quote_date` 判断（`quote_date != today` 才提示），
+  `today_is_trading` 同源对齐。
+- 未验证：没有在「接口真挂」的场景下实跑端到端（用单元测试模拟空快照）；磁盘上已
+  存在的其它历史空快照未清理（读取时会被跳过）。
+- 风险：`hot_<日期>.failed.json` 会按失败次数累积，需要时可手工清理；若某天两榜
+  确实都是 0 条（极端情况），会被判为空快照而回退到前一天，需看 `failures` 区分。
+- 回滚：`git revert` 本次提交；已生成的 `.failed.json` 是诊断文件，删掉即可。
+
+## 2026-11-30 ⑩ 触发扫描：口径说明从页面移除
+
+- 改了什么：`apps/dsa-web/src/pages/WorkbenchPage.tsx` 去掉 ⑩ 卡片底部
+  `sections.trigger_scan.limitations` 的渲染（21 条长文），原位留一行注释说明去处；
+  接口与 `scripts/scan_triggers.py` 的 limitations 不改，页面顶部「数据限制」卡里的
+  两条非扫描类限制照旧显示。`CHANGELOG` 记一条。
+- 为什么：这些是规则与回放口径（10 日快照窗口、ST/停牌剔除数、龙虎榜窗口、
+  flow_dip / slow_climb / wave_up / wave_pullback 的胜率、市值与回撤阈值），
+  逐条读起来像附录，把名单本身淹没了。用户口径（2026-11-30）：页面不要这些描述。
+- 验证：`tsc -b` 0 错；`npm run lint` 仅 `StockScreeningPage.tsx` 既有 2 条告警；
+  `npm run build` 通过；浏览器核对 `?date=2026-11-27`：21 条文案已全部不在页面上，
+  ⑩ 卡片以最后一组「显示前 20 / 共 58 只」收尾，「数据限制」卡仍可见。
+- 未验证：没有做移动端/窄屏复看（本次只删文本节点，不改布局结构）。
+- 风险：口径说明不再在页面可见，需要时得去 `docs/个人策略文档/盘面与资金/*` 或接口
+  `limitations` 字段查。
+- 回滚：`git revert` 本次提交即恢复该段渲染。
+
+## 2026-11-30 炸板跟踪补「后来又涨停」+ ⑩ 口径说明改折叠
+
+- 改了什么：
+  1. `api/v1/endpoints/workbench.py`：新增 `_recent_breaks(as_of, days=10)`，从
+     `limit_touch_event` 取「当天 `kind='seal'` × 近 N 日 `kind='break'`」的交叉，
+     输出 `limit_up_total / matched / ratio_pct / rows`；接入
+     `sections.recent_breaks`，`HOME_CACHE_SCHEMA` 12→13。
+  2. `src/services/broken_followup_service.py`：新增 `_reseal_after_break()` 与
+     逐事件 `reseal` 字段（`sealed_again / first_date / days_after / times /
+     within_window`），汇总加 `resealed / resealed_within_window /
+     observe_window_days`；补 `logging` 导入；`FOLLOWUP_SCHEMA` 11→12。
+  3. 前端：⑤ 卡片加「炸板过又涨停」块（交叉比例 + 前 4 只例子 + 口径限制）；
+     ④ 涨停榜命中交叉的名称旁标「N 日前炸板」；炸板跟踪独立页加「N 日后涨停」
+     徽章与汇总行；⑩ 口径说明收进 `<details>`（默认收起）。
+  4. `tests/test_broken_followup_reseal.py`（新，3 例）。
+- 为什么：用户口径（2026-11-30）「炸板观察还是不够友好，不知道是否可以低吸；今天
+  有些涨停的，就是以前炸板的」。原实现只有「修复/已触发/不再观察」，看不到
+  「炸板→再涨停」这条链路，也没有任何比例。
+- 验证：
+  - 真实库交叉（2026-11-30）：今日涨停 221 只，38 只近 10 日炸过板（17.2%），
+    例：威星智能（11-27 炸板 → 今天涨停，+10%）、盛合晶微（11-26 → +44%）。
+  - `build_broken_followup('2026-11-30', refresh=True)`：79 个炸板事件，
+    `resealed=31`、`resealed_within_window=22`；例：奥士康 11-26 炸板 → 1 个交易日
+    后再涨停；凡拓数创 11-24 → 4 个交易日后（11-30）再涨停。
+  - `pytest tests/test_broken_followup_reseal.py` 3 passed（排序、异常降级、空参短路）。
+  - `py_compile` + `flake8` 干净；`tsc -b` 0 错、`npm run lint` 仅既有 2 条告警、
+    `npm run build` 通过；重建首页与炸板跟踪缓存后浏览器核对：⑤ 显示
+    「今天涨停 221 只里 38 只近 10 个交易日炸过板（17.2%）」，独立页显示
+    「后来又涨停 31 个（其中 22 个在 5 个交易日内）」与 31 个「N 日后涨停」徽章，
+    ⑩ 显示「口径与回放说明（21 条，点开看）」且默认收起。
+- 未验证：④ 涨停榜只保留前 40 只（按主动性），交叉命中的票多数不在前 40（实测仅
+  1 只重叠），所以该徽章出现频率低；没有对「炸板后低吸」做前向收益回放（只给
+  「又涨停」这一事实，不给胜率）。
+- 风险：`_recent_breaks` 依赖 `limit_touch_event` 的 `kind` 取值（`seal`/`break`），
+  若上游改枚举会静默返回 0 命中；`reseal` 只看收盘涨停，不含盘中回封。
+- 回滚：`git revert` 本次提交；两个 schema 号回退后旧缓存会被判为过期重算，不影响
+  数据。
+
+## 2026-11-30 复盘首页打开慢：定位与修复
+
+- 现象：`/workbench` 打开要等十几到二十几秒，且会周期性复发。
+- 实测（本机，11-30）：
+  - 进程内 memo 命中：**0.02s**
+  - 磁盘缓存新鲜：**0.02–0.6s**
+  - 磁盘缓存过期（30 分钟 TTL）→ 同步重算：**5.6s**（热）/ **24.2–24.8s**（冷，
+    含服务刚重启、模块级缓存为空）
+  - 页面本身不慢：TTFB 16ms、DCL 186ms、JS 合计 74KB
+- cProfile（冷路径 24.8s）大头：
+  - `_market_snapshot` 13.2s（`shortline/base.load_bars` 全市场日线 11.2s）
+  - `_longterm_changes` 9.8s（5 张单票卡），其中 `_institution_section` 7.5s
+    —— `_inst_rows` 对每个代码把 `free_analyse_*.csv`（约 5.6 万行）全表扫一遍，
+    5 只票 × 多个报告期 = 40 次扫描
+- 改了什么：
+  1. `src/services/profile_card_service.py`：新增 `_inst_index(path, mtime)`
+     （`lru_cache`，把 CSV 按股票代码建索引），`_inst_rows` 改为查索引；
+     文件更新（mtime 变化）自动失效。
+  2. `api/v1/endpoints/workbench.py`：首页缓存改为 **stale-while-revalidate**——
+     磁盘缓存过期时先返回旧结果并带 `stale/rebuilding/stale_reason`，
+     `_schedule_home_rebuild()` 起后台 daemon 线程重算，
+     `HOME_REBUILD_MIN_INTERVAL=60s` 防请求风暴；`HOME_DISK_STALE_TTL=24h`
+     （超过 24h 才真的同步冷算）。
+  3. 前端 `WorkbenchPage`：`data.stale` 时显示琥珀色提示条 + 「立即重算」按钮。
+  4. `api/workbench.ts`：`WorkbenchHome` 补 `stale / rebuilding / stale_reason`。
+- 效果（实测）：缓存过期时首次请求 **0.6–1.1s**（原来 5.6–24s），后台重算完成后
+  回到 0.013s；同进程热算 **5.6s → 0.2s**（机构索引缓存）；冷算 24.8s → 23.1s
+  （剩下的大头是全市场日线加载，本次未动）。
+- 未验证：没有压测并发（后台重建只做了「每分钟一次」的节流，未做跨进程锁）；
+  夜间 `build_workbench_home.py` 仍会真实冷算一次（约 23s），属预期。
+- 风险：`stale` 返回的是上一轮结果，若期间有新产物（例如盘中热榜刷新），页面会
+  先显示旧数据——提示条已说明，且用户可点「立即重算」；`_inst_index` 以 `mtime`
+  作缓存键，同一秒内改文件理论上不失效（实际不会发生）。
+- 回滚：`git revert` 本次提交；SWR 是纯读路径优化，回退后行为恢复「过期即同步重算」。
+
+## 2026-11-30 ⑦ 长线区改为夜间预算 + 磁盘缓存
+
+- 现象：上一轮把首页改成 stale-while-revalidate 后，打开快了，但长线区
+  （业绩/机构/股东户数）仍在每次重建时现算——这部分是周更的低频数据，用户问
+  「这种机构的是周显示吧，可以提前计算好，不要等我刷新界面时候才显示」。
+- 实测（本机，11-30，`_inst_index` 已生效）：
+  - `_longterm_changes` 单次冷算 **4.6s**
+  - 全量重建：有长线缓存 **13.1s**，无长线缓存 **19.9s**（省 6.8s，约 34%）
+  - 命中缓存后单次 **0.002s**
+- 改了什么：
+  1. `api/v1/endpoints/workbench.py`：`_longterm_changes` 拆成「缓存外壳 +
+     `_build_longterm_changes`」，新增 `_longterm_fingerprint(as_of, codes,
+     revisions)`——把 `as_of`、在跟踪代码、`track_id:revision`，以及
+     `data/cache/gdfx/free_analyse_*.csv`、`data/cache/profile/fina_indicator_*.csv`、
+     `data/cache/earnings_divergence/yjbb_*.csv`、`data/cache/profile/gdhs_detail_*.csv`、
+     `data/cache/reference/tushare_stock_basic_list.csv` 的 `mtime:size` 拼成指纹。
+     指纹一致直接返回缓存，否则重算并**原子写**（`tmp.replace`，后台线程与请求
+     线程可能同时写）`{fingerprint, computed_at, section}` 到
+     `data/cache/workbench/longterm_<YYYYMMDD>.json`。
+  2. 只缓存 `status == "ok"` 的结果，缺数/异常仍每次现算，避免把坏数据固化。
+  3. 返回体新增 `from_cache` / `computed_at`；前端 `api/workbench.ts` 补类型，
+     `WorkbenchPage` ⑦ 说明行加一句「机构/户数证据已于 X 算好，源文件未变不重算」。
+  4. 夜间预热无需新增步骤：`scripts/build_workbench_home.py` 走
+     `_build_home(refresh=True)`，会顺带把长线缓存写出来。
+- 验证：
+  - `py_compile` + `flake8 --select=E9,F63,F7,F82,F841,F401` 干净。
+  - `pytest tests/test_workbench_longterm_tracks.py tests/test_workbench_regressions.py
+    tests/test_broken_followup_reseal.py tests/test_hot_board_empty_snapshot.py -q`
+    → **69 passed**。
+  - `tsc -b` 0 错、`npm run lint` 仅既有 2 条告警、`npm run build` 通过。
+  - 对照实验（各自单独进程，先删 `home_*.json`）：有长线缓存 13.1s /
+    `from_cache=True`，无长线缓存 19.9s / `from_cache=False`。
+  - 重启 `dsa-web.service` + `build_workbench_home.py --date 2026-11-30` 后请求
+    `/api/v1/workbench/home`：`from_cache=true computed_at=2026-11-30T22:00:05
+    rows=5 tracking=5`。
+- 未验证：指纹只看文件 `mtime+size`，同一秒内改文件且大小不变理论上不失效；
+  缓存文件按日期分文件、未做自动清理（单文件约 10KB，可忽略）；没做多进程并发
+  压测（写侧已用原子替换，读侧是整文件读）。
+- 风险：若某天跟踪代码/版本与源文件都不变，长线区会一直用同一份结果——这是预期
+  （低频数据）；但若机构 CSV 被重写成同样大小且 mtime 回拨，会读到旧值。
+- 回滚：`git revert` 本次提交并删除 `data/cache/workbench/longterm_*.json`；回退后
+  恢复「每次重建现算」，只是慢回去，不影响数据。

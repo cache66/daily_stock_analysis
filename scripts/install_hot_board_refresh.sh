@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 安装/卸载热榜盘中定时刷新（systemd --user，每 60 分钟，只刷新超过 50 分钟的快照）。
+# 安装/卸载热榜盘中定时刷新（systemd --user，盘中每 10 分钟检查一次）。
 #
 # 用法：
 #   bash scripts/install_hot_board_refresh.sh            # 安装并启动
@@ -7,8 +7,11 @@
 #   bash scripts/install_hot_board_refresh.sh --dry-run  # 只打印将要写入的 unit
 #
 # 说明：
-# - 东财人气榜/飙升榜是实时数据，夜间只生成一次快照；本 timer 在交易时段内每小时刷新，
+# - 东财人气榜/飙升榜是实时数据，夜间只生成一次快照；本 timer 在交易时段内定期刷新，
 #   让首页看到的是较新的热度。非交易时段不跑（脚本自己判断，见 ExecStart 的 wrapper）。
+# - 不是每 10 分钟真抓：脚本以「快照超过 50 分钟」为主闸门，只有**上一轮整组抓空**
+#   （被限流、写出 hot_<日期>.failed.json）时才用 10 分钟间隔补抓，避免被限流时
+#   干等下一个整点。
 # - 生成后还会重建聚焦池并清首页缓存，所以页面上直接可见。
 set -euo pipefail
 
@@ -55,19 +58,21 @@ After=network-online.target
 [Service]
 Type=oneshot
 WorkingDirectory=$repo_root
-# 快照超过 50 分钟才重建（避免和夜间步骤重复抓）；重建后同步刷新聚焦池
-ExecStart=/bin/bash -lc '$venv_python scripts/build_hot_board.py --if-older-than 50 && $venv_python scripts/build_focus_pool.py'
+# 快照超过 50 分钟才重建（避免和夜间步骤重复抓）；上一轮抓空则 10 分钟补一次；
+# 重建后同步刷新聚焦池
+ExecStart=/bin/bash -lc '$venv_python scripts/build_hot_board.py --if-older-than 50 --retry-after-failure 10 && $venv_python scripts/build_focus_pool.py'
 TimeoutStartSec=600
 UNIT
 )
 
 timer_content=$(cat <<UNIT
 [Unit]
-Description=Refresh hot board hourly
+Description=Refresh hot board every 10 min in trading hours
 
 [Timer]
-# 交易时段整点后 5 分钟跑（09:35~15:05），其余时段由脚本自身跳过
-OnCalendar=*-*-* 09..15:05:00
+# 交易时段每 10 分钟检查一次（09:00~15:50 每小时的 :00/:10/.../:50）；
+# 是否真去抓由脚本自己决定（50 分钟主闸门 + 抓空后 10 分钟补抓）
+OnCalendar=*-*-* 09..15:00/10
 Persistent=true
 
 [Install]
@@ -85,7 +90,9 @@ mkdir -p "$unit_dir"
 printf '%s\n' "$service_content" > "$unit_dir/$service_name"
 printf '%s\n' "$timer_content" > "$unit_dir/$timer_name"
 systemctl --user daemon-reload
-systemctl --user enable --now "$timer_name"
+systemctl --user enable "$timer_name"
+# 已经装过时 enable --now 不会重读新的 OnCalendar，必须 restart 才会生效
+systemctl --user restart "$timer_name"
 echo "已安装并启动 $timer_name"
 echo "查看状态：systemctl --user status $timer_name"
 echo "下次触发：systemctl --user list-timers dsa-hot-board.timer"

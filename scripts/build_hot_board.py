@@ -84,21 +84,47 @@ def main(argv=None) -> int:
         metavar="分钟",
         help="只在现有快照超过 N 分钟时才重建（盘中定时刷新用；0=总是重建）",
     )
+    parser.add_argument(
+        "--retry-after-failure",
+        type=int,
+        default=10,
+        metavar="分钟",
+        help="上一轮整组抓空（写出 hot_<日期>.failed.json）时，隔多少分钟补抓一次（0=不补抓）",
+    )
     args = parser.parse_args(argv)
 
     if args.if_older_than > 0:
-        from src.services.hot_board_service import load_hot_board
+        from datetime import datetime as _dt
+
+        from src.services.hot_board_service import last_failed_attempt, load_hot_board
 
         existing = load_hot_board(args.as_of)
         if existing:
             generated = existing.get("generated_at") or ""
             try:
-                from datetime import datetime as _dt
-
                 age_minutes = (_dt.now() - _dt.fromisoformat(generated)).total_seconds() / 60
             except (TypeError, ValueError):
                 age_minutes = None
-            if age_minutes is not None and age_minutes < args.if_older_than:
+            skip = age_minutes is not None and age_minutes < args.if_older_than
+            if skip and args.retry_after_failure > 0:
+                # 盘子里的常见情形：整点那轮被限流打空，快照还是上一份。
+                # 这时不该干等下一个整点（50 分钟），隔 10 分钟补一次即可。
+                failed_at = last_failed_attempt(args.as_of)
+                if failed_at is not None:
+                    failed_age = (_dt.now() - failed_at).total_seconds() / 60
+                    good_at = None
+                    try:
+                        good_at = _dt.fromisoformat(generated)
+                    except (TypeError, ValueError):
+                        good_at = None
+                    newer_than_good = good_at is None or failed_at > good_at
+                    if newer_than_good and failed_age >= args.retry_after_failure:
+                        skip = False
+                        print(
+                            f"[hot-board] 上一轮 {failed_at.isoformat(timespec='seconds')} 抓空，"
+                            f"已过 {failed_age:.0f} 分钟 → 补抓一次"
+                        )
+            if skip:
                 print(
                     f"[hot-board] {args.as_of} 快照 {generated} 距今 {age_minutes:.0f} 分钟 "
                     f"< {args.if_older_than}，跳过"

@@ -24,9 +24,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+import random
+import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -36,9 +38,52 @@ SCHEMA = 1
 DEFAULT_TOP = 15
 KEYWORD_TOP = 2
 
+# 东财热榜分两步取数，两步的稳定性完全不同：
+# - 榜单：App 接口 emappdata（只回代码 + 排名），实测稳定；
+# - 报价：push2 接口（名称/最新价/涨跌幅），是我们请求最密的域名，
+#   盘中最容易 `RemoteDisconnected`——一旦它挂了，akshare 会让整组榜单消失。
+# 所以报价只当**展示增强**：失败就退回本地（参考列表给名称、stock_daily 给涨跌幅），
+# 榜单本身照常出。
+EM_APP_BASE = "https://emappdata.eastmoney.com/stockrank"
+EM_RANK_ENDPOINT = "getAllCurrentList"
+EM_UP_ENDPOINT = "getAllHisRcList"
+EM_QUOTE_URL = "https://push2.eastmoney.com/api/qt/ulist.np/get"
+EM_UT = "f057cbcbce2a86e2866ab8877db1d059"
+EM_RANK_PAYLOAD: Dict[str, Any] = {
+    "appId": "appId01",
+    "globalId": "786e4c21-70dc-435a-93bb-38",
+    "marketType": "",
+    "pageNo": 1,
+    "pageSize": 100,
+}
+# 裸 requests 的默认 UA 是东财最先掐的对象；带上 App/网页口径的头更像正常客户端
+EM_HEADERS: Dict[str, str] = {
+    "User-Agent": (
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
+    ),
+    "Referer": "https://guba.eastmoney.com/rank/",
+    "Accept": "*/*",
+}
+FETCH_TIMEOUT = 10.0
+FETCH_ATTEMPTS = 3
+# 1s / 4s 两段退避（第三次就是最后一次），加抖动避免与其他任务同拍
+FETCH_BACKOFF = (1.0, 4.0)
+REFERENCE_CSV = PROJECT_ROOT / "data" / "cache" / "reference" / "tushare_stock_basic_list.csv"
+DB_PATH = PROJECT_ROOT / "data" / "stock_analysis.db"
+
+
+class HotBoardFetchError(RuntimeError):
+    """热榜取数失败（已按退避重试过）。message 已是能直接展示的人话原因。"""
+
 
 def _cache_path(as_of: str) -> Path:
     return CACHE_DIR / f"hot_{as_of.replace('-', '')}.json"
+
+
+def failed_cache_path(as_of: str) -> Path:
+    """整组抓取失败时的留证文件；正常快照存在时它不该覆盖数据。"""
+    return _cache_path(as_of).with_suffix(".failed.json")
 
 
 def resolve_quote_date(day: str, *, max_back: int = 10) -> str:
@@ -120,56 +165,272 @@ def _num(value: Any) -> Optional[float]:
 # ---------------------------------------------------------------- 取数
 
 
-def load_hot_rank() -> List[Dict[str, Any]]:
-    """东财人气榜（被看得最多的 100 只）。"""
-    import akshare as ak
+def describe_fetch_error(exc: BaseException) -> str:
+    """把底层网络异常翻成一句能直接放到页面上的原因。"""
+    if isinstance(exc, HotBoardFetchError):
+        return str(exc)
+    text = f"{type(exc).__name__}: {exc}"
+    if "RemoteDisconnected" in text or "Connection aborted" in text or "Connection reset" in text:
+        return "东财主动断开连接（盘中限流或代理拦截）"
+    if "ReadTimeout" in text or "ConnectTimeout" in text or "timed out" in text:
+        return "请求东财超时"
+    if "SSL" in text or "ProxyError" in text:
+        return "TLS/代理异常"
+    return text[:80]
 
-    from data_provider.akshare_fetcher import akshare_call_with_timeout_retry
 
-    frame = akshare_call_with_timeout_retry(
-        ak.stock_hot_rank_em, timeout=30.0, call_name="ak.stock_hot_rank_em", attempts=2
+def _http_request(method: str, url: str, **kwargs: Any) -> Any:
+    """单次 HTTP 请求（独立成函数，测试可替换；统一带 App 口径头与超时）。"""
+    import requests
+
+    return requests.request(method, url, headers=EM_HEADERS, timeout=FETCH_TIMEOUT, **kwargs)
+
+
+def _request_with_retry(method: str, url: str, *, call_name: str, **kwargs: Any) -> Any:
+    """带退避重试的请求。
+
+    原来 akshare 是裸 ``requests`` + 无超时，外面套 ``attempts=2 / backoff 1s``，
+    两次都落在同一个限流窗口里，于是整组榜单直接归零。这里改成 3 次、
+    1s→4s 退避并加抖动，同时给每次请求 10s 硬超时。
+    """
+    last_exc: Optional[BaseException] = None
+    for attempt in range(1, FETCH_ATTEMPTS + 1):
+        try:
+            response = _http_request(method, url, **kwargs)
+            status = int(getattr(response, "status_code", 200) or 200)
+            if status >= 500:
+                raise RuntimeError(f"HTTP {status}")
+            return response
+        except Exception as exc:  # noqa: BLE001 - 网络异常统一按重试处理
+            last_exc = exc
+            if attempt >= FETCH_ATTEMPTS:
+                break
+            delay = FETCH_BACKOFF[min(attempt - 1, len(FETCH_BACKOFF) - 1)] + random.uniform(0, 0.4)
+            logger.warning(
+                "[热榜] %s 第 %d/%d 次失败，%.1fs 后重试：%s",
+                call_name,
+                attempt,
+                FETCH_ATTEMPTS,
+                delay,
+                describe_fetch_error(exc),
+            )
+            time.sleep(delay)
+    reason = describe_fetch_error(last_exc or RuntimeError("未知错误"))
+    raise HotBoardFetchError(f"{call_name} 连试 {FETCH_ATTEMPTS} 次仍失败：{reason}") from last_exc
+
+
+def _rank_entries(endpoint: str, *, call_name: str) -> List[Dict[str, Any]]:
+    """东财 App 榜单接口 → ``[{code, rank, rank_jump}]``（只回代码和排名，没有名称）。"""
+    response = _request_with_retry(
+        "POST", f"{EM_APP_BASE}/{endpoint}", call_name=call_name, json=EM_RANK_PAYLOAD
     )
-    rows: List[Dict[str, Any]] = []
-    for _, row in frame.iterrows():
-        code = normalize_code(row.get("代码"))
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise HotBoardFetchError(f"{call_name} 返回的不是 JSON") from exc
+    items = (body or {}).get("data") or []
+    if not items:
+        raise HotBoardFetchError(f"{call_name} 返回空榜单")
+    entries: List[Dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        code = normalize_code(item.get("sc"))
         if not code:
             continue
-        rows.append(
+        jump = item.get("hrc")
+        entries.append(
             {
                 "code": code,
-                "name": str(row.get("股票名称") or "").strip(),
-                "rank": int(_num(row.get("当前排名")) or 0),
-                "price": _num(row.get("最新价")),
-                "change_pct": _num(row.get("涨跌幅")),
+                "rank": int(_num(item.get("rk")) or 0),
+                "rank_jump": int(_num(jump)) if jump is not None else None,
+            }
+        )
+    if not entries:
+        raise HotBoardFetchError(f"{call_name} 榜单里没有可识别的代码")
+    return entries
+
+
+def _code_secid(code: str) -> str:
+    """6 位代码 → 东财 secid（``0.``=深/北，``1.``=沪）。"""
+    if code.startswith(("0", "2", "4", "8", "9")):
+        return f"0.{code}"
+    return f"1.{code}"
+
+
+def _push2_quotes(codes: Sequence[str]) -> Tuple[Dict[str, Dict[str, Any]], str]:
+    """push2 报价（名称/最新价/涨跌幅）。
+
+    报价只是展示增强：**任何失败都只回 warning，不抛异常**，否则又变成
+    「push2 挂了 → 整组热榜消失」。
+    """
+    quotes: Dict[str, Dict[str, Any]] = {}
+    if not codes:
+        return quotes, ""
+    warning = ""
+    for start in range(0, len(codes), 50):
+        chunk = list(codes[start : start + 50])
+        params = {
+            "ut": EM_UT,
+            "fltt": "2",
+            "invt": "2",
+            "fields": "f14,f3,f12,f2",
+            "secids": ",".join(_code_secid(code) for code in chunk),
+        }
+        try:
+            response = _request_with_retry(
+                "GET", EM_QUOTE_URL, call_name="push2", params=params
+            )
+            body = response.json() or {}
+        except Exception as exc:  # noqa: BLE001 - 报价失败不影响榜单
+            warning = describe_fetch_error(exc)
+            break
+        diff = (body.get("data") or {}).get("diff") or []
+        for item in diff:
+            if not isinstance(item, dict):
+                continue
+            code = normalize_code(item.get("f12"))
+            if not code:
+                continue
+            quotes[code] = {
+                "name": str(item.get("f14") or "").strip(),
+                "price": _num(item.get("f2")),
+                "change_pct": _num(item.get("f3")),
+            }
+    return quotes, warning
+
+
+_LOCAL_NAME_CACHE: Dict[str, Tuple[float, Dict[str, str]]] = {}
+
+
+def _local_names() -> Dict[str, str]:
+    """本地参考列表（代码 → 名称）；按 mtime 缓存，push2 拿不到名称时兜底。"""
+    try:
+        mtime = REFERENCE_CSV.stat().st_mtime
+    except OSError:
+        return {}
+    cached = _LOCAL_NAME_CACHE.get("cn")
+    if cached and cached[0] == mtime:
+        return cached[1]
+    names: Dict[str, str] = {}
+    try:
+        import csv
+
+        with REFERENCE_CSV.open(encoding="utf-8", newline="") as handle:
+            for row in csv.DictReader(handle):
+                code = normalize_code(row.get("code") or row.get("ts_code"))
+                name = str(row.get("name") or "").strip()
+                if code and name:
+                    names[code] = name
+    except OSError:
+        return {}
+    _LOCAL_NAME_CACHE["cn"] = (mtime, names)
+    return names
+
+
+def _local_changes(quote_date: str, codes: Sequence[str]) -> Dict[str, Optional[float]]:
+    """本地日线涨跌幅兜底（push2 报价挂了也能显示当日涨跌幅）。"""
+    if not quote_date or not codes:
+        return {}
+    placeholders = ",".join("?" for _ in codes)
+    try:
+        import sqlite3
+
+        conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+        try:
+            rows = conn.execute(
+                f"SELECT code, pct_chg FROM stock_daily WHERE date = ? AND code IN ({placeholders})",
+                [quote_date, *codes],
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - 读库失败同样只是少一列
+        return {}
+    return {str(code): _num(pct) for code, pct in rows}
+
+
+def _build_rows(
+    entries: Sequence[Dict[str, Any]],
+    *,
+    label: str,
+    quote_date: str,
+    warnings: List[str],
+) -> List[Dict[str, Any]]:
+    """榜单条目 → 展示行：名称/涨跌幅先取 push2，缺了用本地数据补。"""
+    codes = [entry["code"] for entry in entries]
+    quotes, warning = _push2_quotes(codes)
+    if warning:
+        warnings.append(f"{label}: 报价接口没取到，名称/涨跌幅改用本地数据 — {warning}")
+    names = _local_names()
+    changes = _local_changes(quote_date, codes)
+    rows: List[Dict[str, Any]] = []
+    for entry in entries:
+        quote = quotes.get(entry["code"]) or {}
+        change_pct = quote.get("change_pct")
+        if change_pct is None:
+            change_pct = changes.get(entry["code"])
+        rows.append(
+            {
+                "code": entry["code"],
+                "name": quote.get("name") or names.get(entry["code"], ""),
+                "rank": entry["rank"],
+                "price": quote.get("price"),
+                "change_pct": change_pct,
             }
         )
     return rows
 
 
-def load_hot_up() -> List[Dict[str, Any]]:
-    """东财飙升榜（排名较昨日提升最多）：比人气榜更早的新进注意力。"""
-    import akshare as ak
+def _merge_warnings(items: Sequence[str]) -> List[str]:
+    """同一个原因只报一次：两榜都挂了报价接口时合成「人气榜、飙升榜: …」。"""
+    grouped: Dict[Tuple[str, str], List[str]] = {}
+    order: List[Tuple[str, str]] = []
+    for item in items:
+        label, _, reason = str(item).partition(": ")
+        head, _, detail = reason.partition(" — ")
+        key = (head, detail)
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].append(label)
+    merged: List[str] = []
+    for key in order:
+        head, detail = key
+        labels = "、".join(grouped[key])
+        merged.append(f"{labels}: {head}" + (f" — {detail}" if detail else ""))
+    return merged
 
-    from data_provider.akshare_fetcher import akshare_call_with_timeout_retry
 
-    frame = akshare_call_with_timeout_retry(
-        ak.stock_hot_up_em, timeout=30.0, call_name="ak.stock_hot_up_em", attempts=2
+def load_hot_rank(
+    *,
+    quote_date: str = "",
+    warnings: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """东财人气榜（被看得最多的 100 只）。"""
+    entries = _rank_entries(EM_RANK_ENDPOINT, call_name="人气榜")
+    return _build_rows(
+        entries,
+        label="人气榜",
+        quote_date=quote_date or datetime.now().date().isoformat(),
+        warnings=warnings if warnings is not None else [],
     )
-    rows: List[Dict[str, Any]] = []
-    for _, row in frame.iterrows():
-        code = normalize_code(row.get("代码"))
-        if not code:
-            continue
-        rows.append(
-            {
-                "code": code,
-                "name": str(row.get("股票名称") or "").strip(),
-                "rank": int(_num(row.get("当前排名")) or 0),
-                "rank_jump": int(_num(row.get("排名较昨日变动")) or 0),
-                "price": _num(row.get("最新价")),
-                "change_pct": _num(row.get("涨跌幅")),
-            }
-        )
+
+
+def load_hot_up(
+    *,
+    quote_date: str = "",
+    warnings: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """东财飙升榜（排名较昨日提升最多）：比人气榜更早的新进注意力。"""
+    entries = _rank_entries(EM_UP_ENDPOINT, call_name="飙升榜")
+    rows = _build_rows(
+        entries,
+        label="飙升榜",
+        quote_date=quote_date or datetime.now().date().isoformat(),
+        warnings=warnings if warnings is not None else [],
+    )
+    for row, entry in zip(rows, entries):
+        row["rank_jump"] = int(entry.get("rank_jump") or 0)
     return rows
 
 
@@ -210,16 +471,18 @@ def build_hot_board(
     纯数据层：不调 LLM。AI 归纳由 ``enrich_with_ai`` 单独完成，便于测试与降级。
     """
     failures: List[str] = []
+    warnings: List[str] = []
     rank_rows: List[Dict[str, Any]] = []
     up_rows: List[Dict[str, Any]] = []
+    quote_date = resolve_quote_date(as_of)
     try:
-        rank_rows = load_hot_rank()
+        rank_rows = load_hot_rank(quote_date=quote_date, warnings=warnings)
     except Exception as exc:  # noqa: BLE001 - 单源失败仍可出飙升榜
-        failures.append(f"人气榜: {type(exc).__name__}: {str(exc)[:80]}")
+        failures.append(f"人气榜: {describe_fetch_error(exc)}")
     try:
-        up_rows = load_hot_up()
+        up_rows = load_hot_up(quote_date=quote_date, warnings=warnings)
     except Exception as exc:  # noqa: BLE001
-        failures.append(f"飙升榜: {type(exc).__name__}: {str(exc)[:80]}")
+        failures.append(f"飙升榜: {describe_fetch_error(exc)}")
 
     merged: Dict[str, Dict[str, Any]] = {}
     for row in rank_rows:
@@ -285,6 +548,7 @@ def build_hot_board(
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "status": "ok" if (picked or up_list) else "limited",
         "failures": failures,
+        "warnings": _merge_warnings(warnings),
         "source": "eastmoney_hot_rank",
         "rows": picked,
         "up_rows": up_list,
@@ -324,7 +588,7 @@ def save_hot_board(as_of: str, payload: Dict[str, Any]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     # 抓取失败不许把当天已有快照清空：失败留 *.failed.json 供排查，好的保留
     if is_empty_payload(payload) and not is_empty_payload(load_hot_board(as_of)):
-        failed = path.with_suffix(".failed.json")
+        failed = failed_cache_path(as_of)
         failed.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
         logger.warning(
             "热榜本轮抓取为空，保留 %s 的已有快照；失败记录见 %s（failures=%s）",
@@ -336,7 +600,31 @@ def save_hot_board(as_of: str, payload: Dict[str, Any]) -> Path:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
     tmp.replace(path)
+    # 抓到正常数据了，旧的失败留证就该清掉，否则盘中重试闸门会误判「上轮失败」
+    try:
+        failed_cache_path(as_of).unlink()
+    except FileNotFoundError:
+        pass
     return path
+
+
+def last_failed_attempt(as_of: str) -> Optional[datetime]:
+    """最近一次「整组抓空」的尝试时间；没失败过返回 None。
+
+    盘中重试用：快照还没到 50 分钟的常规刷新间隔，但上一轮整体失败了，
+    就允许 10 分钟后再补一次，而不是干等下一个整点。
+    """
+    path = failed_cache_path(as_of)
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    try:
+        return datetime.fromisoformat(str(payload.get("generated_at") or ""))
+    except (TypeError, ValueError):
+        return None
 
 
 def load_hot_board(as_of: str) -> Optional[Dict[str, Any]]:

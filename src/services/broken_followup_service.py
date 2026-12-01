@@ -46,7 +46,10 @@ OBSERVE_WINDOW_DAYS = 5
 TRACK_TRIGGER_DAY_RET = 0.05
 TRACK_TRIGGER_CUM_RET = 0.03
 DEFAULT_LOOKBACK_DAYS = 10
-DEFAULT_PER_DAY = 8
+# 0 = 不截断（用户口径 2026-12-01：「现在每次显示 8 个股票，显示全部吧」）。
+# 以前每天按模型分数只留前 8 只，重点观察全留；现在默认全列，排序不变（分数高的在前），
+# 需要控量时仍可用 --per-day / ?per_day=N。
+DEFAULT_PER_DAY = 0
 
 
 def _cache_path(as_of: str, days: int, per_day: int) -> Path:
@@ -370,7 +373,9 @@ def build_broken_followup(
         except Exception:  # noqa: BLE001 - 单日失败跳过
             pool = []
         # 先按成交额多取一批（够打分用），打分后按模型分数留前 per_day 只
-        pool = sorted(pool, key=lambda item: -(item.get("amount") or 0))[: max(per_day * 2, 16)]
+        # per_day<=0 表示不截断：直接把当天炸板池全部纳入
+        if per_day > 0:
+            pool = sorted(pool, key=lambda item: -(item.get("amount") or 0))[: max(per_day * 2, 16)]
         for item in pool:
             events.append(
                 {
@@ -616,13 +621,17 @@ def build_broken_followup(
     for day in sorted(groups, reverse=True):
         scored_rows = sorted(groups[day], key=lambda item: (-(item.get("score") or 0), -(item.get("amount") or 0)))
         # 按分数截断：重点观察全留，其余按分数；避免「只按成交额挑 8 只」把高分小票挤掉
-        keep = [row for row in scored_rows if row.get("grade") == "重点观察"]
-        for row in scored_rows:
-            if len(keep) >= per_day:
-                break
-            if row not in keep:
-                keep.append(row)
-        rows = keep
+        # per_day<=0 = 不截断（默认全部列出，只是仍按分数排序）
+        if per_day > 0:
+            keep = [row for row in scored_rows if row.get("grade") == "重点观察"]
+            for row in scored_rows:
+                if len(keep) >= per_day:
+                    break
+                if row not in keep:
+                    keep.append(row)
+            rows = keep
+        else:
+            rows = scored_rows
         groups[day] = rows
         for row in rows:
             labels[row["label"]] = labels.get(row["label"], 0) + 1

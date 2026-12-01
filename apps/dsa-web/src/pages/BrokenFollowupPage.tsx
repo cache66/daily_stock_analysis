@@ -356,7 +356,9 @@ export const BrokenFollowupPage: React.FC = () => {
           <Card title={`近 ${data.days} 个交易日炸板后跟踪`}>
             <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-sm">
               <span>
-                炸板事件 <b>{data.summary.events ?? 0}</b> 个（每日按模型分数取前 {data.per_day ?? '—'} 只，重点观察全留）
+                炸板事件 <b>{data.summary.events ?? 0}</b> 个（
+                {(data.per_day ?? 0) > 0 ? `每日按模型分数取前 ${data.per_day} 只，重点观察全留` : '全部列出，按模型分数排序'}
+                ）
               </span>
               <span className="text-muted-foreground">观察中 {data.summary.watching ?? 0}</span>
               <span className="text-rose-600">已触发 {data.summary.triggered ?? 0}</span>

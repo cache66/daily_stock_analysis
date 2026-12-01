@@ -908,8 +908,9 @@ def _schedule_home_rebuild(date_str: Optional[str]) -> bool:
 
     def worker() -> None:
         try:
-            _build_home(date_str, refresh=True)
-            logger.info("首页后台重算完成 date=%s", date_str or "latest")
+            started = time.monotonic()
+            _build_home_payload(date_str)
+            logger.info("首页后台重算完成 date=%s（%.1fs）", date_str or "latest", time.monotonic() - started)
         except Exception as exc:  # noqa: BLE001 - 后台失败只记日志，旧缓存继续服务
             logger.warning("首页后台重算失败 date=%s: %s", date_str or "latest", exc)
 
@@ -918,6 +919,54 @@ def _schedule_home_rebuild(date_str: Optional[str]) -> bool:
 
 
 def _build_home(date_str: Optional[str] = None, *, refresh: bool = False) -> Dict[str, Any]:
+    """首页入口：**只读缓存，永不在请求里冷算**。
+
+    三种情况：
+    1. 缓存新鲜 → 直接返回（实测 0.02s）；
+    2. 缓存过期但存在 → 先返回上一轮，后台重算；
+    3. 压根没有缓存（新日期第一次打开）→ 排一个后台重算，立刻返回 ``pending``，
+       前端每 3 秒自动重试一次。
+
+    为什么不自算：冷算实测 15s（全市场日线 + 横截面），夜间链路又在抢 CPU，
+    一旦同时在算就会顶穿前端超时，看起来像「页面挂了」。页面只负责看，不负责算。
+    """
+    review_date = _latest_trade_date(date_str)
+    key = f"{_complete_trade_date(review_date)}|{review_date}"
+    if not refresh:
+        cached = _home_cache_get(key, review_date, HOME_DISK_TTL)
+        if cached:
+            return cached
+        stale = _home_cache_get(key, review_date, HOME_DISK_STALE_TTL)
+        if stale:
+            scheduled = _schedule_home_rebuild(date_str)
+            return {
+                **stale,
+                "cached": True,
+                "stale": True,
+                "rebuilding": scheduled,
+                "stale_reason": "首页缓存已过期，正在后台重算；下面先显示上一轮结果，几秒后刷新即为最新",
+            }
+
+    scheduled = _schedule_home_rebuild(date_str)
+    return {
+        "pending": True,
+        "rebuilding": scheduled,
+        "review_as_of": review_date,
+        "as_of": review_date,
+        "generated_at": None,
+        "stale_reason": (
+            f"{review_date} 的复盘正在生成（约 20 秒），生成好页面会自动刷新，不用手动点"
+            if scheduled
+            else f"{review_date} 的复盘正在生成中，稍等几秒会自动刷新"
+        ),
+        "market": {},
+        "sections": {},
+        "intersections": [],
+        "limitations": [],
+    }
+
+
+def _build_home_payload(date_str: Optional[str] = None) -> Dict[str, Any]:
     review_date = _latest_trade_date(date_str)
     fallback_note = None
     if date_str is None:
@@ -930,21 +979,6 @@ def _build_home(date_str: Optional[str] = None, *, refresh: bool = False) -> Dic
             review_date = resolved
     as_of = _complete_trade_date(review_date)
     key = f"{as_of}|{review_date}"
-    if not refresh:
-        cached = _home_cache_get(key, review_date, HOME_DISK_TTL)
-        if cached:
-            return cached
-        # 过期也不让用户等：先用旧结果顶上，后台重算（冷算实测 24s）
-        stale = _home_cache_get(key, review_date, HOME_DISK_STALE_TTL)
-        if stale:
-            scheduled = _schedule_home_rebuild(date_str)
-            return {
-                **stale,
-                "cached": True,
-                "stale": True,
-                "rebuilding": scheduled,
-                "stale_reason": "首页缓存已过期，正在后台重算；下面先显示上一轮结果，几秒后刷新即为最新",
-            }
 
     index = _methods_index(as_of)
     review = _market_review(review_date)
@@ -2467,6 +2501,8 @@ def _hot_board(anchor: str, *, latest_trade: Optional[str] = None) -> Dict[str, 
         "macro_evidence": payload.get("macro_evidence") or [],
         "macro_evidence_total": payload.get("macro_evidence_total") or 0,
         "failures": payload.get("failures") or [],
+        # 降级提示：榜单拿到了，但报价接口失败、名称/涨跌幅改用本地数据
+        "warnings": payload.get("warnings") or [],
         "limitations": payload.get("limitations") or [],
     }
 

@@ -271,6 +271,8 @@ export type WorkbenchHotBoard = {  status: string;
   ai_summary?: string | null;
   summary_status?: string;
   failures?: string[];
+  /** 降级提示：榜单拿到了，但报价接口失败、名称/涨跌幅改用本地数据 */
+  warnings?: string[];
   limitations?: string[];
 };
 
@@ -926,6 +928,8 @@ export type WorkbenchHome = {
   stale?: boolean;
   /** 是否已排上后台重算（同 key 每分钟最多一次） */
   rebuilding?: boolean;
+  /** 复盘还没生成好：后端只排队不算，页面每 3 秒自动重试 */
+  pending?: boolean;
   stale_reason?: string;
   generated_at?: string;
   cache_ttl_seconds?: number;

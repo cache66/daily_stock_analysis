@@ -1221,3 +1221,124 @@
   （低频数据）；但若机构 CSV 被重写成同样大小且 mtime 回拨，会读到旧值。
 - 回滚：`git revert` 本次提交并删除 `data/cache/workbench/longterm_*.json`；回退后
   恢复「每次重建现算」，只是慢回去，不影响数据。
+
+## 2026-12-01 热榜盘中「人气榜 0 只」：定位与加固
+
+- 现象：`/workbench` 白天刷新热榜时，人气榜一栏显示「0 只 · 这一组这次没抓到：
+  人气榜: ConnectionError: ('Connection aborted.',
+  RemoteDisconnected('Remote end closed connection without response'))」。
+- 定位（本机实测）：
+  - `akshare.stock_hot_rank_em()` 是**两步取数**：POST `emappdata.eastmoney.com`
+    拿 100 个代码+排名 → GET `push2.eastmoney.com/api/qt/ulist.np/get` 拿名称/涨跌幅。
+  - 实测 `emappdata` 稳定 200；`push2` 三个主机（push2 / 82.push2 / push2delay）
+    全部 `code=000`、0.09s 内被 reset，`curl` 同样失败 → **push2 域名被拦**，
+    不是代码 bug，也不是永久封 IP（非高峰期曾成功）。
+  - `push2.eastmoney.com` / `emappdata.eastmoney.com` 都解析到 `198.18.x.x`
+    （代理 fake-IP），说明仍在 TUN 代理下；`emappdata` 过、`push2` 不过，
+    是代理规则/上游节点的问题（与 11-30 SSH 那次同类）。
+  - 原来的重试是 akshare 裸 requests（无 UA、无 timeout）+ 外层
+    `attempts=2 / backoff 1s`，两次都落在同一个限流窗口内 → 整组归零。
+  - `.env` 未开 `ENABLE_EASTMONEY_PATCH`，且该补丁只在
+    `AkshareFetcher.__init__` 里生效；热榜走独立脚本 `build_hot_board.py`，
+    **开了也管不到热榜**。
+- 改了什么：
+  1. `src/services/hot_board_service.py`：
+     - 自己发请求（`_http_request`/`_request_with_retry`），统一带 App 口径
+       UA + `Referer: guba.eastmoney.com/rank/`、10s 硬超时；重试 3 次、
+       1s→4s 退避 + 0～0.4s 抖动。
+     - 榜单改由 `_rank_entries()` 直接解析 `getAllCurrentList` /
+       `getAllHisRcList`（只回 `sc`/`rk`/`hrc`），不再依赖 akshare。
+     - 报价 `_push2_quotes()` **失败只回 warning 不抛**；名称缺就查本地
+       `data/cache/reference/tushare_stock_basic_list.csv`（按 mtime 缓存），
+       涨跌幅缺就查 `stock_daily`（只读打开），榜单本身照常出。
+     - 新增 `describe_fetch_error()`，把 `RemoteDisconnected` / 超时 / TLS
+       翻译成「东财主动断开连接（盘中限流或代理拦截）」这类人话；失败时才进
+       `failures`（并带这句），降级进新的 `warnings`。
+     - 新增 `failed_cache_path()` / `last_failed_attempt()`；成功保存时清掉旧的
+       `hot_<日期>.failed.json`，避免盘中闸门误判。
+  2. `scripts/build_hot_board.py`：新增 `--retry-after-failure`（默认 10 分钟）。
+     快照还没到 50 分钟的常规间隔，但上一轮整组抓空且已过 10 分钟 → 补抓一次；
+     没有失败记录时行为不变。
+  3. `scripts/install_hot_board_refresh.sh`：`OnCalendar` 改
+     `*-*-* 09..15:00/10`（盘中每 10 分钟检查，真抓与否由脚本闸门决定），
+     ExecStart 加 `--retry-after-failure 10`；安装改为 `enable` + `restart`
+     （原来 `enable --now` 对已存在的 timer 不重读 OnCalendar，实测改完
+     `Trigger: n/a`）。
+  4. `api/v1/endpoints/workbench.py` + `api/workbench.ts` + `WorkbenchPage`：
+     透出并展示 `warnings`（灰色小字）。
+- 验证：
+  - `pytest tests/test_hot_board_fetch_retry.py tests/test_hot_board_empty_snapshot.py
+    tests/test_workbench_regressions.py -q` → **51 passed**（新增 11 条：退避重试、
+    人话错误、报价失败降级、报价优先、整组失败仍进 failures、失败留证记录与清理、
+    10 分钟补抓闸门）。
+  - 在 push2 **仍被拦**的现场实跑
+    `scripts/build_hot_board.py --as-of 2026-12-01`：`status=ok picked=15
+    rank=100 up=100 failures=[]`，名称全部来自本地列表，`warnings` 两条；
+    改造前同样环境是「人气榜 0 只」。
+  - 接口复核：`/api/v1/workbench/home` → `sections.hot_board.status=ok`、
+    rows 15 / up 15、`warnings` 两条、`grab_failed` 为空。
+  - `systemctl --user list-timers dsa-hot-board.timer` → NEXT 12:20 / 每 10 分钟。
+  - `py_compile` + `flake8 --select=E9,F63,F7,F82,F841,F401` 干净；
+    `tsc -b` 0 错、`npm run lint` 仅既有 2 条告警、`npm run build` 通过。
+- 未验证：push2 恢复后的「名称/涨跌幅走接口」分支只在单测里覆盖，现场没条件
+  （该域名当前不可达）；北交所 secid 按 `0.` 映射，未在真机核对（有本地兜底）。
+- 风险：报价长期不可达时，盘中热榜的涨跌幅会一直是「-」（收盘后 `stock_daily`
+  落库即可补上）；`warnings` 会被写进快照，页面每次重建都会多一行灰字。
+- 回滚：`git revert` 本次提交 + `bash scripts/install_hot_board_refresh.sh`
+  恢复到整点刷新；数据快照不受影响（`SCHEMA` 未变，`warnings` 为新增可选字段）。
+- 遗留：根因在代理——`push2.eastmoney.com` 需要直连或换节点，否则涨停/资金流/
+  盘中涨跌幅等所有 push2 依赖项都会一起受影响，代码层只能降级不能修好。
+
+## 2026-12-01 新日期首次打开复盘页「加载半天后异常」
+
+- 现象：`/workbench?date=2026-12-01` 打开很久，然后报异常。
+- 排查（本机）：
+  - 服务端不是全坏：`GET /api/v1/workbench/home?date=2026-12-01` 现在 0.019s、
+    200、409KB；页面加载 16ms、无错误提示。
+  - 但 19:30–19:40 期间日志里同时有三件事在跑：
+    1. `daily_action_plan.py --update-profile --ai-review` 往 web 进程打了
+       **319 次 `POST /api/v1/agent/chat`**（每只票一次，`实时行情` 单次 5s，
+       还有 `get_chip_distribution`、pytdx 冷却、7 源 fallback）；
+    2. `run_workbench_postprocess.sh` 的 `home` 步骤在跑
+       `build_workbench_home.py --date 2026-12-01`，也就是**同一份首页缓存的另一个
+       冷算**；
+    3. 页面请求进来时 `data/cache/workbench/home_20261201.json` 还不存在
+       → 走同步冷算。
+  - 冷算本身实测 14–18s（cProfile：`_market_snapshot` 12.6s，其中
+    `shortline/base.load_bars` 9.8s、SQLite 取数 3.7s —— 是 CPU/SQLite 密集，
+    不是网络）。两份 15s 任务并行 + agent 抢线程 → wall time 翻倍，顶穿前端
+    axios 全局 30s 超时，于是「加载半天 + 异常」。
+  - 附带发现：这期间 `systemctl --user restart dsa-web.service` 连续两次
+    `启动 FastAPI 服务失败: FastAPI port is not available: 127.0.0.1:8000`
+    —— 老进程正在跑 agent 任务，退出慢，端口没及时释放。
+- 改了什么（最终方案：**页面只读缓存，永不现算**；第一版曾用请求级 single-flight +
+  前端 120s 超时，后按「不要搞复杂」废弃）：
+  1. `api/v1/endpoints/workbench.py`：`_build_home` 只有三种行为——
+     缓存新鲜直接返回；缓存过期先回上一轮 + 后台重算；**压根没生成过就排后台任务并
+     立刻返回 `pending`**（不再在请求里冷算）。冷算逻辑收进 `_build_home_payload`，
+     由 `_schedule_home_rebuild` 的后台线程调用（保留了原有的 60s 节流锁，
+     不再需要按 key 的请求级锁）。
+  2. 前端 `WorkbenchPage`：`data.pending` 时只渲染「正在生成…」卡片，每 3 秒自动
+     重试（上限 20 次 ≈1 分钟，超过后给一个手动按钮），生成好自动切到正常页面。
+     `api/workbench.ts` 只加一个 `pending?: boolean` 字段，超时保持全局 30s。
+  3. `scripts/run_workbench_postprocess.sh`：在「复盘/热榜/聚焦池/强势票/快讯」
+     就绪后加一步 `home_early` 预热首屏，末尾原有 `home` 步骤保留（等慢步骤跑完再
+     刷新一版）。这样晚上打开页面时缓存基本已经在了。
+- 验证：
+  - 删掉 `data/cache/workbench/home_20261201.json` 后第一次请求：
+    **0.69s** 返回 `pending=true, rebuilding=true`（改造前是同步等 15s+）。
+  - 后台线程 20-30 秒内建完（日志 `首页后台重算完成`），下一次请求
+    **0.0145s**、`cached=true`、`sections` 18 个，页面无需手动刷新。
+  - `pytest tests/test_workbench_regressions.py tests/test_workbench_longterm_tracks.py
+    -q` → **62 passed**；`py_compile` + `flake8` 干净；`bash -n` 通过；
+    `tsc -b` 0 错、`npm run build` 通过。
+- 未验证：`home_early` 这一步只在本地手工跑过 `build_workbench_home.py`，没有完整
+  重跑整条 postprocess 观察时序；多 worker/多机部署时「只读缓存」依然成立，但
+  `pending` 的重试要靠前端轮询（后端不跨进程通知）。
+- 风险：如果后台重建连续失败，页面会在 1 分钟后提示手动重试（不会白屏）；缓存命中
+  时行为与之前完全一致（schema 仍是 13）。
+- 回滚：`git revert` 本次提交；`_build_home`/`_build_home_payload` 拆分是内部重构，
+  对外签名与缓存 schema 未变，回滚后恢复「无缓存时同步冷算」。
+- 遗留建议：把 `daily_action_plan.py --ai-review` 那批 `agent/chat` 调用挪出 web
+  进程（独立进程或限制并发），否则夜间时段 web 服务会被自己的任务拖慢；
+  `main.py --webui-only` 退出也应更快（现在跑任务时要 1 分钟才释放端口）。

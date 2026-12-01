@@ -238,6 +238,8 @@ export const WorkbenchPage: React.FC = () => {
   // ④ 涨停 / ③ 炸板两张表支持点表头排序；默认沿用后端口径（主动性 / 炸板次数）
   const [limitUpSort, setLimitUpSort] = useState<SortState>({ key: 'initiative', dir: 'desc' });
   const [brokenSort, setBrokenSort] = useState<SortState>({ key: 'break_count', dir: 'desc' });
+  // 页面只读缓存：新日期还没生成时后端返回 pending，这里每 3 秒自动问一次（上限 20 次）
+  const [pendingTries, setPendingTries] = useState(0);
 
   const load = useCallback(async (force = false) => {
     setLoading(true);
@@ -287,12 +289,53 @@ export const WorkbenchPage: React.FC = () => {
     void load();
   }, [load]);
 
+  // 复盘产物还在生成时不要干等：每 3 秒重试一次，最多 20 次（约 1 分钟）
+  useEffect(() => {
+    if (!data?.pending) {
+      setPendingTries(0);
+      return;
+    }
+    if (pendingTries >= 20) return;
+    const timer = globalThis.setTimeout(() => {
+      setPendingTries((count) => count + 1);
+      void load();
+    }, 3000);
+    return () => globalThis.clearTimeout(timer);
+  }, [data?.pending, pendingTries, load]);
+
   const review = data?.sections.market_review ?? null;
   const brief = data?.sections.broken_followup_brief ?? null;
   const recentBreaks = data?.sections.recent_breaks ?? null;
   // ④ 涨停榜里标出「近 N 日炸过板」：炸板→再涨停是炸板跟踪最常被问的链路
   const recentBreakMap = new Map((recentBreaks?.rows ?? []).map((item) => [item.code, item]));
   const contextDate = date || data?.review_as_of || data?.as_of || '';
+
+  // 页面只读缓存：复盘还没生成好时只显示进度，不在请求里冷算（冷算 15s 会超时）
+  if (data?.pending) {
+    return (
+      <AppPage>
+        <PageHeader
+          title="每日复盘"
+          description={`${contextDate || '今天'} 的复盘还在生成；页面只读缓存，生成好会自动刷新`}
+        />
+        <div className="rounded-md border border-border/60 bg-card p-6 text-sm">
+          <p className="font-medium">正在生成 {contextDate || '今天'} 的复盘…</p>
+          <p className="mt-1 text-xs text-muted-foreground">
+            {data.stale_reason ?? '约 20 秒，页面会自动刷新'}
+          </p>
+          {pendingTries >= 20 ? (
+            <button
+              type="button"
+              className="mt-3 text-xs text-primary underline-offset-2 hover:underline"
+              onClick={() => void load()}
+            >
+              还没好？点这里重新检查
+            </button>
+          ) : null}
+        </div>
+      </AppPage>
+    );
+  }
 
   return (
     <AppPage>
@@ -861,6 +904,11 @@ export const WorkbenchPage: React.FC = () => {
                   ) : null}
                   {hot.grab_failed_note ? (
                     <p className="mb-2 text-xs text-amber-600">{hot.grab_failed_note}</p>
+                  ) : null}
+                  {(hot.warnings ?? []).length > 0 ? (
+                    <p className="mb-2 text-xs text-muted-foreground">
+                      {(hot.warnings ?? []).slice(0, 2).join('；')}
+                    </p>
                   ) : null}
                   {hot.stale ? (
                     <p className="mb-2 text-xs text-muted-foreground">

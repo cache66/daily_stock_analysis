@@ -117,6 +117,12 @@ run_step strong_watch scripts/build_strong_watch.py --as-of "$board_date" || tru
 run_step break_windows scripts/fill_break_windows.py --date "$board_date" || true
 # 当日快讯（东财/同花顺/新浪）：单源失败不阻断首页
 run_step news scripts/fetch_market_news.py --date "$board_date" || true
+# 首屏预热：复盘/热榜/聚焦池/强势票/快讯都已就绪，先建一版首页缓存，让晚上打开
+# 页面直接命中（页面只读缓存，缓存没有就只显示"生成中"）。后面那些慢步骤
+# （龙虎榜明细、账本、周总结、炸板跟踪、补炸板时段）跑完会在文件末尾再建一次。
+# 这里不写回执，避免污染 steps 校验。
+echo "[workbench_postprocess] step=home_early 首屏预热"
+"$python_bin" scripts/build_workbench_home.py --date "$board_date" || true
 # 数据源体检（只记录可用性/降级，不阻断链路）
 run_step source_health scripts/probe_akshare_health.py --date "$board_date" || true
 # 外部关注度（千股千评）：默认关闭；开启后抓当天快照供 ⑨ 卡片只读展示

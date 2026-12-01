@@ -1342,3 +1342,148 @@
 - 遗留建议：把 `daily_action_plan.py --ai-review` 那批 `agent/chat` 调用挪出 web
   进程（独立进程或限制并发），否则夜间时段 web 服务会被自己的任务拖慢；
   `main.py --webui-only` 退出也应更快（现在跑任务时要 1 分钟才释放端口）。
+
+## 2026-12-01 ③ 炸板表补流通市值/换手 + 全面剔除北交所
+
+- 需求（用户原话）：
+  1. 「③ 今天炸板的 38 只」里加流通市值（按当天价格，如 200 亿）或成交量占流通股
+     的百分比；
+  2. 「所有股票显示里面，不统计，不需要显示北交股票」。
+- 改了什么：
+  1. 前端 `WorkbenchPage` ③ 表加两列：**流通市值**（复用 `amountText`，`53.51亿`）
+     与 **换手**（`pctRaw`，`13.1%`），都可点表头排序（`float_mv` / `turnover`）。
+     字段本来就在 `market_review.broken[]` 里，只是之前没展示。
+  2. 北交所剔除分两层，避免「标题家数」和「表里行数」对不上：
+     - `src/services/market_review_service.py`：新增 `_is_bse` / `_drop_bse`，在
+       **建池之后、统计之前**剔除 4/8/920，所以涨停/炸板/跌停家数、封板率、
+       连板梯队、行业分布、板块统计一起变；口径说明加一条「已剔除北交所」。
+     - `api/v1/endpoints/workbench.py`：新增 `_is_bse_code` / `_drop_bse_stocks`
+       （递归），在首页载荷落盘前统一过滤热榜/聚焦池/强势票/策略精选/触发扫描/
+       炸板交叉等由各自产物文件来的行。
+  3. `scripts/build_workbench_home.py`：改为直接调同步的 `_build_home_payload`。
+     `_build_home` 现在「只读缓存」，`refresh=True` 只会排后台线程并返回 pending，
+     脚本进程退出会把线程带走、缓存根本没写。
+- 验证：
+  - 重建首页缓存后全量扫描：残留北交所 **0** 处；③ 38→**37 行**、④ 40→**39 行**、
+    热榜飙升榜 15→**11 只**（原本 4 只北交所）。
+  - 浏览器复核 ③ 表头：`代码 / 名称 / 首封 / 炸板时间 / 炸板时资金 / 占全天 /
+    炸板次数 / 现价/涨停价 / 涨幅 / 成交额 / 流通市值 / 换手 / 行业`；首行
+    三未信安(688489) 显示 `53.51亿` / `13.1%`。
+  - `py_compile` + `flake8` 干净；`tsc -b` 0 错、`npm run build` 通过；
+    `pytest tests/test_workbench_regressions.py` → 36 passed。
+- 未验证 / 已知差异：今天 `data/cache/market_review/review_20261201.json` 是**改这条
+  规则之前**生成的，所以 ① 汇总里的 `涨停 65 / 炸板 38` 仍把那只北交所算在内，
+  而 ③ 表已过滤成 37 行。东财涨停池（push2ex）当前被代理拦着，重建会降级成
+  「日线近似」（实测 75/65、无封单、最高连板变 1），比旧缓存更差，所以没有强行
+  重建。等网络恢复后跑一次
+  `./.venv-linux/bin/python scripts/build_market_review.py --date 2026-12-01 --refresh`
+  家数与行数就一致了；次日起每天都是新口径。
+- 风险：`_drop_bse_stocks` 是递归过滤，任何带 `code` 字段的字典项都会被检查；
+  目前只有个股行带 `code`（指数代码 000300 不会被误判）。
+- 回滚：`git revert` 本次提交；两处过滤是纯读侧，回退后北交所重新出现在列表里，
+  不会破坏数据。
+
+## 2026-12-01 热榜补「做什么 + 内外销结构」
+
+- 需求（用户原话）：「这里面有股票，我希望知道这些订单是国内还是国外多一点，比如
+  有些公司就是国外的，比如新易盛」「比如今天的超声电子，这个公司干啥的，服务什么
+  地方」。
+- 数据源（实测可用，都是半年度/年度披露）：
+  - `ak.stock_zyjs_ths(symbol="000823")` → 主营业务一句话 + 产品类型；
+  - `ak.stock_zygc_em(symbol="SZ000823")` → 主营构成，含「按地区分类」的
+    `境内收入 / 境外收入` 收入占比（取最新报告期）。
+  - 2026-06-30 口径实测：新易盛 境外 98%、光迅科技 34%、超声电子 40%、
+    九阳股份 9%——正好印证用户说的「有些公司就是国外的」。
+- 改了什么：
+  1. 新增 `src/services/stock_business_service.py`：
+     - `load_business(code)`：读 `data/cache/business/<code>.json`（TTL 30 天，失败
+       降级日 1 天），过期才联网；两路数据分别 try/except，任一路挂了仍返回另一半，
+       两路全挂则 `status=limited` + 原因，绝不抛异常。
+     - `region_mix(rows)`：只认「按地区分类」且最新报告期，把
+       `境内/国内/中国大陆` 与 `境外/国外/海外/其他国家和地区` 归成两组，算出
+       境内/境外占比。
+     - `cached_business(code)`：只读缓存，绝不联网（热榜每小时刷新时用）。
+  2. `hot_board_service.build_hot_board(..., fetch_business=True)`：每只票挂
+     `business{main_business, products, domestic_ratio, overseas_ratio,
+     report_date, status}`，同一次构建内按 code 去重只抓一次；
+     `scripts/build_hot_board.py` 加 `--no-business`（离线/调试）。
+  3. 前端热榜改成「股票 + 明细列表」两段式（用户口径：「股票id和名称一行对应，
+     显示数据搞成 list」）：`代码/名称` 两列合并成一列，名称与代码同一行、徽章缩到第二行；
+     右侧「明细」是一串垂直线项——概念 / 盘面 / 业务 / 内外销 / 为什么热，不再堆成一坨。
+     `regionText()` 把境外/境内换成保留一位小数，并把未披露的余额单列「其他」，
+     避免出现「境外 9% + 境内 90%」看似不对账的观感。
+- 验证：
+  - 重建热榜：`picked=15 up=100 failures=[]`，30 行里 **30 行**都拿到业务画像
+    （26 行去北交所后仍全部命中）；首页缓存同步后仍是 26/26。
+  - 浏览器复核：热榜行显示「做：小家电系列产品的研发、生产和销售。」「境外 9%」
+    「做：以服务AI智能算力需求为代表的新基建业务…」「境外 47%」等。
+  - `pytest tests/test_stock_business_service.py tests/test_hot_board_fetch_retry.py
+    tests/test_hot_board_empty_snapshot.py -q` → **22 passed**（新增 7 条：最新报告期
+    优先、境外别名识别、无地区行返回 None、缓存命中不联网、过期刷新、双路失败降级、
+    坏缓存不抛）；`py_compile` + `flake8` 干净；`tsc -b` 0 错、`npm run build` 通过。
+- 未验证：首次构建要为每只票打两个接口（实测单只 0.7–1.3s，26 只约 30s），只发生在
+  缓存缺失时；北交所票已从热榜过滤，故未验证 BJ 前缀的 `stock_zygc_em` 入参。
+- 风险：主营构成是半年报口径，季报不更新（页面 hover 里有报告期，不会假装实时）；
+  `--no-business` 时只有已缓存的票会带业务行。
+- 回滚：`git revert` 本次提交 + 删 `data/cache/business/`；热榜会退回只有「为什么热」
+  一行的样子，不影响其他分区。
+
+## 2026-12-01 炸板后跟踪改为默认全部列出
+
+- 需求（用户原话）：「炸板后跟踪，现在每次显示8个股票，显示全部吧」。
+- 改了什么：
+  1. `src/services/broken_followup_service.py`：`DEFAULT_PER_DAY` 8 → **0**，
+     0 表示不截断：
+     - 打分前的成交额预筛 `[: max(per_day*2, 16)]` 在 `per_day<=0` 时跳过（否则
+       只会拿 16 只去打分）；
+     - 按分数截断的 `keep` 逻辑在 `per_day<=0` 时保留全部（排序不变，重点观察仍
+       在最前）。
+  2. `api/v1/endpoints/workbench.py`：`per_day` 查询参数放开为 `ge=0, le=200`
+     （原来 `ge=3, le=30`），0 即全部。
+  3. 前端 `BrokenFollowupPage` 摘要行：`per_day>0` 仍写「每日按模型分数取前 N 只」，
+     `per_day=0` 写「全部列出，按模型分数排序」。
+- 验证：
+  - 重建 `followup_20261201_10d_0.json`：`status=ok`，
+    事件 **79 → 290 个**、观察中 243、已触发 186、已到期 9、待观察 38、
+    大单承接 63 / 出货 13。
+  - 接口复核：`/api/v1/workbench/broken-followup?date=2026-12-01&days=10` →
+    `per_day=0`，10 个分组，前三天分别为 38 / 34 / 40 行（原来每天 8 行）。
+  - 浏览器复核：页面共 **301 行**表格行，摘要行显示「炸板事件 290 个
+    （全部列出，按模型分数排序）」。
+  - `py_compile` + `flake8` 干净；`tsc -b` 0 错、`npm run build` 通过。
+- 未验证：行数变多后深色模式下长表格的滚动体验没逐屏看；`days` 上限仍是 20，
+  若同时要「20 天 × 全部」页面会有上千行（目前只在 10 天口径下验证）。
+- 风险：每只票的历史 K 线/资金判断都要打分，事件数从 79 涨到 290 后构建耗时增加
+  （本次实测仍在 1 分钟内）；缓存文件名含 `per_day`，`..._10d_8.json` 旧文件不会
+  干扰新口径。
+- 回滚：把 `DEFAULT_PER_DAY` 改回 8（或请求带 `?per_day=8`）；旧缓存文件还在，
+  可直接命中。
+
+## 2026-12-01 夜间 AI 复盘从 web 进程搬到脚本进程
+
+- 现象（本会话早前定位）：`daily_action_plan.py --update-profile --ai-review` 逐只票
+  打本机 `POST /api/v1/agent/chat`，80 只票一轮就是 80+ 次请求（当天日志里数到 319
+  次），全部落在 web 服务进程里，每个请求还要跑 ReAct 循环 + 多数据源取数，把页面
+  请求的线程池和 CPU 一起挤占，复盘页因此被拖到 30 秒超时。
+- 改了什么：
+  1. 新增 `src/agent/local_chat.py`：`run_local_chat(message, skills=..., session_id=...)`
+     把端点里那套「`build_agent_chat_executor(config, skills)` + 组 context
+     （`skills` / `report_language`）+ `executor.chat(...)`」抽成普通函数，
+     返回 `{ok, content, session_id, error}`。
+  2. `scripts/daily_action_plan.py`：
+     - 抽出 `_review_message(code, name)`（HTTP 与进程内共用同一段提问）；
+     - 新增 `ask_agent_inprocess(code, name, skill)`，失败同样返回
+       `{ok: False, reason}`，不改上层聚合逻辑；
+     - 默认走进程内，新增 `--ai-http` 切回旧的 HTTP 方式；进度行会打
+       「并发 4，进程内」/「…，HTTP」。
+- 验证：
+  - `run_local_chat("用一句话说明你现在能看到哪些工具…")` → `ok=True`，17.1s，
+    正常列出可用工具；
+  - `ask_agent_inprocess("000823", "超声电子", "bull_trend")` → `ok=True`，56.2s，
+    输出含「价值 / 风险 / 建议动作」三点（并如实写明筹码分布与新闻获取失败）；
+  - `py_compile` + `flake8` 干净。
+- 未验证：没跑完整的 80 只一轮（耗时 20 分钟级），只验证了单只链路；
+  web 服务侧「夜间不再被打爆」还需要明晚 19:30 观察实测。
+- 风险：进程内模式会在脚本进程里加载 agent/数据源（内存与连接池独立于 web），
+  单只 56 秒 × 80 只 / 4 并发 ≈ 20 分钟，总时长与之前接近，只是不再影响页面。
+- 回滚：`--ai-http` 即恢复旧行为，或 `git revert` 本次提交。

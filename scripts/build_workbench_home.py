@@ -28,9 +28,11 @@ def main() -> int:
     parser.add_argument("--print", dest="do_print", action="store_true", help="打印摘要")
     args = parser.parse_args()
 
-    from api.v1.endpoints.workbench import _build_home
+    # 这里必须走同步的 _build_home_payload：_build_home 现在「只读缓存」，
+    # 没缓存时只排后台线程并回 pending，脚本进程退出会把线程一起带走。
+    from api.v1.endpoints.workbench import _build_home_payload
 
-    payload = _build_home(args.date, refresh=True)
+    payload = _build_home_payload(args.date)
     summary = {
         "as_of": payload.get("as_of"),
         "review_as_of": payload.get("review_as_of"),

@@ -27,6 +27,26 @@ from src.services.amount_baseline import average_amount
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CACHE_DIR = PROJECT_ROOT / "data" / "cache" / "market_review"
 
+
+def _is_bse(code: Any) -> bool:
+    """北交所（4/8/920 开头）。
+
+    用户口径（2026-12-01）：「所有股票显示里面，不统计，不需要显示北交股票」。
+    所以直接在**建池时**剔除：涨停/炸板/跌停家数、封板率、连板梯队、板块分布
+    全部跟着变，而不是只在前端藏行（否则卡片标题的 65 家会和表里的 39 行对不上）。
+    """
+    text = str(code or "").strip().upper()
+    if "." in text:
+        text = text.split(".", 1)[0]
+    if len(text) > 6 and text[:2] in ("SZ", "SH", "BJ"):
+        text = text[2:]
+    text = text.zfill(6)
+    return text.startswith(("4", "8")) or text.startswith("920")
+
+
+def _drop_bse(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return [row for row in rows if not _is_bse(row.get("code"))]
+
 # 主动性打分：只描述「当天封得早不早、量放没放、换手够不够」，不是买卖结论
 AMOUNT_RATIO_WINDOW = 5  # 量比基准：事件日之前 5 个交易日均额
 AMOUNT_RATIO_FULL_SCORE = 3.0  # 5 日均额 3 倍记满分
@@ -749,9 +769,9 @@ def build_market_review(as_of: str, *, refresh: bool = False) -> Dict[str, Any]:
         status = "limited"
         limitations = [str(approx.get("reason") or exc)]
 
-    limit_up = pools["limit_up"]
-    broken = pools["broken"]
-    limit_down = pools["limit_down"]
+    limit_up = _drop_bse(pools["limit_up"])
+    broken = _drop_bse(pools["broken"])
+    limit_down = _drop_bse(pools["limit_down"])
     quotes_payload = _board_quotes(as_of)
     if not isinstance(quotes_payload, dict):
         quotes_payload = {"source": None, "quotes": {}, "reason": "板块行情返回为空"}
@@ -798,6 +818,7 @@ def build_market_review(as_of: str, *, refresh: bool = False) -> Dict[str, Any]:
         "sectors": sector_rows,
         "limitations": limitations
         + [
+            "已剔除北交所（4/8/920 开头）：家数、封板率、连板梯队、板块分布都不含它",
             "封板率 = 涨停 ÷ (涨停 + 炸板)，不区分首板/连板",
             "板块涨停分布用涨停池「所属行业」，与本地行业分类可能不同",
             "涨停榜按主动性（封板时间/5 日量比/成交额占流通市值/是否首板）排序，只描述当天盘面强度，不是买入信号",

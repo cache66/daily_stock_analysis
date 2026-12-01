@@ -465,11 +465,40 @@ def build_hot_board(
     top: int = DEFAULT_TOP,
     keyword_top: int = KEYWORD_TOP,
     fetch_keywords: bool = True,
+    fetch_business: bool = True,
 ) -> Dict[str, Any]:
-    """合并人气榜 + 飙升榜，补热度关键词，给出「重复上榜 / 排名跃迁」交叉信号。
+    """合并人气榜 + 飙升榜，补热度关键词与「做什么 / 内外销」，给出交叉信号。
 
     纯数据层：不调 LLM。AI 归纳由 ``enrich_with_ai`` 单独完成，便于测试与降级。
     """
+    business_cache: Dict[str, Dict[str, Any]] = {}
+
+    def business_of(code: str) -> Dict[str, Any]:
+        """个股业务画像：先读缓存，首次才联网（半年度披露，缓存 30 天）。"""
+        if code in business_cache:
+            return business_cache[code]
+        from src.services.stock_business_service import cached_business, load_business
+
+        payload = cached_business(code)
+        if not payload and fetch_business:
+            try:
+                payload = load_business(code)
+            except Exception as exc:  # noqa: BLE001 - 业务画像失败不影响热榜
+                logger.warning("[热榜] %s 业务画像失败: %s", code, exc)
+                payload = {}
+        brief = {
+            key: payload.get(key)
+            for key in (
+                "main_business",
+                "products",
+                "domestic_ratio",
+                "overseas_ratio",
+                "report_date",
+                "status",
+            )
+        } if payload else {}
+        business_cache[code] = brief
+        return brief
     failures: List[str] = []
     warnings: List[str] = []
     rank_rows: List[Dict[str, Any]] = []
@@ -514,6 +543,7 @@ def build_hot_board(
                 **row,
                 "board": "rank",
                 "keywords": load_hot_keywords(row["code"], top=keyword_top) if fetch_keywords else [],
+                "business": business_of(row["code"]),
             }
         )
     # 飙升榜：单独一组，直接用原始飙升榜按“排名提升”排序。
@@ -530,6 +560,7 @@ def build_hot_board(
                 "both": bool(base),
                 "board": "up",
                 "keywords": load_hot_keywords(row["code"], top=keyword_top) if fetch_keywords else [],
+                "business": business_of(row["code"]),
             }
         )
 

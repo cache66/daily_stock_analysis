@@ -182,6 +182,15 @@ export type WorkbenchHotBoardRow = {
   /** 逐只「为什么热」：涨停/涨幅 + 概念标签 + 消息 + 近 5 日涨幅（AI 或证据原文） */
   why?: string | null;
   why_src?: 'ai' | 'evidence' | null;
+  /** 做什么 + 内外销结构：境外占比直接取半年报/年报「按地区分类」的境外收入占比 */
+  business?: {
+    main_business?: string;
+    products?: string[];
+    domestic_ratio?: number | null;
+    overseas_ratio?: number | null;
+    report_date?: string | null;
+    status?: string;
+  };
   evidence?: {
     limit_up?: string;
     broken?: string;

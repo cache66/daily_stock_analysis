@@ -76,6 +76,11 @@ def main(argv=None) -> int:
     parser.add_argument("--top", type=int, default=DEFAULT_TOP, help="人气榜取前 N（默认 15）")
     parser.add_argument("--keyword-top", type=int, default=KEYWORD_TOP, help="每只票取几个热度关键词")
     parser.add_argument("--no-keywords", action="store_true", help="不抓热度关键词（离线/调试）")
+    parser.add_argument(
+        "--no-business",
+        action="store_true",
+        help="不抓个股业务画像（做什么 / 内外销；离线/调试用，已缓存的仍会带上）",
+    )
     parser.add_argument("--no-ai", action="store_true", help="不调 LLM 归纳（只出数据快照）")
     parser.add_argument(
         "--if-older-than",
@@ -136,6 +141,7 @@ def main(argv=None) -> int:
         top=max(1, args.top),
         keyword_top=max(1, args.keyword_top),
         fetch_keywords=not args.no_keywords,
+        fetch_business=not args.no_business,
     )
     if not args.no_ai and payload.get("rows"):
         payload = attach_summary(payload, _summarize(payload))

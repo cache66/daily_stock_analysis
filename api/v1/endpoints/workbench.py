@@ -79,6 +79,35 @@ def _home_disk_path(review_date: str) -> Path:
     return HOME_CACHE_DIR / f"home_{review_date.replace('-', '')}.json"
 
 
+def _is_bse_code(value: Any) -> bool:
+    """北交所（4/8/920 开头）。用户口径：复盘页不显示、也不统计北交所。"""
+    text = str(value or "").strip().upper()
+    if "." in text:
+        text = text.split(".", 1)[0]
+    if len(text) > 6 and text[:2] in ("SZ", "SH", "BJ"):
+        text = text[2:]
+    text = text.zfill(6)
+    return text.startswith(("4", "8")) or text.startswith("920")
+
+
+def _drop_bse_stocks(value: Any) -> Any:
+    """递归剔除载荷里的北交所个股（列表元素带 code 就直接丢）。
+
+    热的/强势票/聚焦池/策略精选/触发扫描这些分区的行都由各自的产物文件来，
+    在这里统一过一遍，比逐个脚本改源头简单且不容易漏。
+    """
+    if isinstance(value, dict):
+        return {key: _drop_bse_stocks(item) for key, item in value.items()}
+    if isinstance(value, list):
+        kept = []
+        for item in value:
+            if isinstance(item, dict) and item.get("code") and _is_bse_code(item["code"]):
+                continue
+            kept.append(_drop_bse_stocks(item))
+        return kept
+    return value
+
+
 def _home_cache_get(key: str, review_date: str, max_age: int) -> Optional[Dict[str, Any]]:
     memo = _HOME_MEMO.get(key)
     if memo and time.monotonic() - memo[1] <= HOME_MEMO_TTL:
@@ -1068,6 +1097,9 @@ def _build_home_payload(date_str: Optional[str] = None) -> Dict[str, Any]:
         "intersections": index.get("intersections") or [],
         "limitations": (index.get("limitations") or []) + staleness,
     }
+    # 统一口径：复盘页不显示北交所（涨停/炸板的家数已由 market_review_service 在建池时
+    # 剔除，这里负责热榜/聚焦池/强势票/策略精选等由各自产物文件来的行）。
+    payload["sections"] = _drop_bse_stocks(payload["sections"])
     _home_cache_put(key, review_date, payload)
     return {**payload, "cached": False, "cache_ttl_seconds": 0}
 
@@ -2385,7 +2417,7 @@ def workbench_review(
 def workbench_broken_followup(
     date_str: Optional[str] = Query(default=None, alias="date"),
     days: int = Query(default=BROKEN_FOLLOWUP_DEFAULT_DAYS, ge=2, le=20),
-    per_day: int = Query(default=BROKEN_FOLLOWUP_DEFAULT_PER_DAY, ge=3, le=30),
+    per_day: int = Query(default=BROKEN_FOLLOWUP_DEFAULT_PER_DAY, ge=0, le=200),
     refresh: bool = Query(default=False),
 ) -> Dict[str, Any]:
     """炸板后跟踪：按炸板日分组，看炸板当天资金分档与之后逐日走势 / 是否还值得观察。"""

@@ -74,6 +74,23 @@ function amountText(value?: number | null): string {
   return Math.abs(yi) >= 1 ? `${yi.toFixed(2)}亿` : `${(value / 1e4).toFixed(0)}万`;
 }
 
+/**
+ * 内外销结构：只报披露口径（半年报/年报「按地区分类」）。
+ * 有些公司只披露境内，剩下的没归类，这里把余额单独写成「其他」，不偷偷归到境内。
+ */
+function regionText(biz?: {
+  domestic_ratio?: number | null;
+  overseas_ratio?: number | null;
+}): string {
+  const overseas = biz?.overseas_ratio;
+  if (overseas === null || overseas === undefined) return '';
+  const domestic = biz?.domestic_ratio ?? 1 - overseas;
+  const rest = 1 - overseas - domestic;
+  const parts = [`境外 ${(overseas * 100).toFixed(1)}%`, `境内 ${(domestic * 100).toFixed(1)}%`];
+  if (rest > 0.005) parts.push(`其他 ${(rest * 100).toFixed(1)}%`);
+  return parts.join(' / ');
+}
+
 // observe 产物里的收益已是百分数（11.61 表示 11.61%），不要再乘 100
 function pctRaw(value?: number | null, digits = 2): string {
   if (value === null || value === undefined) return '—';
@@ -556,6 +573,7 @@ export const WorkbenchPage: React.FC = () => {
                 <p className="text-xs text-muted-foreground">
                   炸板 = 封上又打开：首封越早、炸得越晚越强。「炸板时资金」= 首封后跌破涨停价那 5 分钟的成交额，
                   占全天比例越高说明炸板那一波换手越凶。窗口按当日分笔 / 历史 5 分钟线计算，没取到的显示「—」。
+                  已剔除北交所（4/8/920）。
                 </p>
                 <div className="mt-2 max-h-[480px] overflow-y-auto">
                   <table className="w-full text-left text-xs">
@@ -616,6 +634,20 @@ export const WorkbenchPage: React.FC = () => {
                           state={brokenSort}
                           onChange={setBrokenSort}
                         />
+                        <SortHeader
+                          label="流通市值"
+                          sortKey="float_mv"
+                          state={brokenSort}
+                          onChange={setBrokenSort}
+                          title="按当日价格算的流通市值（亿元）；小盘票炸板后回封成本低，大跌子里炸板多半是出货"
+                        />
+                        <SortHeader
+                          label="换手"
+                          sortKey="turnover"
+                          state={brokenSort}
+                          onChange={setBrokenSort}
+                          title="当日成交量 ÷ 流通股数；炸板 + 高换手 = 当天筹码大量换手"
+                        />
                         <th>行业</th>
                       </tr>
                     </thead>
@@ -639,6 +671,10 @@ export const WorkbenchPage: React.FC = () => {
                             return row.change_pct ?? null;
                           case 'amount':
                             return row.amount ?? null;
+                          case 'float_mv':
+                            return row.float_mv ?? null;
+                          case 'turnover':
+                            return row.turnover ?? null;
                           default:
                             return row.break_count ?? null;
                         }
@@ -675,6 +711,8 @@ export const WorkbenchPage: React.FC = () => {
                               {row.change_pct == null ? '—' : `${row.change_pct.toFixed(2)}%`}
                             </td>
                             <td>{amountText(row.amount)}</td>
+                            <td>{amountText(row.float_mv)}</td>
+                            <td className="text-muted-foreground">{pctRaw(row.turnover, 1)}</td>
                             <td className="text-muted-foreground">{row.industry ?? '—'}</td>
                           </tr>
                         );
@@ -999,84 +1037,122 @@ export const WorkbenchPage: React.FC = () => {
                               : '这一组今天为空'}
                           </p>
                         ) : (
-                          <div className="max-h-[340px] overflow-y-auto">
+                          <div className="max-h-[380px] overflow-y-auto">
                             <table className="w-full text-left text-xs">
                               <thead className="text-muted-foreground">
                                 <tr>
                                   <th className="py-0.5">#</th>
-                                  <th>代码</th>
-                                  <th>名称</th>
+                                  <th>股票</th>
                                   <th>涨幅</th>
                                   {group.isUp ? <th title="较昨日排名提升位数">跃迁</th> : null}
-                                  <th>热度关键词（东财标签 + 热度值）</th>
+                                  <th>明细（概念 / 盘面 / 业务 / 内外销 / 为什么热）</th>
                                 </tr>
                               </thead>
                               <tbody>
                                 {group.rows.map((row) => (
-                                  <tr key={`${group.title}-${row.code}`} className="border-t border-border/50">
-                                    <td className="py-0.5 text-muted-foreground">
+                                  <tr key={`${group.title}-${row.code}`} className="border-t border-border/50 align-top">
+                                    <td className="py-1 text-muted-foreground">
                                       {group.isUp ? row.up_rank ?? '—' : row.rank ?? '—'}
                                     </td>
-                                    <td>
-                                      <Link
-                                        className="text-primary hover:underline"
-                                        to={`/workbench/stock/${row.code}?as_of=${data.as_of}&date=${contextDate}`}
-                                      >
-                                        {row.code}
-                                      </Link>
-                                    </td>
-                                    <td>
-                                      <span className="inline-flex flex-wrap items-center gap-1">
-                                        <span>{row.name}</span>
-                                        {row.both ? <Badge variant="warning">两榜都在</Badge> : null}
-                                        {focusCodes.has(row.code) ? <Badge variant="info">⑥ 聚焦</Badge> : null}
-                                        {strongCodes.has(row.code) ? <Badge variant="success">⑧ 强势</Badge> : null}
-                                        {leaderCodes.has(row.code) ? <Badge variant="default">⑧ 领涨</Badge> : null}
-                                      </span>
-                                      {factLine(row) ? (
-                                        <div className="mt-0.5 text-[11px] text-muted-foreground">{factLine(row)}</div>
-                                      ) : null}
-                                      {row.why ? (
-                                        <div
-                                          className="mt-0.5 text-[11px] leading-snug text-muted-foreground"
-                                          title={[
-                                            row.evidence?.limit_up,
-                                            row.evidence?.broken,
-                                            row.evidence?.initiative != null
-                                              ? `封板主动性 ${row.evidence.initiative}`
-                                              : null,
-                                            row.evidence?.float_mv_yi != null
-                                              ? `流通市值 ${row.evidence.float_mv_yi} 亿`
-                                              : null,
-                                            row.evidence?.ret5 != null
-                                              ? `近5日 ${row.evidence.ret5}%`
-                                              : null,
-                                            row.evidence?.lhb_net_wan != null
-                                              ? `龙虎榜净买 ${row.evidence.lhb_net_wan} 万`
-                                              : null,
-                                            ...(row.evidence?.news ?? []),
-                                          ]
-                                            .filter(Boolean)
-                                            .join('\n')}
+                                    <td className="py-1 whitespace-nowrap">
+                                      <div className="flex flex-wrap items-baseline gap-x-1">
+                                        <Link
+                                          className="font-medium text-primary hover:underline"
+                                          to={`/workbench/stock/${row.code}?as_of=${data.as_of}&date=${contextDate}`}
                                         >
-                                          {row.why}
+                                          {row.name}
+                                        </Link>
+                                        <span className="text-[11px] text-muted-foreground">{row.code}</span>
+                                      </div>
+                                      {row.both || focusCodes.has(row.code) || strongCodes.has(row.code) || leaderCodes.has(row.code) ? (
+                                        <div className="mt-0.5 flex flex-wrap gap-1">
+                                          {row.both ? <Badge variant="warning">两榜都在</Badge> : null}
+                                          {focusCodes.has(row.code) ? <Badge variant="info">⑥ 聚焦</Badge> : null}
+                                          {strongCodes.has(row.code) ? <Badge variant="success">⑧ 强势</Badge> : null}
+                                          {leaderCodes.has(row.code) ? <Badge variant="default">⑧ 领涨</Badge> : null}
                                         </div>
                                       ) : null}
                                     </td>
-                                    <td className={(row.change_pct ?? 0) >= 0 ? 'text-rose-600' : 'text-emerald-600'}>
+                                    <td className={(row.change_pct ?? 0) >= 0 ? 'py-1 text-rose-600' : 'py-1 text-emerald-600'}>
                                       {row.change_pct == null ? '—' : `${row.change_pct.toFixed(2)}%`}
                                     </td>
                                     {group.isUp ? (
-                                      <td className="text-amber-600">
+                                      <td className="py-1 text-amber-600">
                                         {row.rank_jump == null ? '—' : `+${row.rank_jump}`}
                                       </td>
                                     ) : null}
-                                    <td className="text-muted-foreground">
-                                      {(row.keywords ?? []).length === 0
-                                        ? '—（东财未给标签）'
-                                        : (row.keywords ?? [])
-                                            .map((k) => `${k.concept}(${k.heat})`)
-                                            .join('、')}
+                                    <td className="py-1">
+                                      <ul className="space-y-0.5 text-[11px] leading-snug text-muted-foreground">
+                                        {(row.keywords ?? []).length > 0 ? (
+                                          <li>
+                                            <span className="text-muted-foreground/70">概念</span>{' '}
+                                            {(row.keywords ?? []).map((k) => `${k.concept} ${k.heat}`).join(' · ')}
+                                          </li>
+                                        ) : null}
+                                        {factLine(row) ? (
+                                          <li>
+                                            <span className="text-muted-foreground/70">盘面</span> {factLine(row)}
+                                          </li>
+                                        ) : null}
+                                        {row.business?.main_business ? (
+                                          <li title={[
+                                            (row.business.products ?? []).length > 0
+                                              ? `产品：${(row.business.products ?? []).join('、')}`
+                                              : null,
+                                            row.business.report_date
+                                              ? `口径：${row.business.report_date} 主营构成`
+                                              : null,
+                                          ]
+                                            .filter(Boolean)
+                                            .join('\n')}
+                                          >
+                                            <span className="text-muted-foreground/70">业务</span>{' '}
+                                            {row.business.main_business}
+                                          </li>
+                                        ) : null}
+                                        {row.business?.overseas_ratio != null ? (
+                                          <li>
+                                            <span className="text-muted-foreground/70">内外销</span>{' '}
+                                            <span
+                                              className={
+                                                (row.business.overseas_ratio ?? 0) >= 0.5
+                                                  ? 'font-medium text-amber-600'
+                                                  : 'font-medium text-foreground'
+                                              }
+                                            >
+                                              {regionText(row.business)}
+                                            </span>
+                                            {row.business.report_date ? (
+                                              <span className="ml-1 text-muted-foreground/70">
+                                                （{row.business.report_date}）
+                                              </span>
+                                            ) : null}
+                                          </li>
+                                        ) : null}
+                                        {row.why ? (
+                                          <li
+                                            title={[
+                                              row.evidence?.limit_up,
+                                              row.evidence?.broken,
+                                              row.evidence?.initiative != null
+                                                ? `封板主动性 ${row.evidence.initiative}`
+                                                : null,
+                                              row.evidence?.float_mv_yi != null
+                                                ? `流通市值 ${row.evidence.float_mv_yi} 亿`
+                                                : null,
+                                              row.evidence?.ret5 != null ? `近5日 ${row.evidence.ret5}%` : null,
+                                              row.evidence?.lhb_net_wan != null
+                                                ? `龙虎榜净买 ${row.evidence.lhb_net_wan} 万`
+                                                : null,
+                                              ...(row.evidence?.news ?? []),
+                                            ]
+                                              .filter(Boolean)
+                                              .join('\n')}
+                                          >
+                                            <span className="text-muted-foreground/70">为什么热</span> {row.why}
+                                          </li>
+                                        ) : null}
+                                      </ul>
                                     </td>
                                   </tr>
                                 ))}

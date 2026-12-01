@@ -136,7 +136,7 @@ def test_build_hot_board_keeps_rows_with_warning_when_quote_fails(monkeypatch):
     monkeypatch.setattr(hot, "_local_changes", lambda date, codes: {})
     monkeypatch.setattr(hot, "load_hot_keywords", lambda code, top=2: [])
 
-    payload = hot.build_hot_board("2026-12-01", top=5, fetch_keywords=False)
+    payload = hot.build_hot_board("2026-12-01", top=5, fetch_keywords=False, fetch_business=False)
 
     assert payload["status"] == "ok"
     assert payload["failures"] == []
@@ -151,7 +151,7 @@ def test_build_hot_board_reports_failure_when_rank_endpoint_dies(monkeypatch):
 
     monkeypatch.setattr(hot, "_http_request", fake_request)
 
-    payload = hot.build_hot_board("2026-12-01", top=5, fetch_keywords=False)
+    payload = hot.build_hot_board("2026-12-01", top=5, fetch_keywords=False, fetch_business=False)
 
     assert payload["status"] == "limited"
     assert len(payload["failures"]) == 2

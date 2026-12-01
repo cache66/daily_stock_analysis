@@ -383,12 +383,17 @@ def split_defensive_rows(
     return main_rows, watch_rows
 
 
-def ask_agent(url: str, code: str, name: str, skill: str, timeout: int = 200) -> dict:
-    """调用本机 Agent /api/v1/agent/chat 做二次审核。"""
-    message = (
+def _review_message(code: str, name: str) -> str:
+    """逐只审核用的固定提问（HTTP 与进程内两种模式共用）。"""
+    return (
         f"请用当前策略技能审核候选股 {code} {name}（180字内，输出三点："
         "①关注价值 ②主要风险 ③建议动作；若数据获取失败请直接说明）。"
     )
+
+
+def ask_agent(url: str, code: str, name: str, skill: str, timeout: int = 200) -> dict:
+    """调用本机 Agent /api/v1/agent/chat 做二次审核（--ai-http 时才走这条路）。"""
+    message = _review_message(code, name)
     payload = json.dumps({"message": message, "skills": [skill]}).encode("utf-8")
     req = urllib.request.Request(
         f"{url.rstrip('/')}/api/v1/agent/chat",
@@ -402,6 +407,25 @@ def ask_agent(url: str, code: str, name: str, skill: str, timeout: int = 200) ->
         if data.get("success") and data.get("content"):
             return {"ok": True, "content": data["content"].strip()}
         return {"ok": False, "reason": data.get("error") or "返回为空"}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
+
+
+def ask_agent_inprocess(code: str, name: str, skill: str) -> dict:
+    """在本进程里跑一次 Agent 审核。
+
+    用户口径（2026-12-01）：夜间这批审核原来走 HTTP 打进 web 服务，80 只票就打了
+    319 次 `POST /api/v1/agent/chat`，和页面请求抢线程池与 CPU（实测把复盘页拖到
+    30 秒超时）。现在默认在自己进程里跑，web 只服务页面；需要对比旧行为时才加
+    ``--ai-http``。
+    """
+    try:
+        from src.agent.local_chat import run_local_chat
+
+        result = run_local_chat(_review_message(code, name), skills=[skill] if skill else None)
+        if result.get("ok") and result.get("content"):
+            return {"ok": True, "content": str(result["content"]).strip()}
+        return {"ok": False, "reason": result.get("error") or "返回为空"}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
 
@@ -641,6 +665,11 @@ def main() -> int:
     ap.add_argument("--ai-inline", type=int, default=None, help="计划内联全文的审核数（默认读调参）")
     ap.add_argument("--ai-pool-days", type=int, default=None, help="近期信号回看交易日数（默认读调参）")
     ap.add_argument("--ai-url", default=None, help="本机服务地址（默认读调参）")
+    ap.add_argument(
+        "--ai-http",
+        action="store_true",
+        help="改回走 HTTP 打本机 /api/v1/agent/chat（默认在脚本进程内跑，不占 web 服务）",
+    )
     ap.add_argument("--force-regime", default="", help="跳过计算强制指定 regime（调试用）")
     args = ap.parse_args()
 
@@ -696,11 +725,15 @@ def main() -> int:
             ai_skipped = "无可用候选"
         else:
             raw_entries = len(overview_pool) + len(recent_pool)
-            print(f"[action-plan] AI 审核池 {len(pool)} 只（去重前 {raw_entries} 条，并发 {ai_workers}）...")
+            mode = "HTTP" if args.ai_http else "进程内"
+            print(f"[action-plan] AI 审核池 {len(pool)} 只（去重前 {raw_entries} 条，并发 {ai_workers}，{mode}）...")
             results_by_code: dict[str, dict] = {}
             done = 0
             with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, ai_workers)) as ex:
-                futures = {ex.submit(ask_agent, ai_url, it["code"], it["name"], ai_skill): it for it in pool}
+                if args.ai_http:
+                    futures = {ex.submit(ask_agent, ai_url, it["code"], it["name"], ai_skill): it for it in pool}
+                else:
+                    futures = {ex.submit(ask_agent_inprocess, it["code"], it["name"], ai_skill): it for it in pool}
                 for fut in concurrent.futures.as_completed(futures):
                     it = futures[fut]
                     try:

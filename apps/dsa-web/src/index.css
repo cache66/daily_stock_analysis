@@ -990,7 +990,8 @@
 }
 
 .glass-panel-lg {
-  @apply rounded-3xl border border-border/60 bg-card/70 shadow-soft-card backdrop-blur-md transition-all;
+  /* 大面板不做 backdrop blur：长页面滚动时每帧重算模糊区域，实测是主要掉帧来源。 */
+  @apply rounded-3xl border border-border/60 bg-card/90 shadow-soft-card;
 }
 
 /* ============ Utilities ============ */

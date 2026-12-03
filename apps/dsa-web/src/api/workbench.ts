@@ -168,6 +168,49 @@ export type WorkbenchFocusPool = {
   limitations?: string[];
 };
 
+export type WorkbenchCompanyBusiness = {
+  main_business?: string;
+  products?: string[];
+  top_products?: Array<{ name: string; ratio: number }>;
+  product_report_date?: string | null;
+  domestic_ratio?: number | null;
+  overseas_ratio?: number | null;
+  report_date?: string | null;
+  updated_at?: string;
+  main_updated_at?: string | null;
+  segments_updated_at?: string | null;
+  status?: string;
+  reason?: string;
+};
+
+export type WorkbenchCompanyClues = {
+  as_of: string;
+  industry?: string | null;
+  business: WorkbenchCompanyBusiness;
+  earnings: {
+    status: string;
+    source?: string;
+    reason?: string;
+    report_period?: string;
+    ann_date?: string | null;
+    available_rule?: string;
+    data?: { revenue_yoy?: number | null; profit_yoy?: number | null; ocf_ps?: number | null };
+  };
+  customer_orders: {
+    status: string;
+    reason: string;
+    items: Array<{ title: string; summary?: string; snippet?: string; channel?: string; date: string; source: string; url?: string }>;
+  };
+  recurrence: {
+    since: string;
+    until: string;
+    hot_dates: string[];
+    limit_up_dates: string[];
+    hot_snapshot_days: number;
+    limit_up_snapshot_days: number;
+  };
+};
+
 export type WorkbenchHotBoardRow = {
   code: string;
   name: string;
@@ -183,14 +226,8 @@ export type WorkbenchHotBoardRow = {
   why?: string | null;
   why_src?: 'ai' | 'evidence' | null;
   /** 做什么 + 内外销结构：境外占比直接取半年报/年报「按地区分类」的境外收入占比 */
-  business?: {
-    main_business?: string;
-    products?: string[];
-    domestic_ratio?: number | null;
-    overseas_ratio?: number | null;
-    report_date?: string | null;
-    status?: string;
-  };
+  business?: WorkbenchCompanyBusiness;
+  company_clues?: WorkbenchCompanyClues;
   evidence?: {
     limit_up?: string;
     broken?: string;
@@ -286,6 +323,7 @@ export type WorkbenchHotBoard = {  status: string;
 };
 
 export type WorkbenchReviewItem = {
+  company_clues?: WorkbenchCompanyClues;
   code: string;
   name: string;
   change_pct?: number | null;
@@ -996,6 +1034,9 @@ export type WorkbenchHome = {
       status: string;
       reason?: string;
       count?: number;
+      visible_count?: number;
+      hidden_no_launch?: number;
+      hidden_rows?: Array<{ code?: string; name?: string | null; reason?: string }>;
       tracking_count?: number;
       limitation?: string;
       /** 机构/户数等低频证据是否直接读了磁盘缓存（夜间预热） */
@@ -1015,6 +1056,19 @@ export type WorkbenchHome = {
         tracked?: boolean;
         status?: string;
         branch?: string;
+        /** 长线启动痕迹：launch / extended / none / unknown；none 不展示 */
+        launch?: {
+          state: string;
+          has_launch?: boolean;
+          data_status?: string;
+          reason?: string;
+          ret5_pct?: number | null;
+          ret10_pct?: number | null;
+          up_days10?: number;
+          max_gain10_pct?: number;
+          amt5_20?: number | null;
+          long_flat?: boolean;
+        };
         last_checked_at?: string | null;
         next_review_at?: string | null;
         disclosure?: WorkbenchLongtermDisclosure;
@@ -1157,6 +1211,11 @@ export type WorkbenchTriggerItem = {
   drop_pct?: number;
   drop_days?: number;
   peak_age_days?: number;
+  /** crash_stall：起涨段最大连板 / 5 日最大涨幅（limit_up_days 见下方通用字段） */
+  max_limit_up_streak?: number;
+  max_5d_gain_pct?: number;
+  /** stall：行业（用于剔除建筑/煤炭等低弹性行业） */
+  industry?: string;
   stall_pct?: number;
   stall_body_pct?: number | null;
   stall_amplitude_pct?: number;
@@ -1383,9 +1442,11 @@ export const workbenchApi = {
   async refreshHotBoard(
     date?: string,
     withAi = true,
-  ): Promise<{ ok: boolean; as_of: string; picked: number; up_picked: number; summary_status?: string; failures: string[] }> {
+  ): Promise<{ ok: boolean; as_of: string; picked: number; up_picked: number; summary_status?: string; failures: string[]; reason?: string }> {
+    // 抓取 + 逐只原因 + 宏观归纳串行跑，实测 30~60 秒；用全局 30s 超时会误报失败
     const { data } = await apiClient.post('/api/v1/workbench/hot-board/refresh', null, {
       params: { ...(date ? { date } : {}), with_ai: withAi },
+      timeout: 180000,
     });
     return data;
   },

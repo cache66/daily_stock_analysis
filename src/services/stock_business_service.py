@@ -31,8 +31,13 @@ CACHE_TTL_DAYS = 30
 FAILED_TTL_DAYS = 1
 MAIN_BUSINESS_MAX = 60
 
-DOMESTIC_KEYS = ("境内", "国内", "中国大陆", "内销", "华东", "华北")
-OVERSEAS_KEYS = ("境外", "国外", "海外", "外销", "出口", "其他国家和地区")
+DOMESTIC_KEYS = ("境内", "国内", "中国大陆", "内销", "华东", "华北", "区内", "区外", "省内", "省外")
+OVERSEAS_KEYS = (
+    "境外", "国外", "海外", "外销", "出口", "其他国家和地区",
+    "亚洲", "欧洲", "美洲", "非洲", "大洋洲", "东南亚", "中东", "日韩", "欧美",
+    "美国", "欧盟", "港澳台", "台湾", "香港", "澳门",
+)
+AMBIGUOUS_REGION_KEYS = ("合计", "总计", "其他", "未分类", "抵消", "内部抵销", "分部间")
 
 
 def _cache_path(code: str) -> Path:
@@ -64,7 +69,12 @@ def _match_region(name: Any) -> Optional[str]:
     for key in DOMESTIC_KEYS:
         if key in text:
             return "domestic"
-    return None
+    for key in AMBIGUOUS_REGION_KEYS:
+        if key in text:
+            return None
+    # 「按地区分类」里未标海外/合计的中文区域（如广西区外、省级销售区）
+    # 按境内计；否则这类国内分区会被整块归到「其他/未归类」。
+    return "domestic" if text else None
 
 
 def region_mix(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -105,6 +115,26 @@ def region_mix(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def _refresh_region_ratios(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """按名称重算境内/境外占比，兼容旧缓存里「广西区外/区内」被归到其他的口径。"""
+    rows = payload.get("region")
+    if not rows:
+        return payload
+    domestic = overseas = 0.0
+    for row in rows:
+        ratio = _num(row.get("ratio"))
+        if ratio is None:
+            continue
+        kind = _match_region(row.get("name"))
+        if kind == "domestic":
+            domestic += ratio
+        elif kind == "overseas":
+            overseas += ratio
+    payload["domestic_ratio"] = round(domestic, 4)
+    payload["overseas_ratio"] = round(overseas, 4)
+    return payload
+
+
 def _fetch_main_business(code: str) -> Dict[str, Any]:
     import akshare as ak
 
@@ -137,7 +167,7 @@ def _fetch_segments(code: str) -> Dict[str, Any]:
             }
         )
     mix = region_mix([row for row in rows if row["kind"] == "按地区分类"])
-    latest = mix.get("report_date") or ""
+    latest = max((row["report_date"] for row in rows if row["kind"] == "按产品分类"), default="")
     top_products = [
         {"name": row["name"], "ratio": round(row["ratio"], 4)}
         for row in rows
@@ -147,6 +177,7 @@ def _fetch_segments(code: str) -> Dict[str, Any]:
     return {
         **mix,
         "top_products": top_products[:4],
+        "product_report_date": latest or None,
     }
 
 
@@ -155,19 +186,21 @@ def load_business(code: str, *, refresh: bool = False) -> Dict[str, Any]:
     key = str(code or "").zfill(6)
     path = _cache_path(key)
     payload: Optional[Dict[str, Any]] = None
-    if path.is_file() and not refresh:
+    if path.is_file():
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             payload = None
-        if payload:
+        if not isinstance(payload, dict):
+            payload = None
+        if payload and not refresh:
             ttl = CACHE_TTL_DAYS if payload.get("status") == "ok" else FAILED_TTL_DAYS
             try:
-                age_days = (datetime.now() - datetime.fromisoformat(str(payload.get("updated_at")))).days
+                age_days = (datetime.now() - datetime.fromisoformat(str(payload.get("checked_at") or payload.get("updated_at")))).days
             except (TypeError, ValueError):
                 age_days = None
-            if age_days is not None and age_days < ttl:
-                return payload
+            if age_days is not None and 0 <= age_days < ttl:
+                return _refresh_region_ratios(payload)
 
     main: Dict[str, Any] = {}
     segments: Dict[str, Any] = {}
@@ -181,21 +214,41 @@ def load_business(code: str, *, refresh: bool = False) -> Dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         reasons.append(f"主营构成: {type(exc).__name__}: {str(exc)[:60]}")
 
-    has_data = bool(main.get("main_business") or segments.get("region"))
+    now = datetime.now().isoformat(timespec="seconds")
+    previous = payload or {}
+    fresh_main = bool(main.get("main_business"))
+    fresh_segments = bool(segments.get("region") or segments.get("top_products"))
+    retained = []
+    if not fresh_main and previous.get("main_business"):
+        main = {key: previous.get(key) for key in ("main_business", "products")}
+        retained.append("主营介绍")
+    if not fresh_segments and (previous.get("region") or previous.get("top_products")):
+        segments = {key: previous.get(key) for key in (
+            "region", "top_products", "product_report_date", "domestic_ratio", "overseas_ratio", "report_date",
+        )}
+        retained.append("主营构成")
+    has_data = bool(main.get("main_business") or segments.get("region") or segments.get("top_products"))
     payload = {
         "code": key,
-        "status": "ok" if has_data else "limited",
-        "reason": "；".join(reasons) if not has_data else "",
+        "status": "stale" if retained else ("ok" if has_data and not reasons else "limited"),
+        "reason": "；".join(reasons),
         "main_business": main.get("main_business") or "",
         "products": main.get("products") or [],
         "top_products": segments.get("top_products") or [],
+        "product_report_date": segments.get("product_report_date"),
         "region": segments.get("region") or [],
         "domestic_ratio": segments.get("domestic_ratio"),
         "overseas_ratio": segments.get("overseas_ratio"),
         "report_date": segments.get("report_date"),
-        "updated_at": datetime.now().isoformat(timespec="seconds"),
+        "main_updated_at": now if fresh_main else previous.get("main_updated_at") or previous.get("updated_at"),
+        "segments_updated_at": now if fresh_segments else previous.get("segments_updated_at") or previous.get("updated_at"),
+        "updated_at": now if fresh_main or fresh_segments else previous.get("updated_at") or now,
         "source": "ths_zyjs + eastmoney_zygc",
     }
+    if retained:
+        # 各来源独立保旧、独立标采集日；不能一边成功就擦掉另一边的已有资料。
+        payload["reason"] = "刷新失败，沿用旧" + "/".join(retained) + "；" + (payload["reason"] or "来源未返回数据")
+        payload["checked_at"] = now
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
@@ -203,13 +256,13 @@ def load_business(code: str, *, refresh: bool = False) -> Dict[str, Any]:
         tmp.replace(path)
     except OSError as exc:  # noqa: BLE001 - 写缓存失败不影响返回
         logger.warning("业务画像缓存写入失败 %s: %s", key, exc)
-    return payload
+    return _refresh_region_ratios(payload)
 
 
 def cached_business(code: str) -> Dict[str, Any]:
     """只读缓存、绝不联网：拿不到就返回空 dict。
 
-    热榜构建用它，避免每小时刷新时再打一遍东财/同花顺。
+    页面组合用它；采集脚本应走 load_business，让过期检查真正生效。
     """
     path = _cache_path(str(code or "").zfill(6))
     if not path.is_file():
@@ -218,4 +271,4 @@ def cached_business(code: str) -> Dict[str, Any]:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
-    return payload if isinstance(payload, dict) else {}
+    return _refresh_region_ratios(payload) if isinstance(payload, dict) else {}

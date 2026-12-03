@@ -210,6 +210,37 @@ def test_longterm_rows_expose_every_hypothesis_and_count_tracks_not_stocks(conte
     assert identities[second.track_id]["status"] == "tracking"
 
 
+def test_longterm_hides_earnings_improver_without_launch_trace(context, monkeypatch):
+    """业绩改善但长期没涨（广汇能源型）不展示；启动中的生益科技型保留。"""
+    _, service = context
+    flat, _ = service.create_or_get(
+        market="cn", code="600256", hypothesis_key="test:flat", business_layer="longterm",
+        horizon="long", next_review_at=datetime(2027, 2, 28),
+    )
+    launched, _ = service.create_or_get(
+        market="cn", code="600183", hypothesis_key="test:launched", business_layer="longterm",
+        horizon="long", next_review_at=datetime(2027, 2, 28),
+    )
+    from src.services import longterm_launch, profile_card_service
+
+    monkeypatch.setattr(profile_card_service, "build_profile_card", lambda *args, **kwargs: {"sections": {}})
+    monkeypatch.setattr(wb, "_longterm_watchlist", lambda: [])
+
+    def fake_launch(code, as_of, **kwargs):
+        if code == flat.code:
+            return {"state": "none", "reason": "近10日仅 1.8%，长期横盘；业绩好不等于会涨"}
+        return {"state": "extended", "reason": "近10日 +27.8%、近5日 +33.2%，已加速"}
+
+    monkeypatch.setattr(longterm_launch, "launch_metrics", fake_launch)
+    result = wb._longterm_changes("2026-11-30")
+
+    assert [row["code"] for row in result["rows"]] == [launched.code]
+    assert result["visible_count"] == 1
+    assert result["hidden_no_launch"] == 1
+    assert result["hidden_rows"][0]["code"] == flat.code
+    assert "业绩好不等于会涨" in result["hidden_rows"][0]["reason"]
+
+
 @pytest.mark.parametrize("checked_at", [None, datetime(2026, 10, 15)])
 def test_extend_does_not_acknowledge_disclosure_and_undo_restores_alert(context, checked_at):
     from src.services.longterm_evidence import disclosure_state, note_fingerprint

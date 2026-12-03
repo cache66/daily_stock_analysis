@@ -177,11 +177,11 @@ def test_focus_pool_empty_watchlist_is_limited() -> None:
 
 def test_hot_board_snapshot_carries_generated_at(monkeypatch) -> None:
     """热榜卡片要显示数据时间，让用户知道快照有多旧（热榜本身实时变化）。"""
-    monkeypatch.setattr(hb, "load_hot_rank", lambda: [
+    monkeypatch.setattr(hb, "load_hot_rank", lambda **kwargs: [
         {"code": "600410", "name": "华胜天成", "rank": 2, "price": 20.9, "change_pct": 10.0}
     ])
-    monkeypatch.setattr(hb, "load_hot_up", lambda: [])
-    built = hb.build_hot_board("2026-11-27", top=3, fetch_keywords=False)
+    monkeypatch.setattr(hb, "load_hot_up", lambda **kwargs: [])
+    built = hb.build_hot_board("2026-11-27", top=3, fetch_keywords=False, fetch_business=False)
     assert built["generated_at"]
     assert built["status"] == "ok"
     assert [row["code"] for row in built["rows"]] == ["600410"]

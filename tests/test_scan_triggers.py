@@ -153,6 +153,29 @@ def test_crash_stall_rejects_big_cap_and_unstable_tail(config) -> None:
     assert st.detect_crash_stall(dropping, config["crash_stall"], nmc_yi=92.3) is None
 
 
+TIANXIAXIU_CLOSES = [
+    4.63, 4.83, 4.85, 4.68, 4.74, 4.63, 4.17, 4.59, 4.68, 4.78, 4.99, 4.92, 4.83, 5.17, 5.46,
+    5.02, 4.90, 4.70, 4.34, 4.21, 3.98, 3.74, 3.90, 3.93, 3.80, 3.78, 4.00, 4.19, 4.02, 4.12,
+]
+TIANXIAXIU_PCT = [
+    -6.28, 4.32, 0.41, -3.51, 1.28, -2.32, -9.94, 10.07, 1.96, 2.14, 4.39, -1.40, -1.83,
+    7.04, 5.61, -8.06, -2.39, -4.08, -7.66, -3.00, -5.46, -6.03, 4.28, 0.77, -3.31, -0.53,
+    5.82, 4.75, -4.06, 2.49,
+]
+
+
+def test_crash_stall_rejects_slow_30pct_rise(config) -> None:
+    """用户口径（2026-12-02）：天下秀这种慢涨 30% 不是「急涨」，不能算 crash_stall。"""
+    bars = _bars(TIANXIAXIU_CLOSES, pct=TIANXIAXIU_PCT, amounts=[2.0e9] * len(TIANXIAXIU_CLOSES))
+    assert st.detect_crash_stall(bars, config["crash_stall"], nmc_yi=74.5, board="main") is None
+
+    # 同一根 K 线里给两根连续涨停（起涨段），才配得上「快速拉升」。
+    fast = _bars(TIANXIAXIU_CLOSES, pct=TIANXIAXIU_PCT, amounts=[2.0e9] * len(TIANXIAXIU_CLOSES))
+    for index in (7, 8):
+        fast[index]["pct_chg"] = 10.0
+    assert st.detect_crash_stall(fast, config["crash_stall"], nmc_yi=74.5, board="main") is not None
+
+
 def test_slide_stall_needs_small_cap_and_stall(config) -> None:
     """长期跌太多：40 日 -47%、20 日阴跌、最后一根小阳止跌，且盘子小。"""
     closes = [round(100.0 * (0.98 ** day), 3) for day in range(50)]
@@ -681,7 +704,7 @@ def test_slow_climb_sort_prefers_relay_over_bigger_gain() -> None:
     assert [item["code"] for item in ordered] == ["000521", "000158", "002584"]
 
 
-def test_stall_liquidity_gate_drops_finance_and_big_caps(config) -> None:
+def test_stall_liquidity_gate_drops_finance_and_big_caps(config, monkeypatch) -> None:
     """用户口径：横盘里「证券、中国建筑这样」的是垃圾——大金融/大盘央企横着不动没弹性。"""
     cfg = config["stall"]
     amounts = [6e8] * 20  # 20 日均额 6 亿
@@ -689,26 +712,38 @@ def test_stall_liquidity_gate_drops_finance_and_big_caps(config) -> None:
     assert st.stall_liquidity_gate(cfg, "华泰证券", 1200.0, amounts) is None, "证券直接剔除"
     assert st.stall_liquidity_gate(cfg, "兴业银行", 300.0, amounts) is None, "银行直接剔除"
     assert st.stall_liquidity_gate(cfg, "中国建筑", 1900.0, amounts) is None, "流通 1900 亿不列"
+    assert st.stall_liquidity_gate(cfg, "某某股份", 100.0, amounts) is None, "100 亿及以上不列"
 
-    ok = st.stall_liquidity_gate(cfg, "招商南油", 167.0, amounts)
+    ok = st.stall_liquidity_gate(cfg, "招商南油", 80.0, amounts)
     assert ok is not None
-    assert ok["nmc_yi"] == pytest.approx(167.0)
-    assert ok["turn20_pct"] == pytest.approx(6e8 / (167.0 * 1e8) * 100, abs=0.01)
+    assert ok["nmc_yi"] == pytest.approx(80.0)
+    assert ok["turn20_pct"] == pytest.approx(6e8 / (80.0 * 1e8) * 100, abs=0.01)
     assert ok["chips_stable"] is False
+
+    monkeypatch.setattr(
+        st,
+        "_INDUSTRY_CACHE",
+        {"601668": "建筑工程", "600123": "煤炭开采", "000716": "食品"},
+    )
+    assert st.stall_liquidity_gate(cfg, "中国建筑", 80.0, amounts, code="601668") is None
+    assert st.stall_liquidity_gate(cfg, "某某煤业", 80.0, amounts, code="600123") is None
+    kept = st.stall_liquidity_gate(cfg, "黑芝麻", 80.0, amounts, code="000716")
+    assert kept is not None
+    assert kept["industry"] == "食品"
 
 
 def test_stall_liquidity_gate_keeps_low_turnover_but_marks_chips_stable(config) -> None:
     """用户口径：换手低不等于坏——筹码稳定，有人玩的时候一拉就起来，所以只标不卡。"""
     cfg = config["stall"]
-    thin = [2.0e7] * 20  # 20 日均额 2000 万，流通 200 亿 → 换手 0.1%
-    ok = st.stall_liquidity_gate(cfg, "某某股份", 200.0, thin)
+    thin = [2.0e7] * 20  # 20 日均额 2000 万，流通 80 亿 → 换手 0.25%
+    ok = st.stall_liquidity_gate(cfg, "某某股份", 80.0, thin)
     assert ok is not None, "低换手不再硬过滤"
     assert ok["chips_stable"] is True
-    assert ok["turn20_pct"] == pytest.approx(0.1, abs=0.01)
+    assert ok["turn20_pct"] == pytest.approx(0.25, abs=0.01)
 
     # 需要时可以自己开下限（turn20_pct_min > 0）
     strict = dict(cfg, turn20_pct_min=1.0)
-    assert st.stall_liquidity_gate(strict, "某某股份", 200.0, thin) is None
+    assert st.stall_liquidity_gate(strict, "某某股份", 80.0, thin) is None
     # 没有市值快照时只做关键词剔除，保持历史回填可用
     assert st.stall_liquidity_gate(cfg, "某某股份", None, thin, cap_available=False) is not None
 

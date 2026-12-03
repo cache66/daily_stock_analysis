@@ -230,3 +230,19 @@ def test_retry_gate_still_skips_when_no_failure(tmp_path, monkeypatch):
 
     assert code == 0
     assert built == []
+
+
+@pytest.mark.parametrize("fetch_business", [True, False])
+def test_business_refresh_honors_ttl_entrypoint_and_offline_mode(monkeypatch, fetch_business):
+    from src.services import stock_business_service as business
+    row = {"code": "000823", "name": "样本电子", "rank": 1, "rank_jump": 100}
+    monkeypatch.setattr(hot, "load_hot_rank", lambda **kwargs: [row])
+    monkeypatch.setattr(hot, "load_hot_up", lambda **kwargs: [row])
+    monkeypatch.setattr(hot, "resolve_quote_date", lambda day: day)
+    monkeypatch.setattr(business, "cached_business", lambda code: {"main_business": "旧缓存"})
+    calls = []
+    monkeypatch.setattr(business, "load_business", lambda code: calls.append(code) or {"main_business": "过期检查后资料"})
+    value = hot.build_hot_board("2026-12-02", fetch_keywords=False, fetch_business=fetch_business)
+    assert calls == (["000823"] if fetch_business else [])
+    assert value["rows"][0]["business"]["main_business"] == ("过期检查后资料" if fetch_business else "旧缓存")
+    assert value["rows"][0]["business"] is value["up_rows"][0]["business"]

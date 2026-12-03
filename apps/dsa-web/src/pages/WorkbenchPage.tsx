@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useCallback, useEffect, useState } from 'react';
+import { Fragment, useCallback, useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ArrowRight, CalendarDays, RefreshCw } from 'lucide-react';
 import { AppPage, Badge, Card, InlineAlert, Loading, PageHeader, Tooltip } from '../components/common';
@@ -12,6 +12,7 @@ import {
 } from '../api/workbench';
 import { useTrackReviewActions } from '../hooks/useTrackReviewActions';
 import { TrackReviewActions, TrackReviewFeedback } from '../components/workbench/TrackReviewActions';
+import { CompanyClues } from '../components/workbench/CompanyClues';
 
 const STATUS_TONE: Record<string, 'default' | 'success' | 'warning' | 'danger'> = {
   ok: 'success',
@@ -72,23 +73,6 @@ function amountText(value?: number | null): string {
   if (value === null || value === undefined) return '—';
   const yi = value / 1e8;
   return Math.abs(yi) >= 1 ? `${yi.toFixed(2)}亿` : `${(value / 1e4).toFixed(0)}万`;
-}
-
-/**
- * 内外销结构：只报披露口径（半年报/年报「按地区分类」）。
- * 有些公司只披露境内，剩下的没归类，这里把余额单独写成「其他」，不偷偷归到境内。
- */
-function regionText(biz?: {
-  domestic_ratio?: number | null;
-  overseas_ratio?: number | null;
-}): string {
-  const overseas = biz?.overseas_ratio;
-  if (overseas === null || overseas === undefined) return '';
-  const domestic = biz?.domestic_ratio ?? 1 - overseas;
-  const rest = 1 - overseas - domestic;
-  const parts = [`境外 ${(overseas * 100).toFixed(1)}%`, `境内 ${(domestic * 100).toFixed(1)}%`];
-  if (rest > 0.005) parts.push(`其他 ${(rest * 100).toFixed(1)}%`);
-  return parts.join(' / ');
 }
 
 // observe 产物里的收益已是百分数（11.61 表示 11.61%），不要再乘 100
@@ -275,10 +259,15 @@ export const WorkbenchPage: React.FC = () => {
   const refreshHotBoard = useCallback(async () => {
     setHotRefreshing(true);
     try {
-      await workbenchApi.refreshHotBoard(date || undefined, true);
+      const result = await workbenchApi.refreshHotBoard(date || undefined, true);
+      if (!result.ok) {
+        const reason = result.reason || result.failures?.join('；') || '上游未返回热榜数据，请稍后重试';
+        setError(`热榜刷新失败：${reason}`);
+        return;
+      }
       await load(true);
     } catch (exc) {
-      setError(exc instanceof Error ? exc.message : String(exc));
+      setError(`热榜刷新失败：${exc instanceof Error ? exc.message : String(exc)}`);
     } finally {
       setHotRefreshing(false);
     }
@@ -733,132 +722,142 @@ export const WorkbenchPage: React.FC = () => {
                   看的是「资金今天有多主动」：首板、封板越早、成交额相对前 5 个交易日放得越大、
                   成交额占流通市值越高，排得越前。悬停分数可看分项理由与缺项。
                 </p>
-                <table className="mt-2 w-full text-left text-xs">
-                  <thead className="text-muted-foreground">
-                    <tr>
-                      <th className="py-1">代码</th>
-                      <th>名称</th>
-                      <SortHeader
-                        label="主动性"
-                        sortKey="initiative"
-                        state={limitUpSort}
-                        onChange={setLimitUpSort}
-                        title="主动性 = 5 日量比 40% + 成交额占流通市值 30% + 封板时间 20% + 首板 10%"
-                      />
-                      <SortHeader
-                        label="首板/连板"
-                        sortKey="boards"
-                        state={limitUpSort}
-                        onChange={setLimitUpSort}
-                        title="按连板数排：首板=1 板"
-                      />
-                      <SortHeader
-                        label="封板时间"
-                        sortKey="seal_time"
-                        state={limitUpSort}
-                        onChange={setLimitUpSort}
-                        title="首次封板时间，越早越强（09:25 集合竞价最强）；升序=最早在前"
-                      />
-                      <SortHeader
-                        label="5 日量比"
-                        sortKey="amount_ratio"
-                        state={limitUpSort}
-                        onChange={setLimitUpSort}
-                        title="当日成交额 ÷ 前 5 个交易日均额"
-                      />
-                      <SortHeader
-                        label="占流通市值"
-                        sortKey="amount_to_float"
-                        state={limitUpSort}
-                        onChange={setLimitUpSort}
-                        title="成交额 ÷ 流通市值：小盘股 15% 以上说明资金真金白银在换手"
-                      />
-                      <SortHeader
-                        label="成交额"
-                        sortKey="amount"
-                        state={limitUpSort}
-                        onChange={setLimitUpSort}
-                      />
-                      <SortHeader
-                        label="封单(亿)"
-                        sortKey="seal_amount"
-                        state={limitUpSort}
-                        onChange={setLimitUpSort}
-                        title="封单资金（亿元）"
-                      />
-                      <th>行业</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {sortRows(review.limit_up, limitUpSort, (row) => {
-                      const init = row.initiative ?? {};
-                      switch (limitUpSort.key) {
-                        case 'boards':
-                          return init.first_board ? 1 : init.boards ?? row.boards ?? 1;
-                        case 'seal_time':
-                          return init.seal_time ?? row.first_seal ?? null;
-                        case 'amount_ratio':
-                          return init.amount_ratio ?? null;
-                        case 'amount_to_float':
-                          return init.amount_to_float ?? null;
-                        case 'amount':
-                          return row.amount ?? null;
-                        case 'seal_amount':
-                          return row.seal_amount ?? null;
-                        default:
-                          return init.score ?? null;
-                      }
-                    })
-                      .slice(0, limitUpExpanded ? undefined : 15)
-                      .map((row) => {
-                      const init = row.initiative ?? {};
-                      return (
-                        <tr key={row.code} className="border-t border-border/50">
-                          <td className="py-1">
-                            <Link className="text-primary hover:underline" to={`/workbench/stock/${row.code}?as_of=${review.as_of}&date=${contextDate}`}>
-                              {row.code}
-                            </Link>
-                          </td>
-                          <td>
-                            <span className="inline-flex flex-wrap items-center gap-1">
-                              <span>{row.name}</span>
-                              {recentBreakMap.has(row.code) ? (
-                                <span
-                                  className="rounded bg-amber-100 px-1 text-[10px] text-amber-700"
-                                  title={`${recentBreakMap.get(row.code)?.break_date} 炸板 ${recentBreakMap.get(row.code)?.break_count} 次，炸板日收盘→今天 ${recentBreakMap.get(row.code)?.ret_from_break_pct ?? '—'}%`}
-                                >
-                                  {recentBreakMap.get(row.code)?.days_since_break ?? '—'} 日前炸板
+                <p className="mt-1 text-xs text-muted-foreground">公司线索与热榜共用；窄屏可左右滑动表格。</p>
+                <div className="mt-2 overflow-x-auto">
+                  <table className="w-full min-w-[52rem] text-left text-xs [&_th]:whitespace-nowrap [&_th]:pr-3 [&_td]:pr-3 [&_td]:align-top">
+                    <thead className="text-muted-foreground">
+                      <tr>
+                        <th className="py-1">代码</th>
+                        <th>名称</th>
+                        <SortHeader
+                          label="主动性"
+                          sortKey="initiative"
+                          state={limitUpSort}
+                          onChange={setLimitUpSort}
+                          title="主动性 = 5 日量比 40% + 成交额占流通市值 30% + 封板时间 20% + 首板 10%"
+                        />
+                        <SortHeader
+                          label="首板/连板"
+                          sortKey="boards"
+                          state={limitUpSort}
+                          onChange={setLimitUpSort}
+                          title="按连板数排：首板=1 板"
+                        />
+                        <SortHeader
+                          label="封板时间"
+                          sortKey="seal_time"
+                          state={limitUpSort}
+                          onChange={setLimitUpSort}
+                          title="首次封板时间，越早越强（09:25 集合竞价最强）；升序=最早在前"
+                        />
+                        <SortHeader
+                          label="5 日量比"
+                          sortKey="amount_ratio"
+                          state={limitUpSort}
+                          onChange={setLimitUpSort}
+                          title="当日成交额 ÷ 前 5 个交易日均额"
+                        />
+                        <SortHeader
+                          label="占流通市值"
+                          sortKey="amount_to_float"
+                          state={limitUpSort}
+                          onChange={setLimitUpSort}
+                          title="成交额 ÷ 流通市值：小盘股 15% 以上说明资金真金白银在换手"
+                        />
+                        <SortHeader
+                          label="成交额"
+                          sortKey="amount"
+                          state={limitUpSort}
+                          onChange={setLimitUpSort}
+                        />
+                        <SortHeader
+                          label="封单(亿)"
+                          sortKey="seal_amount"
+                          state={limitUpSort}
+                          onChange={setLimitUpSort}
+                          title="封单资金（亿元）"
+                        />
+                        <th>行业</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {sortRows(review.limit_up, limitUpSort, (row) => {
+                        const init = row.initiative ?? {};
+                        switch (limitUpSort.key) {
+                          case 'boards':
+                            return init.first_board ? 1 : init.boards ?? row.boards ?? 1;
+                          case 'seal_time':
+                            return init.seal_time ?? row.first_seal ?? null;
+                          case 'amount_ratio':
+                            return init.amount_ratio ?? null;
+                          case 'amount_to_float':
+                            return init.amount_to_float ?? null;
+                          case 'amount':
+                            return row.amount ?? null;
+                          case 'seal_amount':
+                            return row.seal_amount ?? null;
+                          default:
+                            return init.score ?? null;
+                        }
+                      })
+                        .slice(0, limitUpExpanded ? undefined : 15)
+                        .map((row) => {
+                        const init = row.initiative ?? {};
+                        return (
+                          <Fragment key={row.code}>
+                            <tr className="border-t border-border/50">
+                              <td className="py-1">
+                                <Link className="text-primary hover:underline" to={`/workbench/stock/${row.code}?as_of=${review.as_of}&date=${contextDate}`}>
+                                  {row.code}
+                                </Link>
+                              </td>
+                              <td>
+                                <span className="inline-flex flex-wrap items-center gap-1">
+                                  <span>{row.name}</span>
+                                  {recentBreakMap.has(row.code) ? (
+                                    <span
+                                      className="rounded bg-amber-100 px-1 text-[10px] text-amber-700"
+                                      title={`${recentBreakMap.get(row.code)?.break_date} 炸板 ${recentBreakMap.get(row.code)?.break_count} 次，炸板日收盘→今天 ${recentBreakMap.get(row.code)?.ret_from_break_pct ?? '—'}%`}
+                                    >
+                                      {recentBreakMap.get(row.code)?.days_since_break ?? '—'} 日前炸板
+                                    </span>
+                                  ) : null}
                                 </span>
-                              ) : null}
-                            </span>
-                          </td>
-                          <td title={(init.reasons ?? []).join('；')}>
-                            {init.score == null ? (
-                              <span className="text-muted-foreground">数据不足</span>
-                            ) : (
-                              <Badge variant={init.score >= 70 ? 'success' : init.score >= 55 ? 'warning' : 'default'}>
-                                {init.score.toFixed(0)}
-                              </Badge>
-                            )}
-                          </td>
-                          <td className={init.first_board ? 'text-rose-600' : 'text-muted-foreground'}>
-                            {init.first_board ? '首板' : `${init.boards ?? row.boards ?? 1} 连板`}
-                          </td>
-                          <td className="text-muted-foreground">{init.seal_time ?? row.first_seal ?? '—'}</td>
-                          <td className="text-muted-foreground">
-                            {init.amount_ratio == null ? '—' : `${init.amount_ratio.toFixed(1)}x`}
-                          </td>
-                          <td className="text-muted-foreground">
-                            {init.amount_to_float == null ? '—' : `${(init.amount_to_float * 100).toFixed(1)}%`}
-                          </td>
-                          <td>{amountText(row.amount)}</td>
-                          <td>{row.seal_amount == null ? '—' : (row.seal_amount / 1e8).toFixed(2)}</td>
-                          <td className="text-muted-foreground">{row.industry ?? '—'}</td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
+                              </td>
+                              <td title={(init.reasons ?? []).join('；')}>
+                                {init.score == null ? (
+                                  <span className="text-muted-foreground">数据不足</span>
+                                ) : (
+                                  <Badge variant={init.score >= 70 ? 'success' : init.score >= 55 ? 'warning' : 'default'}>
+                                    {init.score.toFixed(0)}
+                                  </Badge>
+                                )}
+                              </td>
+                              <td className={init.first_board ? 'text-rose-600' : 'text-muted-foreground'}>
+                                {init.first_board ? '首板' : `${init.boards ?? row.boards ?? 1} 连板`}
+                              </td>
+                              <td className="text-muted-foreground">{init.seal_time ?? row.first_seal ?? '—'}</td>
+                              <td className="text-muted-foreground">
+                                {init.amount_ratio == null ? '—' : `${init.amount_ratio.toFixed(1)}x`}
+                              </td>
+                              <td className="text-muted-foreground">
+                                {init.amount_to_float == null ? '—' : `${(init.amount_to_float * 100).toFixed(1)}%`}
+                              </td>
+                              <td>{amountText(row.amount)}</td>
+                              <td>{row.seal_amount == null ? '—' : (row.seal_amount / 1e8).toFixed(2)}</td>
+                              <td className="text-muted-foreground">{row.industry ?? '—'}</td>
+                            </tr>
+                            <tr>
+                              <td colSpan={10} className="pb-3 pt-1">
+                                <CompanyClues clues={row.company_clues} className="max-w-none max-sm:max-w-64" />
+                              </td>
+                            </tr>
+                          </Fragment>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
                 {review.limit_up.length > 15 ? (
                   <button
                     type="button"
@@ -934,7 +933,7 @@ export const WorkbenchPage: React.FC = () => {
                       disabled={hotRefreshing}
                       onClick={() => void refreshHotBoard()}
                     >
-                      {hotRefreshing ? '刷新中…（约 30 秒）' : '刷新热榜'}
+                      {hotRefreshing ? '刷新中…（抓取 + AI 归纳，约 40 秒）' : '刷新热榜'}
                     </button>
                   </div>
                   {hot.calendar_note ? (
@@ -1037,15 +1036,16 @@ export const WorkbenchPage: React.FC = () => {
                               : '这一组今天为空'}
                           </p>
                         ) : (
-                          <div className="max-h-[380px] overflow-y-auto">
-                            <table className="w-full text-left text-xs">
+                          <div className="max-h-[380px] overflow-auto">
+                            <p className="mb-1 text-[11px] text-muted-foreground sm:hidden">左右滑动查看公司线索，上下滚动查看更多股票。</p>
+                            <table className="w-full min-w-[40rem] text-left text-xs [&_th]:pr-3 [&_td]:pr-3">
                               <thead className="text-muted-foreground">
                                 <tr>
                                   <th className="py-0.5">#</th>
                                   <th>股票</th>
                                   <th>涨幅</th>
                                   {group.isUp ? <th title="较昨日排名提升位数">跃迁</th> : null}
-                                  <th>明细（概念 / 盘面 / 业务 / 内外销 / 为什么热）</th>
+                                  <th>明细（概念 / 盘面 / 公司线索 / 为什么热）</th>
                                 </tr>
                               </thead>
                               <tbody>
@@ -1094,41 +1094,7 @@ export const WorkbenchPage: React.FC = () => {
                                             <span className="text-muted-foreground/70">盘面</span> {factLine(row)}
                                           </li>
                                         ) : null}
-                                        {row.business?.main_business ? (
-                                          <li title={[
-                                            (row.business.products ?? []).length > 0
-                                              ? `产品：${(row.business.products ?? []).join('、')}`
-                                              : null,
-                                            row.business.report_date
-                                              ? `口径：${row.business.report_date} 主营构成`
-                                              : null,
-                                          ]
-                                            .filter(Boolean)
-                                            .join('\n')}
-                                          >
-                                            <span className="text-muted-foreground/70">业务</span>{' '}
-                                            {row.business.main_business}
-                                          </li>
-                                        ) : null}
-                                        {row.business?.overseas_ratio != null ? (
-                                          <li>
-                                            <span className="text-muted-foreground/70">内外销</span>{' '}
-                                            <span
-                                              className={
-                                                (row.business.overseas_ratio ?? 0) >= 0.5
-                                                  ? 'font-medium text-amber-600'
-                                                  : 'font-medium text-foreground'
-                                              }
-                                            >
-                                              {regionText(row.business)}
-                                            </span>
-                                            {row.business.report_date ? (
-                                              <span className="ml-1 text-muted-foreground/70">
-                                                （{row.business.report_date}）
-                                              </span>
-                                            ) : null}
-                                          </li>
-                                        ) : null}
+                                        <li><CompanyClues clues={row.company_clues} business={row.business} /></li>
                                         {row.why ? (
                                           <li
                                             title={[
@@ -1823,6 +1789,7 @@ export const WorkbenchPage: React.FC = () => {
               <>
                 <p className="text-xs text-muted-foreground">
                   跟踪 {data.sections.longterm_changes.tracking_count ?? 0} 条长线假设 ·
+                  当前展示 {data.sections.longterm_changes.visible_count ?? data.sections.longterm_changes.rows.length} 条有启动痕迹 ·
                   有效披露日期更新才标「有新披露」；仅比较本地已缓存记录，缺数不代表没有新披露
                   {data.sections.longterm_changes.from_cache && data.sections.longterm_changes.computed_at ? (
                     <span className="ml-2 text-muted-foreground/80">
@@ -1830,6 +1797,25 @@ export const WorkbenchPage: React.FC = () => {
                     </span>
                   ) : null}
                 </p>
+                {(data.sections.longterm_changes.hidden_no_launch ?? 0) > 0 ? (
+                  <details className="mt-1 text-[11px] text-muted-foreground">
+                    <summary className="cursor-pointer">
+                      已隐藏 {data.sections.longterm_changes.hidden_no_launch} 只无启动痕迹（业绩好但长期没涨，等走出独立小阳线再看）
+                    </summary>
+                    <ul className="mt-1 space-y-0.5 pl-4">
+                      {(data.sections.longterm_changes.hidden_rows ?? []).map((item) => (
+                        <li key={`hidden-${item.code}`}>
+                          {item.code} {item.name} — {item.reason ?? '没有启动痕迹'}
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                ) : null}
+                {(data.sections.longterm_changes.rows?.length ?? 0) === 0 ? (
+                  <p className="mt-2 text-sm text-muted-foreground">
+                    当前没有带启动痕迹的长线票；无启动的业绩改善票已隐藏，等走出独立小阳线再看。
+                  </p>
+                ) : (
                 <ul className="mt-1 space-y-1.5 text-sm">
                   {data.sections.longterm_changes.rows.slice(0, 8).map((row) => {
                     const disclosure = row.disclosure;
@@ -1858,6 +1844,13 @@ export const WorkbenchPage: React.FC = () => {
                           {row.status === 'pending' ? (
                             <span className="rounded bg-elevated px-1 text-[11px] text-muted-foreground">待确认</span>
                           ) : null}
+                          {row.launch?.state === 'extended' ? (
+                            <span className="rounded bg-amber-100 px-1 text-[11px] text-amber-700">启动中 · 已加速</span>
+                          ) : row.launch?.state === 'launch' ? (
+                            <span className="rounded bg-emerald-100 px-1 text-[11px] text-emerald-700">有启动痕迹</span>
+                          ) : row.launch?.state === 'unknown' ? (
+                            <span className="rounded bg-elevated px-1 text-[11px] text-muted-foreground">启动待确认</span>
+                          ) : null}
                           {disclosure?.has_new_disclosure ? (
                             <span className="rounded bg-amber-100 px-1 text-[11px] text-amber-700">有新披露</span>
                           ) : disclosure?.status === 'not_tracked' ? (
@@ -1884,6 +1877,7 @@ export const WorkbenchPage: React.FC = () => {
                         ))}
                         <div className="mt-0.5 break-words pl-0 text-[11px] text-muted-foreground">
                           {[
+                            row.launch?.reason ? `启动：${row.launch.reason}` : null,
                             detail,
                             showReportPeriod ? `业绩报告期 ${row.earnings?.report_period}` : null,
                             row.earnings?.profit_yoy != null ? `净利同比 ${row.earnings.profit_yoy}%` : null,
@@ -1896,6 +1890,7 @@ export const WorkbenchPage: React.FC = () => {
                     );
                   })}
                 </ul>
+                )}
               </>
             )}
           </Card>
@@ -2106,10 +2101,10 @@ export const WorkbenchPage: React.FC = () => {
                           : name === 'flow_dip'
                             ? '资金逆势接（观察池：龙虎榜在买但还没企稳，等次日不破前低再做）'
                             : name === 'crash_stall'
-                              ? '急涨急跌后止跌（10 日级超跌，次日博反弹）'
+                              ? '急涨急跌后止跌（先连续涨停/快速拉升，再急跌；10 日级超跌，次日博反弹）'
                               : name === 'slide_stall'
                                 ? '跌太多后跌不动（3-5 日看反弹）'
-                                : '横盘跌不动';
+                                : '横盘跌不动（<100亿，剔除建筑/煤炭/钢铁/水泥/地产等低弹性行业）';
                   return (
                     <div key={name} className="mt-3">
                       <p className="text-xs font-medium">{label}</p>

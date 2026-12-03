@@ -1,0 +1,194 @@
+# -*- coding: utf-8 -*-
+"""热榜读写日期、首页缓存与失败契约；SQLite / 快照全部隔离，不联网。"""
+
+from datetime import date
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient as ApiClient
+from sqlalchemy import create_engine, text
+
+from api.v1.endpoints import workbench as wb
+from src.services import hot_board_service as hot
+from src.services import stock_discovery_service as discovery
+from src.storage import DatabaseManager
+
+TODAY = "2026-12-02"
+PREVIOUS = "2026-12-01"
+HISTORY = "2026-11-30"
+
+
+class FixedDate(date):
+    @classmethod
+    def today(cls):
+        return cls(2026, 12, 2)
+
+
+@pytest.fixture
+def context(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path / 'daily.db'}")
+    with engine.begin() as connection:
+        connection.execute(text("create table stock_daily (date text)"))
+        connection.execute(text("insert into stock_daily values (:day)"), [
+            {"day": day} for day in (HISTORY, PREVIOUS, TODAY)
+        ])
+    # 保留真实 _latest_trade_date 查询及 _fallback_review_date 文件判定。
+    monkeypatch.setattr(DatabaseManager, "get_instance", lambda: SimpleNamespace(session_scope=engine.begin))
+    monkeypatch.setattr(wb, "date", FixedDate)
+    monkeypatch.setattr(wb, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(wb, "HOME_CACHE_DIR", tmp_path / "home")
+    monkeypatch.setattr(wb, "RECEIPTS_DIR", tmp_path / "receipts")
+    monkeypatch.setattr(wb, "_HOME_MEMO", {})
+    monkeypatch.setattr(wb, "_HOME_REBUILD_AT", {})
+    (wb.RECEIPTS_DIR / PREVIOUS.replace("-", "")).mkdir(parents=True)
+    monkeypatch.setattr(hot, "CACHE_DIR", tmp_path / "hot")
+    for name in (
+        "_methods_index", "_market_snapshot", "_data_coverage", "_research_observe", "_trigger_scan",
+        "_strategy_picks", "_strong_watch", "_focus_pool", "_broken_followup_brief", "_market_news",
+        "_stock_news", "_source_health", "_lhb", "_review_ledger", "_recent_breaks", "_longterm_changes",
+    ):
+        monkeypatch.setattr(wb, name, lambda *args, **kwargs: {})
+    monkeypatch.setattr(wb, "_complete_trade_date", lambda day: day)
+    monkeypatch.setattr(wb, "_todos", lambda day: [])
+    monkeypatch.setattr(wb, "_watch_codes", lambda *args: [])
+    monkeypatch.setattr(wb, "_receipt_summary", lambda day: {
+        "has_receipts": True, "missing_steps": [], "failed": [],
+    })
+    monkeypatch.setattr(wb, "_market_review", lambda day: {"as_of": day, "limit_up": []})
+    monkeypatch.setattr(discovery, "attach_company_clues", lambda sections, **kwargs: None)
+    build = Mock(side_effect=lambda day, **kwargs: {
+        "schema": hot.SCHEMA, "status": "ok", "as_of": day, "quote_date": PREVIOUS,
+        "rows": [{"code": "600001", "name": "刷新后榜单"}], "up_rows": [], "failures": [],
+    })
+    monkeypatch.setattr(hot, "build_hot_board", build)
+    # 同步执行后台工作以确定性验证 pending → 缓存；仍走真实路由 / 组合 / 磁盘读写。
+    class InlineThread:
+        def __init__(self, *, target, **kwargs):
+            self.target = target
+
+        def start(self):
+            self.target()
+
+    monkeypatch.setattr(wb, "threading", SimpleNamespace(Thread=InlineThread))
+    app = FastAPI()
+    app.include_router(wb.router, prefix="/workbench")
+    try:
+        with ApiClient(app) as client:
+            yield SimpleNamespace(client=client, build=build, engine=engine)
+    finally:
+        engine.dispose()
+
+
+def _home(context, query=""):
+    response = context.client.get(f"/workbench/home{query}")
+    assert response.status_code == 200
+    return response.json()
+
+
+def _refresh(context, query=""):
+    response = context.client.post(f"/workbench/hot-board/refresh?with_ai=false{query}")
+    assert response.status_code == 200
+    return response.json()
+
+
+def test_latest_trade_url_with_lagging_bars_reads_and_writes_today(context):
+    with context.engine.begin() as connection:
+        connection.execute(text("delete from stock_daily where date = :day"), {"day": TODAY})
+    result = _refresh(context, f"&date={PREVIOUS}")
+    assert result["ok"] is True
+    assert result["as_of"] == TODAY
+    assert context.build.call_args.kwargs["top"] == hot.DEFAULT_TOP == 15
+    assert hot.load_hot_board(TODAY)["as_of"] == TODAY
+    assert hot.load_hot_board(PREVIOUS) is None
+    _home(context, f"?date={PREVIOUS}")
+    page = _home(context, f"?date={PREVIOUS}")
+    assert not page.get("pending")
+    assert page["sections"]["hot_board"]["as_of"] == TODAY
+
+
+def test_history_refresh_does_not_fetch_write_or_invalidate(context):
+    hot.save_hot_board(HISTORY, {"schema": hot.SCHEMA, "as_of": HISTORY, "rows": [{"code": "600002"}]})
+    wb._build_home_payload(HISTORY)
+    home_before = wb._home_disk_path(HISTORY).read_bytes()
+    hot_before = hot._cache_path(HISTORY).read_bytes()
+    result = _refresh(context, f"&date={HISTORY}")
+    assert result["ok"] is False
+    assert "历史快照" in result["reason"]
+    context.build.assert_not_called()
+    assert wb._home_disk_path(HISTORY).read_bytes() == home_before
+    assert hot._cache_path(HISTORY).read_bytes() == hot_before
+    assert not hot._cache_path(TODAY).exists()
+
+
+def test_default_fallback_refresh_then_poll_reads_today_from_disk(context):
+    result = _refresh(context)
+    assert result["as_of"] == TODAY
+    # 首次响应 pending，但重建按同一回退日期落缓存，后续轮询不能永远 pending。
+    assert _home(context)["pending"] is True
+    wb._HOME_MEMO.clear()
+    page = _home(context)
+    assert not page.get("pending")
+    assert page["cached"] is True
+    assert page["review_as_of"] == PREVIOUS
+    assert page["sections"]["hot_board"]["as_of"] == TODAY
+    assert page["sections"]["hot_board"]["rows"][0]["name"] == "刷新后榜单"
+    assert any("默认按最近一个有产物" in note for note in page["limitations"])
+
+
+@pytest.mark.parametrize("first,second", [(None, PREVIOUS), (PREVIOUS, None)])
+def test_latest_fallback_and_selected_history_do_not_share_wrong_disk_cache(context, first, second):
+    for day in (PREVIOUS, TODAY):
+        hot.save_hot_board(day, {"schema": hot.SCHEMA, "as_of": day, "quote_date": day, "rows": [{"code": "600001"}]})
+    wb._build_home_payload(first)
+    wb._HOME_MEMO.clear()
+    query = f"?date={second}" if second else ""
+    assert _home(context, query)["pending"] is True  # 不把另一视图的同日磁盘缓存当作本视图
+    wb._HOME_MEMO.clear()
+    page = _home(context, query)
+    assert not page.get("pending")
+    assert page["sections"]["hot_board"]["as_of"] == (second or TODAY)
+    assert any("默认按最近一个有产物" in note for note in page["limitations"]) is (second is None)
+
+
+def test_cache_does_not_keep_yesterdays_hot_anchor_after_midnight(context, monkeypatch):
+    _refresh(context)
+    wb._build_home_payload(None)
+
+    class NextDate(date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 12, 3)
+
+    monkeypatch.setattr(wb, "date", NextDate)
+    # 行情日期不变，热榜的自然日锚点已变，不能直接命中昨天的内存或磁盘缓存。
+    assert _home(context)["pending"] is True
+    page = _home(context)
+    assert not page.get("pending")
+    assert page["sections"]["hot_board"]["stale"] is True
+
+
+@pytest.mark.parametrize("failures", [[], ["人气榜: upstream timeout", "飙升榜: connection closed"]])
+def test_empty_refresh_explains_failure_and_preserves_good_snapshot(context, failures):
+    hot.save_hot_board(TODAY, {"schema": hot.SCHEMA, "as_of": TODAY, "rows": [{"code": "600002", "name": "保留的榜单"}]})
+    before = hot._cache_path(TODAY).read_bytes()
+    context.build.side_effect = lambda day, **kwargs: {
+        "as_of": day, "rows": [], "up_rows": [], "failures": failures,
+    }
+    result = _refresh(context)
+    assert result["ok"] is False
+    assert result["reason"] == ("；".join(failures) or "上游未返回热榜数据，请稍后重试")
+    assert result["failures"] == failures
+    assert hot._cache_path(TODAY).read_bytes() == before
+    assert hot.failed_cache_path(TODAY).is_file()
+
+
+def test_only_rising_board_is_still_a_success(context):
+    context.build.side_effect = lambda day, **kwargs: {
+        "as_of": day, "rows": [], "up_rows": [{"code": "600001"}], "failures": ["人气榜超时"],
+    }
+    result = _refresh(context)
+    assert result["ok"] is True
+    assert result["up_picked"] == 1
+    assert "reason" not in result

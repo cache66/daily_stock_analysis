@@ -1,5 +1,21 @@
 {
   "_comment": "长线关注池：工作台长线区会为这里的代码补业绩/机构/户数证据。留空时只用已建的长线跟踪记录。要跟踪某只票，把它加到 watch_codes 里（6 位代码）；更推荐建一条长线跟踪（horizon=long），这样会带假设与复核日。",
   "watch_codes": [],
-  "max_codes": 20
+  "max_codes": 20,
+  "launch": {
+    "_comment": "启动痕迹阈值：没有启动的业绩改善票不进 ⑦（用户 2026-12-02 口径）。ret10_min/ret5_confirm_min=近10日/近5日涨幅；up_days10_min=10日上涨天数；small_gain_max=小阳线单日最大涨幅；limit_up_gain_min=涨停/长阳阈值；extended=已加速只观察。",
+    "ret10_min": 8.0,
+    "ret5_confirm_min": 5.0,
+    "ret10_steady_min": 10.0,
+    "up_days10_min": 7,
+    "small_gain_max": 6.0,
+    "small_loss_max": -3.0,
+    "limit_up_gain_min": 9.5,
+    "limit_up_ret5_min": 5.0,
+    "extended_ret5": 30.0,
+    "extended_ret10": 50.0,
+    "stale_days_max": 10,
+    "min_bars": 25,
+    "small_ret10_min": 5.0
+  }
 }

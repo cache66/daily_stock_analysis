@@ -474,23 +474,30 @@ def build_hot_board(
     business_cache: Dict[str, Dict[str, Any]] = {}
 
     def business_of(code: str) -> Dict[str, Any]:
-        """个股业务画像：先读缓存，首次才联网（半年度披露，缓存 30 天）。"""
+        """个股业务画像：成功缓存 30 天；离线模式只读，不触发刷新。"""
         if code in business_cache:
             return business_cache[code]
         from src.services.stock_business_service import cached_business, load_business
 
         payload = cached_business(code)
-        if not payload and fetch_business:
+        if fetch_business:
             try:
                 payload = load_business(code)
             except Exception as exc:  # noqa: BLE001 - 业务画像失败不影响热榜
                 logger.warning("[热榜] %s 业务画像失败: %s", code, exc)
-                payload = {}
+                # 保留只读缓存，单票采集失败不能擦掉旧资料。
         brief = {
             key: payload.get(key)
             for key in (
                 "main_business",
                 "products",
+                "top_products",
+                "product_report_date",
+                "source",
+                "updated_at",
+                "main_updated_at",
+                "segments_updated_at",
+                "reason",
                 "domestic_ratio",
                 "overseas_ratio",
                 "report_date",

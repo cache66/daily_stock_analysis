@@ -80,6 +80,22 @@ def test_screen_keeps_only_three_quarter_improvement(fake_frames: Dict[str, pd.D
     assert result["rows"][0]["yoy_series"] == [30.0, 60.0, 120.0]
 
 
+def test_screen_filters_earnings_improvers_without_launch_trace(
+    fake_frames: Dict[str, pd.DataFrame], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """业绩改善但没启动痕迹的票不建案；保留有启动痕迹的票。"""
+    def fake_launch(code: str, as_of: str) -> Dict[str, Any]:
+        if code == "600002":
+            return {"state": "none", "reason": "近10日仅 1.8%，长期横盘"}
+        return {"state": "launch", "reason": "近10日 +12%，站上 MA20"}
+
+    monkeypatch.setattr(sc, "launch_metrics", fake_launch)
+    result = sc.screen(as_of="2026-11-27")
+
+    assert [row["code"] for row in result["rows"]] == ["600001"]
+    assert result["filtered_no_launch"] == 1
+
+
 def test_screen_excludes_st_and_bse(fake_frames: Dict[str, pd.DataFrame]) -> None:
     st_rows = _quarter_frame("600009", "*ST测试", yoy=500.0, roe=30.0, np_yi=9.0, cfps=2.0)
     bse_rows = _quarter_frame("920001", "北交票", yoy=500.0, roe=30.0, np_yi=9.0, cfps=2.0)

@@ -3,7 +3,7 @@
 """预生成工作台首页缓存（`data/cache/workbench/home_<date>.json`）。
 
 夜间链路跑一次，之后浏览器打开 `/workbench` 冷启动也是毫秒级：
-接口会优先读磁盘缓存（默认 30 分钟有效），`?refresh=true` 才重算。
+接口只读磁盘缓存；过期或手动重算交由后台组合，不在请求中联网补资料。
 
 用法：
     ./.venv-linux/bin/python scripts/build_workbench_home.py
@@ -26,13 +26,20 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="预生成工作台首页缓存")
     parser.add_argument("--date", help="交易日 YYYY-MM-DD，默认取 stock_daily 最新交易日")
     parser.add_argument("--print", dest="do_print", action="store_true", help="打印摘要")
+    parser.add_argument("--refresh-companies", action="store_true", help="按缓存有效期补热榜/涨停公司业务、三期业绩和个股新闻；历史日只读缓存")
+    parser.add_argument("--dump", help="把完整载荷（含 company_clues）另存为指定 JSON，便于下载/核对")
     args = parser.parse_args()
 
     # 这里必须走同步的 _build_home_payload：_build_home 现在「只读缓存」，
     # 没缓存时只排后台线程并回 pending，脚本进程退出会把线程一起带走。
     from api.v1.endpoints.workbench import _build_home_payload
 
-    payload = _build_home_payload(args.date)
+    payload = _build_home_payload(args.date, refresh_companies=args.refresh_companies)
+    if args.dump:
+        target = Path(args.dump)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"[workbench-home] dump -> {target}")
     summary = {
         "as_of": payload.get("as_of"),
         "review_as_of": payload.get("review_as_of"),

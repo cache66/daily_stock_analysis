@@ -42,6 +42,7 @@ if str(PROJECT_ROOT) not in sys.path:
 import pandas as pd  # noqa: E402
 
 from src.services.longterm_evidence import SOURCE_MAX_AGE_DAYS  # noqa: E402
+from src.services.longterm_launch import launch_metrics  # noqa: E402
 from scripts.watch_earnings_divergence import (  # noqa: E402
     DB_PATH,
     DEFAULTS,
@@ -148,12 +149,23 @@ def screen(
     rows.sort(key=lambda item: item["_sort"])
     for item in rows:
         item.pop("_sort", None)
+
+    # 业绩改善只是必要条件：没有启动痕迹的票不建长线跟踪（2026-12-02 用户口径）。
+    # 保留 launch 详情供 CLI 输出；未知/数据不足不硬过滤，避免把缺数当没启动。
+    for item in rows:
+        item["launch"] = launch_metrics(item["code"], as_of)
+    visible = [item for item in rows if item["launch"].get("state") != "none"]
+    filtered_no_launch = len(rows) - len(visible)
+    for item in rows:
+        if item["launch"].get("state") == "none":
+            item["filtered_reason"] = item["launch"].get("reason")
     return {
         "status": "ok",
         "quarters": quarters,
         "scanned": int(len(frames[quarters[-1]])),
-        "matched": len(rows),
-        "rows": rows,
+        "matched": len(visible),
+        "filtered_no_launch": filtered_no_launch,
+        "rows": visible,
         # 内部用：建案时要拿它补 profile 业绩缓存，不对外序列化
         "_frames": frames,
     }
@@ -262,6 +274,9 @@ def _hypothesis_text(row: Dict[str, Any], quarters: Sequence[str]) -> str:
         parts.append(f"毛利率 {row['gross_margin']}%")
     if row.get("state"):
         parts.append(f"价格位置 {row['state']}（距 250 日高 {row['dist_high_pct']}%）")
+    launch = row.get("launch") or {}
+    if launch.get("state") in ("launch", "extended") and launch.get("reason"):
+        parts.append(f"启动痕迹：{launch['reason']}")
     return "；".join(parts)
 
 
@@ -395,9 +410,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     rows = result.get("actions") or []
     mode = "预演（未写库）" if result.get("dry_run") else f"新建={result.get('created', 0)}"
+    filtered = int(result.get("filtered_no_launch") or 0)
     print(
         f"[longterm_candidates] as_of={as_of} 季度={result['quarters']} "
-        f"扫描={result.get('scanned')} 命中={result.get('matched')} {mode}"
+        f"扫描={result.get('scanned')} 命中={result.get('matched')} "
+        f"剔除无启动={filtered} {mode}"
     )
     for row in rows:
         state = row.get("state") or "—"

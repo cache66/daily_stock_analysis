@@ -4,12 +4,14 @@
 
 触发分类（阈值见 ``config/triggers.json``）：
 
-- ``crash_stall``：**短线急涨后急跌并止跌**（先涨 ≥30%、峰后跌 ≥25% 且 ≤10 个交易日、
-  最后一根小红/小跌且不破谷底）。这是「10 日级超跌」，不是「40 日一路跌」。
+- ``crash_stall``：**短线急涨后急跌并止跌**（先涨 ≥30%，且起涨段至少 2 连板或 5 日
+  涨幅 ≥25%；峰后跌 ≥25% 且 ≤10 个交易日，最后一根小红/小跌且不破谷底）。这是
+  「10 日级超跌」，不是「40 日一路跌」，慢涨 30% 不算。
 - ``slide_stall``：**长期跌太多后跌不动**（40 日回撤 ≤ -45%、20 日阴跌、当日小 K 线止跌）；
   只有小盘 + 高换手才列——大盘/机构股跌得再多也弹不动。
 - ``stall``：横盘/跌不动（≥10 天、区间振幅 ≤5%、近 3 日没再创新低），且要求「能动」：
-  剔除券商/银行/保险等金融名，流通 ≤300 亿且 20 日均换手 ≥1%（大盘央企/大金融横着不动是没弹性）
+  剔除券商/银行/保险等金融名，以及建筑/煤炭/钢铁/水泥/地产等行业；流通 <100 亿
+  （百亿以上的横盘没人看）；换手只展示不硬卡。
 - ``breakout``：量比 + 涨幅达标，且过质量门（大票或有业绩事件）
 - ``breakout_pending``：量比 + 涨幅达标但没过质量门 → 只有次日续强 + 大单才算数
 - ``flow_dip``：资金逆势接（大跌中龙虎榜净买/机构专用净买）——观察池，不是买点
@@ -34,6 +36,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import sqlite3
 import sys
@@ -53,6 +56,7 @@ DEFAULT_CONFIG = ROOT / "config" / "triggers.json"
 OUTPUT_DIR = ROOT / "data" / "cache" / "triggers"
 LHB_DIR = ROOT / "data" / "cache" / "lhb"
 NEWS_DIR = ROOT / "data" / "cache" / "stock_news"
+INDUSTRY_CSV = ROOT / "data" / "cache" / "reference" / "tushare_stock_basic_list.csv"
 
 # 事件型下跌（负面消息驱动）关键词：这类跌下去很难反弹，不列超跌观察
 EVENT_RISK_KEYWORDS = (
@@ -99,6 +103,7 @@ def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
 
 
 _NAME_CACHE: Optional[Dict[str, str]] = None
+_INDUSTRY_CACHE: Optional[Dict[str, str]] = None
 
 
 def _stock_name(code: str) -> str:
@@ -112,6 +117,35 @@ def _stock_name(code: str) -> str:
         except Exception:  # noqa: BLE001 - 名称缺失不影响扫描
             _NAME_CACHE = {}
     return _NAME_CACHE.get(str(code), "")
+
+
+def _stock_industry(code: str) -> str:
+    """代码 → 行业（读本地 Tushare 股票基础表；读不到返回空串）。"""
+    global _INDUSTRY_CACHE
+    if _INDUSTRY_CACHE is None:
+        industries: Dict[str, str] = {}
+        try:
+            with INDUSTRY_CSV.open(encoding="utf-8", newline="") as handle:
+                for row in csv.DictReader(handle):
+                    key = str(row.get("code") or "").strip().zfill(6)
+                    value = str(row.get("industry") or "").strip()
+                    if key and value:
+                        industries[key] = value
+        except OSError:
+            industries = {}
+        _INDUSTRY_CACHE = industries
+    return _INDUSTRY_CACHE.get(str(code or "").strip().zfill(6), "")
+
+
+def _bar_pct(bars: Sequence[Dict[str, Any]], index: int) -> float:
+    """第 index 根日线的涨跌幅；缺失时用前收现算。"""
+    bar = bars[index]
+    try:
+        return float(bar.get("pct_chg"))
+    except (TypeError, ValueError):
+        prev = bars[index - 1].get("close") if index > 0 else None
+        close = bar.get("close")
+        return (float(close) / float(prev) - 1.0) * 100.0 if close and prev else 0.0
 
 
 def _is_st_name(name: Any) -> bool:
@@ -482,11 +516,14 @@ def detect_crash_stall(
     cfg: Dict[str, Any],
     nmc_yi: Optional[float],
     flow: Optional[Dict[str, Any]] = None,
+    *,
+    board: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """短线急涨 → 急跌 → 止跌（10 日级超跌）。
 
-    用户口径：先短期大涨（起涨 ≥30%），再快速大跌（峰后 ≤-25%，≤10 个交易日），
-    最后一根小红盘/小跌表示止跌 → 次日观察反弹。盘子大或没人炒的票弹不动。
+    用户口径：先短期**快速**大涨（起涨 ≥30%），再快速大跌（峰后 ≤-25%，≤10 个交易日），
+    最后一根小红盘/小跌表示止跌 → 次日观察反弹。快速上涨的判定：起涨段内至少 2 连板，
+    或 5 日涨幅 ≥25%；慢涨 30% 不算（2026-12-02 天下秀反例）。盘子大或没人炒的票弹不动。
     """
     lookback = int(cfg.get("peak_lookback_days") or 20)
     if len(bars) < max(lookback + 2, 21):
@@ -508,11 +545,37 @@ def detect_crash_stall(
         return None
     if peak_age > int(cfg.get("peak_age_max_days") or 20):
         return None
-    base = min(closes[max(0, peak_offset - 15): peak_offset + 1])
+    base_start = max(0, peak_offset - 15)
+    base_window = closes[base_start: peak_offset + 1]
+    base = min(base_window)
     if base <= 0:
         return None
+    base_offset = base_start + base_window.index(base)
     run_up_pct = (peak / base - 1.0) * 100.0
     if run_up_pct < float(cfg.get("run_up_pct_min") or 30.0):
+        return None
+
+    # 快速上涨：起涨段里至少 2 连板，或 5 日涨幅 ≥ fast_5d_gain_pct_min。
+    limit_threshold = LIMIT_UP_PCT_BY_BOARD.get(str(board or "main"), 9.5)
+    streak = max_limit_up_streak = limit_up_days = 0
+    for index in range(base_offset, peak_offset + 1):
+        if _bar_pct(bars, index) >= limit_threshold:
+            streak += 1
+            limit_up_days += 1
+            max_limit_up_streak = max(max_limit_up_streak, streak)
+        else:
+            streak = 0
+    max_5d_gain_pct = 0.0
+    for start in range(base_offset, peak_offset + 1):
+        end = min(peak_offset, start + 5)
+        start_close = bars[start].get("close")
+        end_close = bars[end].get("close")
+        if end > start and start_close and end_close:
+            max_5d_gain_pct = max(max_5d_gain_pct, (end_close / start_close - 1.0) * 100.0)
+    if (
+        max_limit_up_streak < int(cfg.get("min_limit_up_streak") or 2)
+        and max_5d_gain_pct < float(cfg.get("fast_5d_gain_pct_min") or 25.0)
+    ):
         return None
 
     post = closes[peak_offset + 1:-1]  # 峰后到昨日
@@ -537,6 +600,9 @@ def detect_crash_stall(
         "drop_pct": round(drop_pct, 2),
         "drop_days": drop_days,
         "peak_age_days": peak_age,
+        "limit_up_days": limit_up_days,
+        "max_limit_up_streak": max_limit_up_streak,
+        "max_5d_gain_pct": round(max_5d_gain_pct, 2),
         "peak_close": round(peak, 2),
         "trough_close": round(trough, 2),
     }
@@ -603,29 +669,35 @@ def stall_liquidity_gate(
     cap: Optional[float],
     amounts: Sequence[float],
     *,
+    code: object = None,
     cap_available: bool = True,
 ) -> Optional[Dict[str, Any]]:
     """横盘跌不动的「能不能动」闸门：剔没弹性的票，换手只展示不硬卡。
 
-    用户口径（2026-11-26）：「横盘跌不动 剔除证券和中国建筑这样的，他们都是垃圾」——
-    大金融、大盘央企横着不动是没弹性，不是蓄势；但「换手低」不等于坏：换手低说明筹码稳定，
-    有人玩的时候一拉就起来，所以只展示 20 日均换手，低于 ``chips_stable_turn20_pct`` 标「筹码稳」。
-    判定顺序：名字命中金融关键词直接剔除 → 有市值快照时要求流通 ≤``nmc_yi_max``（默认 300 亿）
-    → ``turn20_pct_min`` > 0 时才做换手下限（默认 0 = 不设限）。没有市值快照时只做关键词剔除，
-    保持历史回填可用。
+    用户口径（2026-12-02）：「横盘跌不动 剔除建筑、煤炭这种；百亿以上的横盘也没人看」——
+    大金融、大盘央企、建筑/煤炭/钢铁/水泥/地产横着不动是没弹性，不是蓄势。判定顺序：
+    名字/行业命中关键词直接剔除 → 有市值快照时要求流通 **<100 亿** → ``turn20_pct_min`` > 0
+    时才做换手下限（默认 0 = 不设限）。换手低不等于坏：只展示 20 日均换手，低于
+    ``chips_stable_turn20_pct`` 标「筹码稳」。没有市值快照时仍按名称/行业剔除，保持历史回填可用。
     """
     label = str(name or "")
     keywords = tuple(cfg.get("exclude_name_keywords") or ())
     if label and any(keyword in label for keyword in keywords):
+        return None
+    industry = _stock_industry(str(code or ""))
+    industry_keywords = tuple(cfg.get("exclude_industry_keywords") or ())
+    if industry and industry_keywords and any(keyword in industry for keyword in industry_keywords):
         return None
     recent = [value for value in amounts[-20:] if value]
     if not recent:
         return None
     amt20 = sum(recent) / len(recent)
     extras: Dict[str, Any] = {"amt20_wan": round(amt20 / 10000.0)}
+    if industry:
+        extras["industry"] = industry
     if not cap_available or not cap:
         return extras
-    if cap > float(cfg.get("nmc_yi_max") or 300.0):
+    if cap >= float(cfg.get("nmc_yi_max") or 100.0):
         return None
     turn20 = amt20 / (cap * 1e8) * 100.0
     turn20_min = float(cfg.get("turn20_pct_min") or 0.0)
@@ -1182,6 +1254,7 @@ def build_reason(item: Dict[str, Any]) -> str:
     if trigger == "crash_stall":
         parts = [
             f"起涨 +{item.get('run_up_pct')}% → 峰后 {item.get('drop_pct')}%（{item.get('drop_days')} 日）",
+            f"起涨段 {item.get('max_limit_up_streak') or 0} 连板 / 5日+{item.get('max_5d_gain_pct') or 0}%",
             f"昨 {_fmt_money(item.get('stall_pct'))}%",
         ]
         if item.get("age_days"):
@@ -1292,7 +1365,13 @@ def evaluate(
         dip = detect_flow_dip(bars, config.get("flow_dip") or {}, cap, flow, event_risk)
         if dip:
             signals.append(dict(base, trigger="flow_dip", **dip))
-        crash = detect_crash_stall(bars, config.get("crash_stall") or {}, cap, flow)
+        crash = detect_crash_stall(
+            bars,
+            config.get("crash_stall") or {},
+            cap,
+            flow,
+            board=base.get("board"),
+        )
         if crash:
             signals.append(dict(base, trigger="crash_stall", **crash))
         slide = detect_slide_stall(bars, config.get("slide_stall") or {}, cap, flow)
@@ -1311,6 +1390,7 @@ def evaluate(
             base.get("name"),
             cap,
             amounts,
+            code=base.get("code"),
             cap_available=cap_available,
         )
         if gate:
@@ -1869,8 +1949,9 @@ def scan(
         limitations.append("未读到业绩事件库：质量门只按 20 日均额判大票")
     limitations.append(
         f"stall（横盘跌不动）= ≥{stall_days} 天振幅 ≤{stall_range_max}%、近 3 日不再创新低；"
-        f"再要求能动：剔除 证券/银行/保险/信托/期货/基金 等金融名、流通 ≤{stall_cap_max} 亿"
-        f"（用户口径：大金融/大盘央企横着不动是没弹性）；20 日均换手只展示不卡，"
+        f"再要求能动：剔除 证券/银行/保险等金融名 + 建筑/煤炭/钢铁/水泥/地产，"
+        f"流通 <{stall_cap_max} 亿（用户口径：大金融/百亿大盘/建筑煤炭横着不动没人看）；"
+        f"20 日均换手只展示不卡，"
         f"低于 {stall_stable_turn}% 标「筹码稳」（换手低=筹码稳，一拉就起来）"
     )
     limitations.append("breakout_pending 必须次日复核（续强 + 大单）才算走强；单日量比不构成结论")

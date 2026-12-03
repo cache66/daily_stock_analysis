@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TrackReviewTarget, WorkbenchHome, WorkbenchMethodDetail } from '../../api/workbench';
 
 const api = vi.hoisted(() => ({
-  getHome: vi.fn(), refreshStockNews: vi.fn(), reviewTrack: vi.fn(), undoTrackReview: vi.fn(),
+  getHome: vi.fn(), refreshHotBoard: vi.fn(), refreshStockNews: vi.fn(), reviewTrack: vi.fn(), undoTrackReview: vi.fn(),
   getMethods: vi.fn(), getMethod: vi.fn(), getProfile: vi.fn(), getKline: vi.fn(), getLongtermHypotheses: vi.fn(),
 }));
 vi.mock('../../api/workbench', () => ({ workbenchApi: api, REVIEW_DELAY_DAYS: 7 }));
@@ -117,6 +117,63 @@ describe('每日复盘日期与快讯', () => {
     expect(screen.getByRole('link', { name: '600519' })).toHaveAttribute(
       'href', '/workbench/stock/600519?as_of=2026-11-27&date=2026-11-30',
     );
+  });
+});
+
+describe('热榜刷新反馈', () => {
+  function hotHome(): WorkbenchHome {
+    const payload = home();
+    payload.sections.hot_board = {
+      status: 'ok', as_of: '2026-12-02', quote_date: '2026-12-01',
+      rows: [{ code: '600001', name: '保留的热榜', rank: 1 }], up_rows: [],
+    };
+    return payload;
+  }
+
+  it.each([
+    { result: { ok: false, reason: '所选日期是历史快照', failures: ['不应覆盖原因'] }, message: '所选日期是历史快照' },
+    { result: { ok: false, failures: ['人气榜: upstream timeout', '飙升榜: connection closed'] }, message: '人气榜: upstream timeout；飙升榜: connection closed' },
+    { result: { ok: false, failures: [] }, message: '上游未返回热榜数据，请稍后重试' },
+  ])('刷新失败显示 $message，保留原榜单且不重新加载', async ({ result, message }) => {
+    api.getHome.mockResolvedValue(hotHome());
+    api.refreshHotBoard.mockResolvedValue(result);
+    renderPage(<WorkbenchPage />, '/workbench?date=2026-12-01');
+    fireEvent.click(await screen.findByRole('button', { name: '刷新热榜' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(`热榜刷新失败：${message}`);
+    expect(screen.getByText('保留的热榜')).toBeInTheDocument();
+    expect(api.getHome).toHaveBeenCalledTimes(1);
+    expect(api.refreshHotBoard).toHaveBeenCalledWith('2026-12-01', true);
+    expect(screen.getByRole('button', { name: '刷新热榜' })).toBeEnabled();
+  });
+
+  it('请求异常也显示原因，成功重试才消除错误并更新榜单', async () => {
+    const refreshed = hotHome();
+    refreshed.sections.hot_board!.rows![0].name = '刷新后的热榜';
+    api.getHome.mockResolvedValueOnce(hotHome()).mockResolvedValueOnce(refreshed);
+    api.refreshHotBoard.mockRejectedValueOnce(new Error('连接超时')).mockResolvedValueOnce({ ok: true });
+    renderPage(<WorkbenchPage />, '/workbench');
+    fireEvent.click(await screen.findByRole('button', { name: '刷新热榜' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('热榜刷新失败：连接超时');
+    expect(api.getHome).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: '刷新热榜' }));
+    expect(await screen.findByText('刷新后的热榜')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(api.refreshHotBoard).toHaveBeenLastCalledWith(undefined, true);
+    expect(api.getHome).toHaveBeenLastCalledWith(undefined, true);
+  });
+
+  it('刷新期间禁用按钮，防止重复请求', async () => {
+    let resolve!: (value: { ok: boolean }) => void;
+    api.getHome.mockResolvedValue(hotHome());
+    api.refreshHotBoard.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
+    renderPage(<WorkbenchPage />, '/workbench');
+    fireEvent.click(await screen.findByRole('button', { name: '刷新热榜' }));
+    const button = await screen.findByRole('button', { name: /刷新中/ });
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+    expect(api.refreshHotBoard).toHaveBeenCalledTimes(1);
+    resolve({ ok: true });
+    await waitFor(() => expect(screen.getByRole('button', { name: '刷新热榜' })).toBeEnabled());
   });
 });
 
@@ -246,5 +303,28 @@ describe('子页面保留日期上下文', () => {
     renderPage(<StockProfilePage />, `/workbench/stock/600519${query}`, '/workbench/stock/:code');
     await screen.findByText('无行情测试');
     expect(screen.getByRole('link', { name: /返回工作台/ })).toHaveAttribute('href', `/workbench?date=${expected}`);
+  });
+});
+
+describe('热榜与涨停共用公司线索', () => {
+  it('在原榜单展示同票资料，原文能打开且个股链接保留日期，不新增评分或名单', async () => {
+    const payload = home();
+    const clues = {
+      as_of: '2026-11-30', business: { main_business: '线路板与覆铜板' },
+      earnings: { status: 'ok', report_period: '2026-09-30', ann_date: '2026-10-30', data: { revenue_yoy: 18.1, profit_yoy: 26.2 } },
+      customer_orders: { status: 'clues', reason: '待核验', items: [{ title: '样本电子：尚未向某客户供货', date: '2026-11-30', source: '公告快讯', url: 'https://example.org/notice' }] },
+      recurrence: { since: '2026-11-01', until: '2026-11-30', hot_dates: ['2026-11-30'], limit_up_dates: ['2026-11-30'], hot_snapshot_days: 2, limit_up_snapshot_days: 2 },
+    };
+    const row = { code: '000823', name: '样本电子', company_clues: clues };
+    payload.sections.market_review!.status = 'ok';
+    payload.sections.market_review!.limit_up = [row];
+    payload.sections.hot_board = { status: 'ok', as_of: '2026-11-30', rows: [{ ...row, rank: 1 }], up_rows: [{ ...row, rank_jump: 100 }], hot_concepts: [] };
+    api.getHome.mockResolvedValue(payload);
+    renderPage(<WorkbenchPage />, '/workbench?date=2026-11-30');
+    expect(await screen.findAllByText(/线路板与覆铜板/)).toHaveLength(3);
+    expect(screen.getAllByRole('link', { name: '样本电子：尚未向某客户供货' })).toHaveLength(3);
+    expect(screen.getAllByText(/营收同比 18.1% \/ 净利同比 26.2%/)).toHaveLength(3);
+    expect(screen.getByRole('link', { name: '000823' })).toHaveAttribute('href', '/workbench/stock/000823?as_of=2026-11-30&date=2026-11-30');
+    expect(api.getHome).toHaveBeenCalledTimes(1);
   });
 });

@@ -24,6 +24,7 @@ from src.services.broken_followup_service import (
     DEFAULT_LOOKBACK_DAYS as BROKEN_FOLLOWUP_DEFAULT_DAYS,
     DEFAULT_PER_DAY as BROKEN_FOLLOWUP_DEFAULT_PER_DAY,
 )
+from src.services.hot_board_service import DEFAULT_TOP as HOT_BOARD_DEFAULT_TOP
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +70,12 @@ HOME_REBUILD_MIN_INTERVAL = 60  # 同一 key 60s 内只排一次后台重建，�
 # 11：⑦披露缺数 / 回退显式待更新，区分本地未变与无新公告
 # 12：⑦ 行级 track_id / revision 真正写入（同代码多条长线假设取主跟踪）
 # 13：新增 sections.recent_breaks（近 N 日炸过板、今天涨停的交叉名单）
-HOME_CACHE_SCHEMA = 13
+# 14：热榜与涨停共用主营/业绩/客户订单线索及本地重复出现记录
+# 15：热榜读写共享自然日锚点，首页缓存区分最新回退与历史视图
+# 16：最新视图按今天已采集的业务/业绩/个股新闻补线索，历史视图仍按复盘日截止
+# 17：客户线索补正文同句、过滤异动公告模板否认，并保留原句
+# 18：⑦ 长线区补启动痕迹，没有启动的业绩改善票隐藏（2026-12-02）
+HOME_CACHE_SCHEMA = 18
 _HOME_MEMO: Dict[str, Any] = {}
 _HOME_REBUILD_LOCK = threading.Lock()
 _HOME_REBUILD_AT: Dict[str, float] = {}
@@ -118,7 +124,11 @@ def _home_cache_get(key: str, review_date: str, max_age: int) -> Optional[Dict[s
     if time.time() - path.stat().st_mtime > max_age:
         return None
     payload = _load_json(path)
-    if not payload or payload.get("schema") != HOME_CACHE_SCHEMA:
+    if (
+        not payload
+        or payload.get("schema") != HOME_CACHE_SCHEMA
+        or payload.get("_cache_key") != key
+    ):
         return None
     _HOME_MEMO[key] = (payload, time.monotonic())
     return {**payload, "cached": True, "cache_ttl_seconds": max_age}
@@ -126,6 +136,7 @@ def _home_cache_get(key: str, review_date: str, max_age: int) -> Optional[Dict[s
 
 def _home_cache_put(key: str, review_date: str, payload: Dict[str, Any]) -> None:
     payload["schema"] = HOME_CACHE_SCHEMA
+    payload["_cache_key"] = key
     payload["generated_at"] = datetime.now().isoformat(timespec="seconds")
     _HOME_MEMO[key] = (payload, time.monotonic())
     try:
@@ -947,6 +958,21 @@ def _schedule_home_rebuild(date_str: Optional[str]) -> bool:
     return True
 
 
+def _home_review_date(date_str: Optional[str]) -> tuple[str, Optional[str]]:
+    """缓存查找与后台组合共用复盘回退规则；不改变热榜的请求日期语义。"""
+    review_date = _latest_trade_date(date_str)
+    fallback_note = None
+    if date_str is None:
+        resolved = _fallback_review_date(review_date)
+        if resolved != review_date:
+            fallback_note = (
+                f"{review_date} 行情已同步但复盘产物还没生成，默认按最近一个有产物的交易日 {resolved} 展示；"
+                f"要看 {review_date} 可在日期框里手动选"
+            )
+            review_date = resolved
+    return review_date, fallback_note
+
+
 def _build_home(date_str: Optional[str] = None, *, refresh: bool = False) -> Dict[str, Any]:
     """首页入口：**只读缓存，永不在请求里冷算**。
 
@@ -959,8 +985,9 @@ def _build_home(date_str: Optional[str] = None, *, refresh: bool = False) -> Dic
     为什么不自算：冷算实测 15s（全市场日线 + 横截面），夜间链路又在抢 CPU，
     一旦同时在算就会顶穿前端超时，看起来像「页面挂了」。页面只负责看，不负责算。
     """
-    review_date = _latest_trade_date(date_str)
-    key = f"{_complete_trade_date(review_date)}|{review_date}"
+    review_date, _ = _home_review_date(date_str)
+    hot_anchor = _hot_board_anchor(date_str)
+    key = f"{_complete_trade_date(review_date)}|{review_date}|{hot_anchor}"
     if not refresh:
         cached = _home_cache_get(key, review_date, HOME_DISK_TTL)
         if cached:
@@ -995,19 +1022,16 @@ def _build_home(date_str: Optional[str] = None, *, refresh: bool = False) -> Dic
     }
 
 
-def _build_home_payload(date_str: Optional[str] = None) -> Dict[str, Any]:
-    review_date = _latest_trade_date(date_str)
-    fallback_note = None
-    if date_str is None:
-        resolved = _fallback_review_date(review_date)
-        if resolved != review_date:
-            fallback_note = (
-                f"{review_date} 行情已同步但复盘产物还没生成，默认按最近一个有产物的交易日 {resolved} 展示；"
-                f"要看 {review_date} 可在日期框里手动选"
-            )
-            review_date = resolved
+def _is_latest_view(date_str: Optional[str]) -> bool:
+    """最新视图（含显式选最新交易日）允许使用今天已采集的资料；更早日期按截止日。"""
+    return _latest_trade_date(date_str) >= _latest_trade_date()
+
+
+def _build_home_payload(date_str: Optional[str] = None, *, refresh_companies: bool = False) -> Dict[str, Any]:
+    review_date, fallback_note = _home_review_date(date_str)
     as_of = _complete_trade_date(review_date)
-    key = f"{as_of}|{review_date}"
+    hot_anchor = _hot_board_anchor(date_str)
+    key = f"{as_of}|{review_date}|{hot_anchor}"
 
     index = _methods_index(as_of)
     review = _market_review(review_date)
@@ -1052,7 +1076,6 @@ def _build_home_payload(date_str: Optional[str] = None) -> Dict[str, Any]:
     # 热榜快照允许按自然日（周六也有热度排名），行情证据才回落到上一交易日。
     today = date.today().isoformat()
     latest_trade = _latest_trade_date()
-    hot_anchor = today if review_date >= latest_trade else review_date
     news_anchor = today if review_date >= latest_trade else review_date
     hot_board_payload = _hot_board(hot_anchor, latest_trade=latest_trade)
     hot_codes = [
@@ -1100,6 +1123,16 @@ def _build_home_payload(date_str: Optional[str] = None) -> Dict[str, Any]:
     # 统一口径：复盘页不显示北交所（涨停/炸板的家数已由 market_review_service 在建池时
     # 剔除，这里负责热榜/聚焦池/强势票/策略精选等由各自产物文件来的行）。
     payload["sections"] = _drop_bse_stocks(payload["sections"])
+    from src.services.stock_discovery_service import attach_company_clues, refresh_company_sources
+
+    # 首页新增批量补资料仅夜间 CLI 显式开启；API 后台组合仍只读本地缓存。
+    if refresh_companies:
+        payload["limitations"].extend(refresh_company_sources(payload["sections"]))
+    # 最新视图允许用到今天已采集的资料（并在行内标注采集日）；历史视图仍按复盘日截止。
+    attach_company_clues(
+        payload["sections"],
+        business_as_of=today if _is_latest_view(date_str) else None,
+    )
     _home_cache_put(key, review_date, payload)
     return {**payload, "cached": False, "cache_ttl_seconds": 0}
 
@@ -1837,16 +1870,29 @@ def workbench_stock_news_refresh(
     }
 
 
+def _hot_board_anchor(date_str: Optional[str]) -> str:
+    """最新视图看自然日今天；历史视图看所选交易日，不受复盘产物回退影响。"""
+    today = date.today().isoformat()
+    if date_str is None:
+        return today
+    review_date = _latest_trade_date(date_str)
+    return today if review_date >= _latest_trade_date() else review_date
+
+
 @router.post("/hot-board/refresh")
 def workbench_hot_board_refresh(
     date_str: Optional[str] = Query(default=None, alias="date"),
-    top: int = Query(default=12, ge=3, le=50),
+    top: int = Query(default=HOT_BOARD_DEFAULT_TOP, ge=3, le=50),
     with_ai: bool = Query(default=True, alias="with_ai"),
 ) -> Dict[str, Any]:
     """按需重建今日热榜（盘中看热度变化时用）。
 
     热榜数据本身一直在变（人气榜实时刷新、飙升榜按当日排名跃迁），夜间步骤只生成一次快照，
     所以这里提供手动重建入口：抓取 + 概念集中度 + LLM 归纳，结果覆盖当日快照并清首页缓存。
+
+    写入的日期永远是页面上正在展示的那个锚点（见 ``_hot_board_anchor``），
+    且只允许刷「今天」：热榜是实时排名，事后的历史快照无法重建，拿今天的数据
+    去覆盖昨天的文件只会让历史页变成假的。
     """
     from src.services.hot_board_service import (
         attach_macro,
@@ -1857,17 +1903,33 @@ def workbench_hot_board_refresh(
         save_hot_board,
     )
 
-    as_of = (date_str or date.today().isoformat())[:10]
+    as_of = _hot_board_anchor(date_str)
+    today = date.today().isoformat()
+    if as_of != today:
+        return {
+            "ok": False,
+            "as_of": as_of,
+            "today": today,
+            "picked": 0,
+            "up_picked": 0,
+            "failures": [],
+            "reason": f"只能刷新今天（{today}）的热榜：{as_of} 是历史快照，事后的热度排名无法重建",
+        }
     payload = build_hot_board(as_of, top=top)
-    if with_ai and payload.get("rows"):
+    ok = bool(payload.get("rows") or payload.get("up_rows"))
+    if with_ai and ok:
         payload = attach_summary(payload, _hot_board_summary(payload))
         payload = attach_reasons(payload, _hot_board_reasons(payload))
         macro_note, catalysts, macro_src = generate_macro(payload)
         payload = attach_macro(payload, macro_note, catalysts, src=macro_src)
     path = save_hot_board(as_of, payload)
     _invalidate_home_cache()
+    failure = {} if ok else {
+        "reason": "；".join(payload.get("failures") or []) or "上游未返回热榜数据，请稍后重试",
+    }
     return {
-        "ok": bool(payload.get("rows")),
+        "ok": ok,
+        **failure,
         "as_of": as_of,
         "quote_date": payload.get("quote_date"),
         "picked": len(payload.get("rows") or []),
@@ -2155,6 +2217,7 @@ def _longterm_fingerprint(as_of: str, codes: Sequence[str], revisions: Sequence[
         "data/cache/earnings_divergence/yjbb_*.csv",
         "data/cache/profile/gdhs_detail_*.csv",
         "data/cache/reference/tushare_stock_basic_list.csv",
+        "config/workbench_longterm.json",
     ):
         for path in sorted(PROJECT_ROOT.glob(pattern)):
             try:
@@ -2162,7 +2225,11 @@ def _longterm_fingerprint(as_of: str, codes: Sequence[str], revisions: Sequence[
             except OSError:
                 continue
             stamps.append(f"{path.name}:{int(stat.st_mtime)}:{stat.st_size}")
-    return "|".join([as_of, ",".join(codes), ",".join(revisions), *stamps])
+    from src.services.longterm_launch import price_stamp
+
+    return "|".join(
+        [as_of, ",".join(codes), ",".join(revisions), price_stamp(codes, as_of), *stamps]
+    )
 
 
 def _longterm_changes(as_of: str, limit: int = 20) -> Dict[str, Any]:
@@ -2219,6 +2286,7 @@ def _build_longterm_changes(
 ) -> Dict[str, Any]:
     """真正建卡（冷路径）：只在缓存未命中或指纹变化时执行。"""
     from src.services.longterm_evidence import disclosure_state
+    from src.services.longterm_launch import launch_metrics
     from src.services.profile_card_service import build_profile_card
 
     track_map: Dict[str, Dict[str, Any]] = {}
@@ -2272,12 +2340,15 @@ def _build_longterm_changes(
     for code in codes[:limit]:
         base_row = track_map.get(code, {"code": code, "hypothesis_key": "", "hypothesis": ""})
         track = track_objects.get(code)
+        # 没有启动痕迹的业绩改善票不展示：保留跟踪记录，等它走出独立小阳线再出现。
+        launch = launch_metrics(code, as_of)
         try:
             card = build_profile_card(code, as_of=as_of)
             sections = card.get("sections") or {}
         except Exception as exc:  # noqa: BLE001 - 单票失败不阻断长线区
             rows.append({
                 **base_row, "evidence_status": "error", "evidence_reason": str(exc)[:120],
+                "launch": launch,
                 "disclosure": {"status": "error", "reason": "证据读取失败，待更新；请稍后重试"},
             })
             continue
@@ -2291,6 +2362,7 @@ def _build_longterm_changes(
                 "name": (basis.get("data") or {}).get("name"),
                 "industry": (basis.get("data") or {}).get("industry"),
                 "evidence_status": "ok",
+                "launch": launch,
                 "tracked": track is not None,
                 "disclosure": disclosure_state(service, track, sections=sections) if track is not None else {
                     "status": "not_tracked",
@@ -2327,16 +2399,39 @@ def _build_longterm_changes(
                 },
             }
         )
+    visible_rows = [
+        row
+        for row in rows
+        if not (
+            row.get("evidence_status") == "ok"
+            and (row.get("launch") or {}).get("state") == "none"
+        )
+    ]
+    visible_ids = {id(row) for row in visible_rows}
+    hidden_rows = [
+        {
+            "code": row.get("code"),
+            "name": row.get("name"),
+            "reason": (row.get("launch") or {}).get("reason"),
+        }
+        for row in rows
+        if id(row) not in visible_ids
+    ]
     return {
         "status": "ok",
-        "count": len(rows),
+        "count": len(visible_rows),
+        "visible_count": len(visible_rows),
+        "hidden_no_launch": len(hidden_rows),
+        "hidden_rows": hidden_rows[:8],
         "tracking_count": sum(len(item["review_tracks"]) for item in track_map.values()),
         "hypothesis_options": _longterm_hypothesis_options(),
         "default_review_days": _longterm_review_days(),
-        "rows": rows,
+        "rows": visible_rows,
         "limitation": "业绩按已公告报告期、机构按已披露十大流通股东；权重变化不等于主动加减仓；"
                       "「有新披露」= 有效披露日期前进且晚于人工复核时间；仅比较本地已缓存记录，"
-                      "缺失或日期回退不覆盖有效基线，缓存未变不代表已核实没有新公告",
+                      "缺失或日期回退不覆盖有效基线，缓存未变不代表已核实没有新公告；"
+                      "长线区只展示有启动痕迹的票（站上 MA20 且近 10 日走强/连续小阳线/涨停脉冲），"
+                      "长期横盘、没有启动的业绩改善票隐藏但保留跟踪，等启动后再观察",
     }
 
 

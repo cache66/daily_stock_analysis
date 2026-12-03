@@ -143,7 +143,8 @@ run_step ledger scripts/build_review_ledger.py --as-of "$board_date" || true
 # 季度披露数据（股东户数、机构持仓）不进周总结，留给月/季总结
 run_step weekly scripts/build_weekly_review.py --as-of "$board_date" || true
 # 首页缓存预热：让浏览器冷启动直接命中 data/cache/workbench
-run_step home scripts/build_workbench_home.py --date "$board_date" || true
+# 最终首页才按缓存有效期补公司资料；首屏预热和页面请求均不联网补采。
+run_step home scripts/build_workbench_home.py --date "$board_date" --refresh-companies || true
 # 炸板后跟踪（独立页面）：逐只拉资金流/炸板时段，现算很慢，夜间先落缓存
 run_step broken_followup scripts/build_broken_followup.py --date "$board_date" || true
 if (( sync_rc == 0 && regime_rc == 0 && stats_rc == 0 )); then

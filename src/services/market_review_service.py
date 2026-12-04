@@ -646,11 +646,14 @@ def _match_board(
     industry: str,
     quotes: Dict[str, Dict[str, Any]],
     alias: Optional[Dict[str, List[str]]] = None,
+    *,
+    strict: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """涨停池行业名（东财截断版）匹配板块行情名。
 
     顺序：精确 → 归一化 → 显式别名 → 最长前缀/包含。匹配不到返回 None，
-    宁可留空也不猜。
+    宁可留空也不猜。``strict=True`` 只接受精确/归一化/显式别名，供事件卡
+    使用，避免把「综合交通枢纽」匹配到「综合」。
     """
     if not quotes or not str(industry or "").strip():
         return None
@@ -667,6 +670,8 @@ def _match_board(
             continue
         if any(_normalize_board_name(item) == target for item in alternatives):
             return quotes[board_name]
+    if strict:
+        return None
     best_name, best_len = None, 0
     for name in quotes:
         norm = _normalize_board_name(name)
@@ -718,6 +723,13 @@ def _sector_moves(
         )
     rows.sort(key=lambda item: (item["limit_up"], item["broken"]), reverse=True)
     return rows[:10]
+
+
+def board_quote(as_of: str, industry: str) -> Optional[Dict[str, Any]]:
+    """按精确行业名取同日完整板块行情；只读缓存，找不到返回 None。"""
+    cached = _load_board_cache(as_of) or {}
+    quotes = cached.get("quotes") or {}
+    return _match_board(industry, quotes, _load_board_alias(), strict=True)
 
 
 def _refresh_cached_board(cached: Dict[str, Any], as_of: str) -> Dict[str, Any]:

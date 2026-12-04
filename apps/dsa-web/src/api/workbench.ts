@@ -964,6 +964,78 @@ export type WorkbenchStrategyPicks = {
   note?: string;
 };
 
+/** 事件方向：对哪些板块/环节偏利好或偏利空，证据不足时明确写不明确。 */
+export type WorkbenchMarketEventDirection = {
+  verdict: string;
+  summary: string;
+  positive: string[];
+  negative: string[];
+  reason: string;
+  limits: string;
+  horizon: string;
+  confidence: string;
+};
+
+/** 同复盘日的重要事件；原文事实、产业结构与模型线索分开，不代表定价结论。 */
+export type WorkbenchMarketEvent = {
+  id: string;
+  title: string;
+  category: string;
+  /** 原文事实状态：confirmed / proposed / denied / announced / reported / unverified */
+  fact_status?: string;
+  fact_status_label?: string;
+  /** 上市关系单独判断：denied / no_comment / unverified */
+  listing_status?: string;
+  listing_status_label?: string;
+  group_evidence?: string;
+  listing_evidence?: string;
+  first_published_at: string;
+  last_published_at?: string;
+  /** P1 留存：本机首次生成该事件卡的时间（不是新闻发布时间） */
+  first_seen_at?: string;
+  /** 全部来源都在收盘后；混合来源时为 false，详情看 has_after_close */
+  after_close: boolean;
+  has_pre_market?: boolean;
+  has_lunch_break?: boolean;
+  has_intraday?: boolean;
+  has_after_close?: boolean;
+  fact: string;
+  sources: Array<{ title: string; published_at: string; source_label: string; after_close?: boolean; session?: string; url: string | null }>;
+  /** 方向：对哪些板块偏利好/偏利空；旧缓存可能没有这个字段 */
+  direction?: WorkbenchMarketEventDirection;
+  event_type?: string;
+  major_tier?: number;
+  impact: string;
+  checkpoints: string[];
+  risk: string;
+  observation: string;
+  stock_clues: Array<{
+    code: string; name: string; reason: string; in_watchlist: boolean;
+    source_title: string; source_url: string | null;
+  }>;
+  market: {
+    status: string;
+    note: string;
+    stocks: Array<{
+      code: string; name: string; kind: 'limit_up' | 'broken';
+      change_pct?: number | null; first_seal?: string | null;
+    }>;
+    sectors: Array<{
+      industry: string; board_change?: number | null; limit_up?: number | null; broken?: number | null;
+    }>;
+  };
+};
+
+export type WorkbenchMarketEvents = {
+  as_of: string;
+  status: 'ok' | 'limited' | 'pending';
+  reason?: string | null;
+  total: number;
+  items: WorkbenchMarketEvent[];
+  coverage: Array<{ label: string; status: string; count: number; reason?: string }>;
+  limitations: string[];
+};
+
 export type WorkbenchHome = {
   as_of: string;
   /** 复盘（涨停/炸板）所用交易日；日线未同步完时与 as_of 不同 */
@@ -983,6 +1055,7 @@ export type WorkbenchHome = {
   market: WorkbenchMarket;
   sections: {
     market_review: WorkbenchMarketReview;
+    important_events?: WorkbenchMarketEvents;
     /** 今日热榜：东财人气榜 + 飙升榜 + 热度关键词 + AI 归纳（只读快照） */
     hot_board?: WorkbenchHotBoard;
     /** 策略矩阵精选：业绩强势 / 百日新高 / 趋势龙头（只读矩阵产物，明细在个人策略页） */

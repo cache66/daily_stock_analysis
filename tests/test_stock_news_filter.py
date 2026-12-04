@@ -35,6 +35,18 @@ def _item(title: str, source: str = "eastmoney") -> dict:
     }
 
 
+def test_market_news_cache_writes_to_patched_dir(tmp_path, monkeypatch):
+    """save_news 的创建目录/写入/读取/回退必须共用同一个 CACHE_DIR。"""
+    from scripts import fetch_market_news as fetch
+
+    monkeypatch.setattr(fetch, "CACHE_DIR", tmp_path)
+    path = fetch.save_news("2026-11-19", {"as_of": "2026-11-19", "items": [], "total": 0})
+
+    assert path.parent == tmp_path
+    assert path.is_file()
+    assert fetch.load_news("2026-11-19", fallback_latest=True)["as_of"] == "2026-11-19"
+
+
 def test_edge_news_is_hidden(tmp_path, monkeypatch):
     """金饰克价 / ETF 净流入 这类边角新闻不能出现在展示列表里。"""
     _write_news(

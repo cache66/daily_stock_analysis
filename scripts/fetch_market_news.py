@@ -27,7 +27,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-CACHE_DIR = ROOT / "data" / "cache" / "market_news"
+from src.services.market_news_cache import CACHE_DIR  # noqa: E402
+
 DEFAULT_TOTAL = 60
 MAX_PER_SOURCE = 80
 # 新浪全球直播混杂大量海外资讯，默认不启用；显式 --sources 才带（并做过关键词过滤）。
@@ -334,6 +335,7 @@ def build_news(
 
 
 def cache_path(as_of: str) -> Path:
+    """使用本模块的 CACHE_DIR，保证测试 monkeypatch 后读写落到同一目录。"""
     return CACHE_DIR / f"news_{as_of.replace('-', '')}.json"
 
 

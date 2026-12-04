@@ -75,7 +75,11 @@ HOME_REBUILD_MIN_INTERVAL = 60  # 同一 key 60s 内只排一次后台重建，�
 # 16：最新视图按今天已采集的业务/业绩/个股新闻补线索，历史视图仍按复盘日截止
 # 17：客户线索补正文同句、过滤异动公告模板否认，并保留原句
 # 18：⑦ 长线区补启动痕迹，没有启动的业绩改善票隐藏（2026-12-02）
-HOME_CACHE_SCHEMA = 18
+# 19：同日重要事件，复用实时快讯与晚间快照，不随最新新闻锚点漂移
+# 20：重要事件补事实状态、盘前/交易/盘后时段、精确行业行情与首次留档
+# 21：集团/上市关系分开、午休时段、严格行业匹配、坏数据隔离
+# 22：重要事件只留重大门槛、补方向字段、当天归档兜底
+HOME_CACHE_SCHEMA = 22
 _HOME_MEMO: Dict[str, Any] = {}
 _HOME_REBUILD_LOCK = threading.Lock()
 _HOME_REBUILD_AT: Dict[str, float] = {}
@@ -1084,6 +1088,8 @@ def _build_home_payload(date_str: Optional[str] = None, *, refresh_companies: bo
         if row.get("code")
     ]
     hot_codes += [str(row.get("code")) for row in (review.get("limit_up") or []) if row.get("code")]
+    from src.services.market_event_service import build_market_events
+
     payload = {
         "schema": HOME_CACHE_SCHEMA,
         "as_of": as_of,
@@ -1094,6 +1100,11 @@ def _build_home_payload(date_str: Optional[str] = None, *, refresh_companies: bo
         "market": market,
         "sections": {
             "market_review": review,
+            "important_events": build_market_events(
+                review_date, review=review,
+                watch_codes=_watch_codes(payload_todos, payload_observe, payload_scan),
+                persist=_is_latest_view(date_str),
+            ),
             "hot_board": hot_board_payload,
             "strategy_picks": _strategy_picks(review_date),
             "strong_watch": _strong_watch(review_date),

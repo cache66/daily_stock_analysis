@@ -1,5 +1,5 @@
 {
-  "market_regime": "balanced",
+  "market_regime": "defensive",
   "defaults": {
     "include_signals": [
       "earnings",

@@ -1,293 +1,114 @@
 # AGENTS.md
 
-本文件用于约束本仓库的默认开发流程，目标是减少重复沟通、减少返工，并让改动和当前项目结构保持一致。
-
-如果本文件与仓库中的脚本、工作流、代码现状不一致，以实际可执行内容为准，并在相关改动中顺手修正文档，避免规则继续漂移。
+本文件是仓库 AI 协作与默认开发流程的唯一规则来源。若与脚本、工作流、代码现状不一致，以可执行现状为准，并在相关改动中顺手修正文档。
 
 ## 1. 硬规则
 
-- 遵循现有目录边界：
-  - 后端逻辑优先放在 `src/`、`data_provider/`、`api/`、`bot/`
-  - Web 前端改动在 `apps/dsa-web/`
-  - 桌面端改动在 `apps/dsa-desktop/`
-  - 部署与流水线改动在 `scripts/`、`.github/workflows/`、`docker/`
-- 未经明确确认，不执行 `git commit`、`git tag`、`git push`。
-- commit message 使用英文，不添加 `Co-Authored-By`。
-- 不写死密钥、账号、路径、模型名、端口或环境差异逻辑。
-- 优先复用现有模块、配置入口、脚本和测试，不新增平行实现。
-- 默认稳定性优先于“顺手优化”；非当前任务直接需要的重构、抽象和基础设施迁移一律克制。
-- 新增配置项时，必须同步更新 `.env.example` 和相关文档。
-- 涉及用户可见能力、CLI/API 行为、部署方式、通知方式、报告结构变化时，必须同步更新相关文档与 `docs/CHANGELOG.md`。
-- 修改报告格式、报告渲染效果或 Web UI 界面时，PR 描述必须附受影响报告 / 页面截图；涉及前后差异时优先附前后对比，无法截图时说明原因与替代可视证据。
-- Issue / PR 过程截图、审查截图、一次性验收截图和临时可视证据不得作为仓库文件合入；应放在 PR 描述、PR 评论、GitHub 附件、Actions artifact 或外部可访问证据链接中。产品长期文档确需保留的示意图除外，但文件名和文档语义必须脱离具体 issue / PR 编号。
-- `docs/CHANGELOG.md` 的 `[Unreleased]` 段使用**扁平格式**：每条独立一行，格式为 `- [类型] 描述`，类型取值：`新功能`/`改进`/`修复`/`文档`/`测试`/`chore`；**禁止在 `[Unreleased]` 内新增 `### 类目标题`**，以减少并发 PR 的 merge 冲突。发版时由 maintainer 汇总整理成带标题的正式格式。
-- `README.md` 只用于项目定位、核心能力总览、快速开始、主要入口、赞助/合作等首页级信息；非必要不更新 README，避免持续膨胀。
-- 更细的模块行为、页面交互、专题配置、排障说明、字段契约、实现语义和边界条件，优先更新对应 `docs/*.md` 或专题文档，不写入 README。
-- 变更中英双语文档之一时，需评估另一份是否需要同步；若未同步，交付说明里要写明原因。
-- 注释、docstring、日志文案以清晰准确为准，不强制要求英文，但应与文件语境保持一致。
+- 目录边界：后端 `src/`、`data_provider/`、`api/`、`bot/`；Web `apps/dsa-web/`；桌面端 `apps/dsa-desktop/`；部署与流水线 `scripts/`、`.github/workflows/`、`docker/`。
+- 未经明确确认，不执行 `git commit`、`git tag`、`git push`；commit message 用英文，不加 `Co-Authored-By`。
+- 不写死密钥、账号、路径、模型名、端口或环境差异逻辑；不新增平行实现，优先复用现有模块、配置入口、脚本和测试。
+- 稳定性优先于“顺手优化”：与当前任务无直接关系的重构、抽象和基础设施迁移一律克制。
+- 新增配置项必须同步 `.env.example` 与相关文档；配置语义变化时评估本地运行、Docker、GitHub Actions、API、Web、Desktop 的影响。
+- 用户可见能力、CLI/API 行为、部署方式、通知方式、报告结构变化，必须同步相关文档与 `docs/CHANGELOG.md`。
+- `docs/CHANGELOG.md` 的 `[Unreleased]` 用扁平格式：每条一行 `- [类型] 描述`，类型为 `新功能`/`改进`/`修复`/`文档`/`测试`/`chore`；禁止新增 `### 类目标题`（减少并发 PR merge 冲突），发版时由 maintainer 汇总成正式格式。
+- `README.md` 只放项目定位、核心能力总览、快速开始、主要入口、赞助/合作等首页级信息，非必要不更新；模块行为、页面交互、专题配置、排障说明、字段契约、实现语义和边界条件写入对应 `docs/*.md`。
+- 改动报告格式、报告渲染或 Web UI 时，PR 描述必须附受影响报告/页面截图，优先前后对比；无法截图时说明原因与替代可视证据。
+- Issue/PR 过程截图、审查截图、一次性验收截图不得入库，放 PR 描述/评论、GitHub 附件、Actions artifact 或外部链接；产品长期文档确需保留的示意图，文件名与语义必须脱离具体 issue/PR 编号。
+- 改动中英双语文档之一时，评估另一份是否同步；未同步须在交付说明写明原因。
+- 注释、docstring、日志文案以清晰准确为准，不强制英文，但应与文件语境一致。
 
-## 1.1 PR 标题规范（非阻断建议）
+### 1.1 PR 标题与贡献质量
 
-- 推荐使用 `<类型>: <修改内容>` 作为 PR 标题，例如 `fix: 修复大盘分析历史记录丢失`，优先类型为 `fix`/`feat`/`refactor`/`docs`/`chore`/`test`/`ci`。
-- 标题应描述实际变更内容，建议不添加 `[codex]`、`codex`、`autocode`、`copilot` 或其他工具/agent 来源前缀。
-- 该规范仅用于协作可读性与一致性提示，不应单独作为 review process blocker。
-
-## 1.2 贡献质量底线
-
-- 本仓库不接受以堆叠代码量、扩大 diff 面、补丁式响应 review 来替代真实设计收敛的 PR。
-- 贡献质量以是否解决明确问题、是否最小化影响面、是否保持现有契约一致、是否覆盖真实风险路径为准；不以新增行数、文件数量、功能宣传或“看起来完整”为准。
-- 请不要把本仓库当作低成本试验场、简历展示场或 contribution farming 场所。任何 PR 都必须证明作者理解当前系统契约，并完成基本自审、集成和验证。
-- 使用 AI 辅助开发本身不是问题；问题是提交 AI 生成后未经人工语义审查、未验证、未收敛的代码。此类 PR 会按低质量提交处理。
-- review 反馈后，不接受只在被指出的位置追加局部 patch。作者必须重新检查同一业务语义涉及的所有入口、配置、测试、文档、workflow 和用户可见路径。
-- 如果一个 PR 在多轮 review 后仍持续出现同类契约漂移、重复 fallback、测试绕过真实风险层、PR body 与实际 diff 不一致等问题，维护者可以要求关闭重做，而不是继续逐点 review。
+- PR 标题推荐 `<类型>: <修改内容>`（如 `fix: 修复大盘分析历史记录丢失`），类型优先 `fix`/`feat`/`refactor`/`docs`/`chore`/`test`/`ci`；不加 `[codex]`、`codex`、`autocode`、`copilot` 等工具/agent 前缀。仅作可读性建议，不作为 review 阻断项。
+- 贡献质量看是否解决明确问题、是否最小化影响面、是否保持现有契约、是否覆盖真实风险路径；不看新增行数、文件数量或功能宣传。不接受堆叠代码量、扩大 diff、补丁式响应 review 的 PR；多轮 review 后仍出现同类契约漂移、重复 fallback、测试绕过真实风险层、PR body 与 diff 不一致时，维护者可要求关闭重做。
+- 本仓库不是低成本试验场、简历展示场或 contribution farming 场所；PR 必须体现对现有契约的理解，并完成基本自审、集成与验证。AI 辅助开发本身不是问题，但未经人工语义审查、未验证、未收敛的 AI 生成代码按低质量提交处理。
+- 处理 review 反馈时：先逐条列出原问题与根因，再排查同一语义涉及的所有入口、配置、测试、文档、workflow 和用户可见路径，修复完整契约后再补回归测试或说明无法验证的原因，并同步更新 PR body；禁止只在被点名位置追加局部 patch。无法收敛时应说明需要拆分、关闭重做或确认新的最小范围，不得声称 ready for merge。
+- 用 broad fallback、静默降级或 `return False/None/[]` 掩盖不清晰契约，以及 mock 掉真实风险层只证明局部实现，均视为低质量改动。CI 通过只说明自动检查通过，不能替代人工语义收敛。
 
 ## 2. AI 协作资产治理
 
-- `AGENTS.md` 是仓库内 AI 协作规则的唯一真源。
-- `CLAUDE.md` 默认应指向 `AGENTS.md`；优先使用软链接。若本地环境无软链接权限，可退化为内容**仅为** `AGENTS.md` 的指针文件，用于兼容 Claude 生态。
-- `.github/copilot-instructions.md` 与 `.github/instructions/*.instructions.md` 是 GitHub Copilot / Coding Agent 的镜像或分层补充；若与本文件冲突，以 `AGENTS.md` 为准。
-- 仓库协作 skill 存放在 `.claude/skills/`，分析产物存放在 `.claude/reviews/`；前者可以入库，后者默认视为本地产物。
-- 根目录 `SKILL.md` 与 `docs/openclaw-skill-integration.md` 属于产品或外部集成说明，不是仓库协作规则真源。
-- 若未来新增 `.agents/skills/` 或其他 agent 专用目录，必须先明确单一真源，再通过脚本或镜像同步；禁止手工长期维护多份同义内容。
-- 修改 AI 协作治理资产时，执行：
-
-```bash
-python scripts/check_ai_assets.py
-```
+- `AGENTS.md` 是 AI 协作规则的唯一真源；与其他文件冲突时以本文件为准。
+- `CLAUDE.md` 指向 `AGENTS.md`：优先软链接，无权限时退化为内容仅为 `AGENTS.md` 的指针文件。
+- `.github/copilot-instructions.md` 与 `.github/instructions/*.instructions.md` 是 Copilot 的摘要或分层补充，不得与 `AGENTS.md` 冲突。
+- 协作 skill 在 `.claude/skills/`（可入库），分析产物在 `.claude/reviews/`（本地产物）。根目录 `SKILL.md` 与 `docs/openclaw-skill-integration.md` 属产品或外部集成说明，不是治理真源。
+- 新增 `.agents/skills/` 等 agent 专项目录前，先确定单一真源，再用脚本或镜像同步，禁止手工长期维护多份同义内容。
+- 修改 AI 协作治理资产后执行 `python scripts/check_ai_assets.py`。
 
 ## 3. 仓库速览
 
-- 项目定位：股票智能分析系统，覆盖 A 股、港股、美股。
-- 主流程：抓取数据 -> 技术分析/新闻检索 -> LLM 分析 -> 生成报告 -> 通知推送。
-- 关键入口：
-  - `main.py`：分析任务主入口
-  - `server.py`：FastAPI 服务入口
-  - `apps/dsa-web/`：Web 前端
-  - `apps/dsa-desktop/`：Electron 桌面端
-  - `.github/workflows/`：CI、发布、每日任务
-- 核心职责：
-  - `src/core/`：主流程编排
-  - `src/services/`：业务服务层
-  - `src/repositories/`：数据访问层
-  - `src/reports/`：报告生成
-  - `src/schemas/`：Schema / 数据结构
-  - `data_provider/`：多数据源适配与 fallback
-  - `api/`：FastAPI API
-  - `bot/`：机器人接入
-  - `scripts/`：本地脚本
-  - `.github/scripts/`：GitHub 自动化脚本
-  - `tests/`：pytest 测试
-  - `docs/`：文档与说明
+- 定位：A 股/港股/美股智能分析。主流程：抓取数据 → 技术分析/新闻检索 → LLM 分析 → 生成报告 → 通知推送。
+- 入口：`main.py`（分析任务）、`server.py`（FastAPI）、`apps/dsa-web/`、`apps/dsa-desktop/`、`.github/workflows/`。
+- 职责：`src/core/` 编排、`src/services/` 业务、`src/repositories/` 数据访问、`src/reports/` 报告、`src/schemas/` Schema、`data_provider/` 数据源与 fallback、`api/`、`bot/`、`scripts/`、`.github/scripts/`、`tests/`、`docs/`。
 
 ## 4. 常用命令
 
-### 运行应用
-
 ```bash
+# 运行（main.py 支持 --debug / --dry-run / --market-review / --schedule / --serve / --serve-only）
 python main.py
-python main.py --debug
-python main.py --dry-run
 python main.py --stocks 600519,hk00700,AAPL
-python main.py --market-review
-python main.py --schedule
-python main.py --serve
-python main.py --serve-only
 uvicorn server:app --reload --host 0.0.0.0 --port 8000
-```
 
-### 后端验证
-
-```bash
-pip install -r requirements.txt
-pip install flake8 pytest
+# 后端验证
+pip install -r requirements.txt && pip install flake8 pytest
 ./scripts/ci_gate.sh
 python -m pytest -m "not network"
 python -m py_compile <changed_python_files>
-```
 
-### Web / Desktop
+# Web / Desktop（Desktop 需先构建 Web）
+cd apps/dsa-web && npm ci && npm run lint && npm run build
+cd apps/dsa-desktop && npm install && npm run build
 
-```bash
-cd apps/dsa-web
-npm ci
-npm run lint
-npm run build
-
-cd ../dsa-desktop
-npm install
-npm run build
-```
-
-### PR / CI 证据
-
-```bash
-gh pr view <pr_number>
-gh pr checks <pr_number>
+# PR / CI 证据
+gh pr view <pr_number> && gh pr checks <pr_number>
 gh run view <run_id> --log-failed
 ```
 
 ## 5. 默认工作流
 
-1. 先判断任务类型：`fix / feat / refactor / docs / chore / test / review`
+1. 判定任务类型：`fix / feat / refactor / docs / chore / test / review`。
 2. 先读现有实现、配置、测试、脚本、工作流和文档，再动手修改。
-3. 识别改动边界：后端 / API / Web / Desktop / Workflow / Docs / AI 协作资产。
-4. 先判断是否命中高风险区域：配置语义、API / Schema、数据源 fallback、报告结构、认证、调度、发布流程、桌面端启动链路。
-5. 只做和当前任务直接相关的最小改动，不顺手夹带无关重构。
-6. 如果发现文档、脚本、工作流描述不一致，优先信任实际代码与工作流，再决定是否顺手修正文档。
-7. 若命中本地策略资产改动，按 `docs/个人策略文档/个人策略目录.md` §7“维护约定”逐项补齐记录，再执行验证。
-8. 改完后按下面的验证矩阵执行检查。
-9. 最终交付默认要说明：
-   - 改了什么
-   - 为什么这么改
-   - 验证情况
-   - 未验证项
-   - 风险点
-   - 回滚方式
+3. 识别改动边界（后端/API/Web/Desktop/Workflow/Docs/AI 资产）与高风险区域：配置语义、API/Schema、数据源 fallback、报告结构、认证、调度、发布流程、桌面端启动链路。
+4. 只做与当前任务直接相关的最小改动，不夹带无关重构。
+5. 命中本地策略资产改动时，按 `docs/个人策略文档/个人策略目录.md` §7“维护约定”逐项补齐记录，再执行验证。
+6. 按 §6 验证矩阵检查。
+7. 交付说明包含：改了什么、为什么这么改、验证情况、未验证项、风险点、回滚方式。
 
 ## 6. 验证矩阵
 
-### CI 覆盖原则
+CI（`.github/workflows/`）中 `ai-governance`（校验 `AGENTS.md`/`CLAUDE.md`/`.github` 指令/`.claude/skills` 关系）、`backend-gate`（`./scripts/ci_gate.sh`）、`docker-build`（Docker 构建与关键模块导入 smoke）、`web-gate`（前端改动时 `npm run lint` + `npm run build`）为阻断项；`network-smoke`（`pytest -m network` + `scripts/test.sh quick`）与 `pr-review` 为观测/辅助项。PR 已有 CI 结果可直接引用；CI 未覆盖或本地与 CI 差异较大时，补充说明本地验证与缺口。
 
-当前仓库 CI 主要包含：
-
-| 检查项 | 来源 | 说明 | 是否阻断 |
-| --- | --- | --- | --- |
-| `ai-governance` | `.github/workflows/ci.yml` | 校验 `AGENTS.md` / `CLAUDE.md` / `.github` 指令 / `.claude/skills` 关系 | 是 |
-| `backend-gate` | `.github/workflows/ci.yml` | 执行 `./scripts/ci_gate.sh` | 是 |
-| `docker-build` | `.github/workflows/ci.yml` | Docker 构建与关键模块导入 smoke | 是 |
-| `web-gate` | `.github/workflows/ci.yml` | 前端改动时执行 `npm run lint` + `npm run build` | 是（触发时） |
-| `network-smoke` | `.github/workflows/network-smoke.yml` | `pytest -m network` + `scripts/test.sh quick` | 否，观测项 |
-| `pr-review` | `.github/workflows/pr-review.yml` | PR 静态检查 + AI 审查 + 自动标签 | 否，辅助项 |
-
-若 PR 上已有对应 CI 结果，可直接引用 CI 结论；若 CI 未覆盖改动面，或本地与 CI 环境差异较大，需要补充说明本地验证与缺口。
-
-### 按改动面执行
-
-- Python 后端改动：
-  - 适用范围：`main.py`、`src/`、`data_provider/`、`api/`、`bot/`、`tests/`
-  - 优先执行：`./scripts/ci_gate.sh`
-  - 最低要求：`python -m py_compile <changed_python_files>`
-  - 若影响 API、任务编排、报告生成、通知发送、数据源 fallback、认证、调度，交付说明中要写明是否覆盖了对应路径。
-
-- Web 前端改动：
-  - 适用范围：`apps/dsa-web/`
-  - 默认执行：`cd apps/dsa-web && npm ci && npm run lint && npm run build`
-  - 若涉及 API 联调、路由、状态管理、Markdown/图表渲染或认证状态，交付说明中要明确说明联动面和未覆盖风险。
-
-- 桌面端改动：
-  - 适用范围：`apps/dsa-desktop/`、`scripts/run-desktop.ps1`、`scripts/build-desktop*.ps1`、`scripts/build-*.sh`、`docs/desktop-package.md`
-  - 默认执行：先构建 Web，再构建桌面端
-  - 如受平台限制未能完整验证，需要明确说明是否验证了 Web 构建产物、Electron 构建以及 Release 工作流影响。
-
-- API / Schema / 认证联动改动：
-  - 适用范围：`api/**`、`src/schemas/**`、`src/services/**`、`apps/dsa-web/**`、`apps/dsa-desktop/**`
-  - 至少覆盖对应后端验证 + 受影响客户端构建验证。
-  - 若涉及登录、Cookie、会话、轮询状态、字段增删或枚举变化，必须明确写出兼容性影响。
-
-- 文档与治理文件改动：
-  - 适用范围：`README.md`、`docs/**`、`AGENTS.md`、`.github/copilot-instructions.md`、`.github/instructions/**`、`.claude/skills/**`
-  - 不强制代码测试。
-  - 需确认命令、配置项、文件名、工作流名称与实际仓库一致。
-  - 改动 AI 协作治理资产时，执行 `python scripts/check_ai_assets.py`。
-
-- 工作流 / 脚本 / Docker 改动：
-  - 适用范围：`.github/**`、`scripts/**`、`docker/**`
-  - 运行最接近改动面的本地验证。
-  - 交付时说明影响了哪条流水线、发布路径或部署路径。
-  - 若未执行 Docker / GitHub Actions 相关验证，明确说明原因与潜在风险。
-
-- 网络或三方依赖相关改动：
-  - 先跑离线或确定性检查。
-  - 优先确认 timeout、retry、fallback、异常文案、降级路径是否仍然成立。
-  - 若未执行在线验证，必须明确写出原因。
+| 改动面 | 覆盖范围 | 验证与交付要求 |
+| --- | --- | --- |
+| Python 后端 | `main.py`、`src/`、`data_provider/`、`api/`、`bot/`、`tests/` | 优先 `./scripts/ci_gate.sh`，最低 `python -m py_compile <changed files>`；影响 API、任务编排、报告生成、通知发送、数据源 fallback、认证、调度时说明覆盖路径 |
+| Web | `apps/dsa-web/` | `npm ci && npm run lint && npm run build`；涉及 API 联调、路由、状态管理、Markdown/图表渲染、认证状态时说明联动面与未覆盖风险 |
+| 桌面端 | `apps/dsa-desktop/`、`scripts/run-desktop.ps1`、`scripts/build-desktop*.ps1`、`scripts/build-*.sh`、`docs/desktop-package.md` | 先构建 Web 再构建桌面端；受平台限制时说明是否验证了 Web 产物、Electron 构建与 Release 工作流影响 |
+| API/Schema/认证 | `api/**`、`src/schemas/**`、`src/services/**`、`apps/dsa-web/**`、`apps/dsa-desktop/**` | 后端验证 + 受影响客户端构建；涉及登录、Cookie、会话、轮询状态、字段增删或枚举变化时写明兼容性影响 |
+| 文档与治理 | `README.md`、`docs/**`、`AGENTS.md`、`.github/copilot-instructions.md`、`.github/instructions/**`、`.claude/skills/**` | 不强制代码测试，但需核对命令、配置项、文件名、工作流名与实际一致；治理资产执行 `python scripts/check_ai_assets.py` |
+| 工作流/脚本/Docker | `.github/**`、`scripts/**`、`docker/**` | 运行最接近改动面的本地验证；说明影响的流水线、发布或部署路径；未验证时说明原因与风险 |
+| 网络/三方依赖 | 相关模块 | 先跑离线确定性检查；确认 timeout、retry、fallback、异常文案、降级路径成立；未在线验证须说明原因 |
 
 ## 7. 稳定性护栏
 
-- 配置与运行入口：
-  - 修改 `.env` 语义、默认值、CLI 参数、服务启动方式、调度语义时，要同时评估本地运行、Docker、GitHub Actions、API、Web、Desktop 的影响。
-  - 新配置优先做到“不配置也可运行，配置后增强能力”，避免叠加开关和互斥模式。
-
-- 数据源与 fallback：
-  - 修改 `data_provider/` 时，要关注数据源优先级、失败降级、字段标准化、缓存与超时策略。
-  - 单一数据源失败不应拖垮整个分析流程，除非需求明确要求 fail-fast。
-
-- API / Web / Desktop 兼容：
-  - 改 API / Schema / 认证 / 报告载荷时，要同时检查后端、Web、Desktop 的兼容性。
-  - 默认优先追加字段、保留旧字段或提供兼容层，避免无提示破坏现有客户端。
-
-- 报告 / Prompt / 通知：
-  - 修改报告结构、Prompt、提取器、通知模板、机器人链路时，要检查上游输入与下游消费方是否仍兼容。
-  - 单一通知渠道失败不应拖垮整个分析主流程，除非需求明确要求 fail-fast。
-  - 修改 `src/services/image_stock_extractor.py` 中 `EXTRACT_PROMPT` 时，要在 PR 描述中附完整最新 prompt。
-
-- 工作流 / 发布 / 打包：
-  - 修改自动 tag、Release、Docker 发布、日常分析或桌面端打包流程时，要评估触发条件、产物路径、权限边界和回滚方式。
-  - 自动 tag 默认保持 opt-in：只有 commit title 含 `#patch`、`#minor`、`#major` 才触发版本号更新，除非需求明确要求改变发布策略。
+- **配置与运行入口**：改 `.env` 语义、默认值、CLI 参数、启动方式、调度语义时，同时评估本地、Docker、GitHub Actions、API、Web、Desktop；新配置做到“不配置也可运行，配置后增强能力”，避免叠加开关与互斥模式。
+- **数据源与 fallback**：改 `data_provider/` 时保持数据源优先级、失败降级、字段标准化、缓存与超时策略；单一数据源失败不得拖垮整个分析流程，除非需求明确要求 fail-fast。
+- **API/Web/Desktop 兼容**：改 API、Schema、认证、报告载荷时检查三端兼容；优先追加字段、保留旧字段或提供兼容层，避免无提示破坏现有客户端。
+- **报告/Prompt/通知**：改报告结构、Prompt、提取器、通知模板、机器人链路时检查上下游兼容；单一通知渠道失败不得拖垮主流程，除非明确要求 fail-fast；修改 `src/services/image_stock_extractor.py` 的 `EXTRACT_PROMPT` 时，PR 描述附完整最新 prompt。
+- **工作流/发布/打包**：改自动 tag、Release、Docker 发布、日常分析、桌面端打包流程时，评估触发条件、产物路径、权限边界与回滚方式；自动 tag 保持 opt-in，仅 commit title 含 `#patch`/`#minor`/`#major` 时更新版本号。
 
 ## 8. Issue / PR / Skill 工作流
 
-- 仓库内已有以下 skill，可优先复用：
-  - `.claude/skills/analyze-issue/SKILL.md`
-  - `.claude/skills/analyze-pr/SKILL.md`
-  - `.claude/skills/fix-issue/SKILL.md`
-- 如果任务明确是 issue 分析、PR 审查、issue 修复，优先按对应 skill 执行，并将产物保存到 `.claude/reviews/`。
-- skill 中的命令、模板、验证顺序和交付结构必须与 `AGENTS.md` 保持一致。
-- 每次进行 PR 创建 / 更新、PR 审查或 issue 分析前，必须先同步最新代码基线：先检查工作区状态并执行 `git fetch --all --prune`；若工作区干净且当前分支可 fast-forward，则执行 `git pull --ff-only`。如存在本地改动、冲突状态、未跟踪风险文件或无法 fast-forward，不得强行切分支、stash、reset 或覆盖本地状态；PR 审查 / issue 分析可改用已 fetch 的远端 refs/PR head 做分析，并在分析文档中明确记录未更新本地工作树的原因、当前本地 HEAD 与使用的远端基线；PR 创建 / 更新应先说明当前分支与目标基线差异，必要时请求用户确认 rebase、merge 或继续基于当前分支推进。
-- skill 默认优先读取 CI / 工作流证据，再决定是否补本地验证。
-- 除上述 PR 创建 / 更新、PR 审查 / issue 分析的安全 fast-forward 同步外，skill 不得默认执行 `git pull`、`git push`、`git tag`、`gh pr create` 等会改变远端或当前分支状态的操作；这些操作必须要求用户确认。
-- PR 审查默认顺序：
-  1. 必要性
-  2. 关联性
-  3. 标题建议（`<类型>: <修改内容>`，且不含工具/agent 前缀；不作为硬性阻断项）
-  4. 描述完整性（对照 `.github/PULL_REQUEST_TEMPLATE.md`）
-  5. 验证证据
-  6. 实现正确性
-  7. 合入判定
-- 对 `fix` 类 PR，必须说明：原问题、根因、修复点、回归风险。
-- 合入阻断条件：
-  - 正确性或安全性问题
-  - 阻断型 CI 未通过
-  - PR 描述与实际改动内容实质性矛盾
-  - 缺少回滚方案
-  - 反复出现未收敛的契约漂移、补丁堆叠或验证证据失真
-
-## 8.1 Review 反馈处理与补丁堆叠禁止
-
-当你处理 review 反馈时，禁止只在 reviewer 点名的位置追加局部 patch 后声称“已全部修复”。你必须先重新理解 reviewer 指出的业务契约，再检查同一语义涉及的所有入口、配置、测试、文档、workflow 和用户可见路径。
-
-收到 review 反馈后，必须按以下顺序处理：
-
-1. 逐条列出 reviewer 指出的原问题。
-2. 说明根因，不能只描述“改了哪几行”。
-3. 找出同一语义影响的所有相关路径，例如 runtime、API/Web、CLI、diagnostics、workflow、docs、tests。
-4. 修复完整契约，而不是只修复当前失败测试或当前评论行。
-5. 补充能覆盖 reviewer 反例的回归测试、最终入口验证，或明确说明无法验证的原因。
-6. 同步更新 PR body，保证 scope、验证结果、兼容性、风险和回滚方案与当前 head 一致。
-
-如果你无法完成上述收敛，不要继续堆叠补丁，不要声称 ready for merge。应主动说明当前 PR 需要拆分、关闭重做，或请求维护者确认新的最小范围。
-
-以下行为会被视为低质量 PR：
-
-- 用 broad fallback、静默降级、`return False/None/[]` 掩盖不清晰的契约。
-- 测试 mock 掉真实风险层，只证明局部实现通过。
-- CI 通过后声称问题已关闭，但没有覆盖 reviewer 指出的反例。
-- PR body 与实际 diff、验证结果或兼容风险不一致。
-- review 后继续追加零散 patch，而不是重新收敛完整语义。
-- 同一业务语义在 runtime、Web/API、docs、workflow、tests 中表现不一致。
-
-CI 通过只能说明自动检查通过，不能替代人工语义收敛，也不能单独证明 reviewer 指出的反例已经关闭。
+- 优先复用 `.claude/skills/` 下的 `analyze-issue`、`analyze-pr`、`fix-issue`；产物存 `.claude/reviews/`；skill 中的命令、模板、验证顺序、交付结构必须与 `AGENTS.md` 一致。
+- 同步基线：PR 创建/更新、PR 审查、issue 分析前先执行 `git fetch --all --prune`；工作区干净且可 fast-forward 时执行 `git pull --ff-only`。存在本地改动、冲突、缺少 upstream 或不可 fast-forward 时，不得切换分支、stash、reset 或覆盖本地状态；改用已 fetch 的远端 refs/PR head 分析，并记录未更新工作树的原因、本地 HEAD 与使用的远端基线；PR 创建/更新先说明分支与目标基线差异，必要时请用户确认 rebase、merge 或继续基于当前分支。
+- skill 默认先读 CI/工作流证据，再决定是否补本地验证。
+- 除上述安全 fast-forward 同步外，skill 不得默认执行 `git pull`、`git push`、`git tag`、`gh pr create` 等改变远端或分支状态的操作，必须要求用户确认。
+- PR 审查顺序：必要性 → 关联性 → 标题建议（非阻断）→ 描述完整性（对照 `.github/PULL_REQUEST_TEMPLATE.md`）→ 验证证据 → 实现正确性 → 合入判定。
+- `fix` 类 PR 必须说明：原问题、根因、修复点、回归风险。
+- 合入阻断条件：正确性或安全性问题；阻断型 CI 未通过；PR 描述与实际改动实质性矛盾；缺少回滚方案；反复出现未收敛的契约漂移、补丁堆叠或验证证据失真。
 
 ## 9. 交付与发布
 
-- 默认交付结构：
-  - `改了什么`
-  - `为什么这么改`
-  - `验证情况`
-  - `未验证项`
-  - `风险点`
-  - `回滚方式`
-- 如果是 `docs` 任务，可直接写：`Docs only, tests not run`，但仍需说明是否核对了命令和文件名。
-- 涉及本地策略资产的任务，交付说明需明确本次留痕落点：`docs/个人策略文档/个人策略目录.md`、`docs/AI_MODIFICATION_LOG.md`、`docs/CHANGELOG.md`。
-- 自动 tag 默认不触发，只有 commit title 包含 `#patch`、`#minor`、`#major` 才会触发版本号更新。
-- 手动打 tag 必须使用 annotated tag。
+- 交付说明默认结构：改了什么、为什么这么改、验证情况、未验证项、风险点、回滚方式。
+- `docs` 任务可写 `Docs only, tests not run`，但仍需核对命令与文件名。
+- 涉及本地策略资产时，说明留痕落点：`docs/个人策略文档/个人策略目录.md`、`docs/AI_MODIFICATION_LOG.md`、`docs/CHANGELOG.md`。
+- 自动 tag 默认不触发，仅 commit title 含 `#patch`/`#minor`/`#major` 时更新版本号；手动打 tag 必须使用 annotated tag。
 - 用户可见变更优先通过 PR 合入，并补齐 label 与验证说明。

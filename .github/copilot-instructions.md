@@ -1,38 +1,22 @@
 # Repository Instructions
 
-Canonical source: [`AGENTS.md`](../AGENTS.md).
+Canonical source: [`AGENTS.md`](../AGENTS.md). If anything in this file conflicts with `AGENTS.md`, follow `AGENTS.md`. `CLAUDE.md` points to the same document; repository collaboration skills live in `.claude/skills/`.
 
-If any instruction in this file conflicts with `AGENTS.md`, follow `AGENTS.md`.
+## Hard Rules
 
-## Core Rules
-
-- Respect directory boundaries:
-  - Backend: `src/`, `data_provider/`, `api/`, `bot/`
-  - Web: `apps/dsa-web/`
-  - Desktop: `apps/dsa-desktop/`
-  - Deployment/workflows: `scripts/`, `.github/workflows/`, `docker/`
-- Do not run `git commit`, `git tag`, or `git push` without explicit user confirmation.
-- Before creating/updating PRs, PR review, or issue analysis, refresh the latest code baseline with `git fetch --all --prune`; if the worktree is clean and the current branch can fast-forward, run `git pull --ff-only`. If local changes, conflicts, missing upstream, or non-fast-forward history make that unsafe, do not stash/reset/overwrite local state; analyze against fetched remote refs or record the baseline gap before proceeding.
-- PR titles should use `<type>: <change summary>` such as `fix: 修复大盘分析历史记录丢失`; use `fix`/`feat`/`refactor`/`docs`/`chore`/`test`/`ci` where possible, and avoid `[codex]`, `codex`, `autocode`, `copilot`, or other tool/agent source prefixes. Treat this as process guidance and do not use title format mismatches as a hard review blocker.
-- Do not hardcode secrets, accounts, ports, model names, absolute environment-specific paths, or environment-specific branches.
-- Reuse existing modules, configuration entrypoints, scripts, and tests instead of adding parallel implementations.
-- For user-visible behavior changes, CLI/API changes, deployment changes, notification changes, or report-structure changes, update the relevant docs and `docs/CHANGELOG.md`.
-- In `docs/CHANGELOG.md`, the `[Unreleased]` section uses a **flat format**: one line per entry formatted as `- [type] description`, where type is one of `新功能`/`改进`/`修复`/`文档`/`测试`/`chore`. **Do not add `### category headers` inside `[Unreleased]`** to minimize merge conflicts in concurrent PRs. A maintainer will reorganize into the full categorized format at release time.
-- Use `README.md` only for project positioning, high-level capabilities, quick start, main entrypoints, and sponsorship/cooperation information; avoid updating README unless the change is homepage-level.
-- Put detailed module behavior, page interaction, topic configuration, troubleshooting, field contracts, implementation semantics, and edge cases in the appropriate `docs/*.md` file instead of README.
-- When config semantics change, sync `.env.example` and assess impact on local runs, Docker, GitHub Actions, API, Web, and Desktop.
+- Directory boundaries: backend `src/`, `data_provider/`, `api/`, `bot/`; web `apps/dsa-web/`; desktop `apps/dsa-desktop/`; deployment and workflows `scripts/`, `.github/workflows/`, `docker/`.
+- Never run `git commit`, `git tag`, or `git push` without explicit user confirmation. Commit messages in English, no `Co-Authored-By`.
+- No hardcoded secrets, accounts, ports, model names, absolute environment-specific paths, or environment-specific branches. Reuse existing modules, config entrypoints, scripts, and tests instead of parallel implementations.
+- Before PR creation/update, PR review, or issue analysis: run `git fetch --all --prune`, and `git pull --ff-only` only when the worktree is clean and fast-forward is possible. Never stash/reset/overwrite local state; analyze against fetched remote refs and record the baseline gap instead.
+- Config changes sync `.env.example`. User-visible, CLI/API, deployment, notification, or report-structure changes update the relevant docs and `docs/CHANGELOG.md`; `[Unreleased]` entries stay flat as `- [类型] 描述` with no `###` category headers.
+- `README.md` stays homepage-level; detailed behavior, configuration, and troubleshooting belong in `docs/*.md`.
+- Never commit issue/PR screenshots or one-off visual evidence; keep them in the PR description or comments, GitHub attachments, Actions artifacts, or external links.
+- PR titles use `<type>: <change summary>` without tool/agent prefixes (non-blocking guidance).
 
 ## Validation
 
-- Backend changes: prefer `./scripts/ci_gate.sh`; at minimum run `python -m py_compile` on changed Python files and the closest deterministic tests.
-- Web changes: run `cd apps/dsa-web && npm ci && npm run lint && npm run build`.
-- Desktop changes: build web first, then desktop if feasible.
-- Review work should prioritize CI evidence (`gh pr checks`, workflow logs) before re-running local validation.
-- AI governance changes: run `python scripts/check_ai_assets.py`.
-
-## AI Asset Governance
-
-- `AGENTS.md` is the single source of truth for repository AI collaboration rules.
-- `CLAUDE.md` should point to `AGENTS.md`; prefer a symlink, but a plain-text pointer file containing exactly `AGENTS.md` is acceptable when local symlink privileges are unavailable.
-- Use `.github/instructions/*.instructions.md` for path-specific guidance.
-- Current repository collaboration skills live in `.claude/skills/`; keep them aligned with `AGENTS.md`.
+- Backend: prefer `./scripts/ci_gate.sh`; at minimum `python -m py_compile` on changed files plus the closest deterministic tests.
+- Web: `cd apps/dsa-web && npm ci && npm run lint && npm run build`.
+- Desktop: build web first, then desktop.
+- AI governance assets: `python scripts/check_ai_assets.py`.
+- Prefer CI evidence (`gh pr checks`, workflow logs) before re-running local validation.

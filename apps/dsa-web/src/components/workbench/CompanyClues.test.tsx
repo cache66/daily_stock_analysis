@@ -1,7 +1,7 @@
 import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { WorkbenchCompanyClues } from '../../api/workbench';
-import { CompanyClues } from './CompanyClues';
+import { CompanyClueFacts, CompanyClueMore, CompanyClues } from './CompanyClues';
 
 afterEach(cleanup);
 
@@ -36,6 +36,16 @@ describe('榜单公司线索', () => {
     expect(screen.getByText(/待核验，以下标题不代表关系或订单成立/)).toBeInTheDocument();
     // 未披露境内占比时不把余额自动当作境内收入。
     expect(screen.queryByText(/境内 60.0%/)).not.toBeInTheDocument();
+  });
+
+  it('热榜行内用一行式事实，不丢「更多」明细', () => {
+    render(<><CompanyClueFacts clues={sample} /><CompanyClueMore clues={sample} /></>);
+    expect(screen.getByText(/覆铜板与线路板/)).toBeInTheDocument();
+    expect(screen.getByText(/境外 40.0%/)).toBeInTheDocument();
+    const details = document.querySelector('details');
+    expect(details).not.toBeNull();
+    expect(details).not.toHaveAttribute('open');
+    expect(screen.getByText(/营收同比 18.1% \/ 净利同比 -7.0%/)).toBeInTheDocument();
   });
 
   it('缺数据、未知公告日、坏链接都不冒充已验证资料', () => {

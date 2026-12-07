@@ -5,6 +5,7 @@ import { RefreshCw } from 'lucide-react';
 import { AppPage, Badge, Card, InlineAlert, Loading, PageHeader } from '../components/common';
 import { TrackReviewActions, TrackReviewFeedback } from '../components/workbench/TrackReviewActions';
 import { useTrackReviewActions } from '../hooks/useTrackReviewActions';
+import { useWorkbenchBack } from '../hooks/useWorkbenchBack';
 import {
   workbenchApi,
   type WorkbenchCardSection,
@@ -361,6 +362,7 @@ function CloseLine({ bars }: { bars: WorkbenchKline['bars'] }) {
 export const StockProfilePage: React.FC = () => {
   const { code = '' } = useParams();
   const [searchParams] = useSearchParams();
+  const goBack = useWorkbenchBack();
   const asOf = searchParams.get('as_of') ?? undefined;
   const returnDate = searchParams.get('date') ?? asOf;
   const [profile, setProfile] = useState<WorkbenchProfile | null>(null);
@@ -421,6 +423,7 @@ export const StockProfilePage: React.FC = () => {
           <div className="flex items-center gap-2">
             <Link
               to={`/workbench${returnDate ? `?date=${returnDate}` : ''}`}
+              onClick={goBack}
               className="inline-flex items-center gap-1 rounded-md border border-input px-2 py-1 text-sm hover:bg-accent"
             >
               ← 返回工作台

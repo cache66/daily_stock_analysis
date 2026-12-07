@@ -9,11 +9,13 @@ import {
   type WorkbenchMethodDetail,
   type WorkbenchMethodSummary,
 } from '../api/workbench';
+import { useWorkbenchBack } from '../hooks/useWorkbenchBack';
 
 const pct = (value?: number | null, digits = 1) => (value === null || value === undefined ? '—' : `${(value * 100).toFixed(digits)}%`);
 
 export const ShortlinePage: React.FC = () => {
   const [params, setParams] = useSearchParams();
+  const goBack = useWorkbenchBack();
   const methodId = params.get('method') ?? '';
   const date = params.get('date') ?? '';
   const [resolvedDate, setResolvedDate] = useState('');
@@ -63,6 +65,7 @@ export const ShortlinePage: React.FC = () => {
           <div className="flex flex-wrap items-center gap-2">
             <Link
               to={`/workbench${date || resolvedDate ? `?date=${date || resolvedDate}` : ''}`}
+              onClick={goBack}
               className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-input px-2 py-1 text-sm hover:bg-accent"
             >
               ← 返回工作台

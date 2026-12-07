@@ -9,6 +9,7 @@ import {
   type WorkbenchFollowupRow,
   type WorkbenchTrackProgress,
 } from '../api/workbench';
+import { useWorkbenchBack } from '../hooks/useWorkbenchBack';
 
 // 逐日走势展示的列数（与后端观察窗口 OBSERVE_WINDOW_DAYS 对应）
 const DAY_COLUMNS = 5;
@@ -255,6 +256,7 @@ const FollowupTable: React.FC<{
 
 export const BrokenFollowupPage: React.FC = () => {
   const [params, setParams] = useSearchParams();
+  const goBack = useWorkbenchBack();
   const initialDate = params.get('date') ?? '';
   const initialDays = Number(params.get('days')) || DEFAULT_LOOKBACK;
   const [date, setDate] = useState(initialDate);
@@ -306,6 +308,7 @@ export const BrokenFollowupPage: React.FC = () => {
           <div className="flex flex-wrap items-center gap-2">
             <Link
               to="/workbench"
+              onClick={goBack}
               className="inline-flex items-center gap-1 rounded-md border border-input px-2 py-1 text-sm hover:bg-accent"
             >
               ← 返回每日复盘

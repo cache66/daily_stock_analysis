@@ -51,6 +51,7 @@ function renderPage(element: React.ReactNode, url: string, path = '*') {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  sessionStorage.clear();
   api.getHome.mockResolvedValue(home());
   api.getLongtermHypotheses.mockResolvedValue({ hypotheses: [], default_review_days: 90 });
   api.reviewTrack.mockResolvedValue({ ok: true, track_id: track.track_id, action_id: 'action-1', revision: 4 });
@@ -321,10 +322,38 @@ describe('热榜与涨停共用公司线索', () => {
     payload.sections.hot_board = { status: 'ok', as_of: '2026-11-30', rows: [{ ...row, rank: 1 }], up_rows: [{ ...row, rank_jump: 100 }], hot_concepts: [] };
     api.getHome.mockResolvedValue(payload);
     renderPage(<WorkbenchPage />, '/workbench?date=2026-11-30');
-    expect(await screen.findAllByText(/线路板与覆铜板/)).toHaveLength(3);
-    expect(screen.getAllByRole('link', { name: '样本电子：尚未向某客户供货' })).toHaveLength(3);
-    expect(screen.getAllByText(/营收同比 18.1% \/ 净利同比 26.2%/)).toHaveLength(3);
+    expect(await screen.findAllByText(/线路板与覆铜板/)).toHaveLength(2); // ④ 涨停 + 人气榜；飙升榜只留排名/涨幅/跃迁
+    expect(screen.getAllByRole('link', { name: '样本电子：尚未向某客户供货' })).toHaveLength(2);
+    expect(screen.getAllByText(/营收同比 18.1% \/ 净利同比 26.2%/)).toHaveLength(2);
     expect(screen.getByRole('link', { name: '000823' })).toHaveAttribute('href', '/workbench/stock/000823?as_of=2026-11-30&date=2026-11-30');
     expect(api.getHome).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('从独立页面返回时恢复滚动位置', () => {
+  it('POP 返回时按 history entry 恢复 scrollY', async () => {
+    const originalScrollTo = window.scrollTo;
+    const originalRaf = window.requestAnimationFrame;
+    const scrollTo = vi.fn();
+    Object.defineProperty(window, 'scrollTo', { value: scrollTo, configurable: true, writable: true });
+    Object.defineProperty(window, 'requestAnimationFrame', {
+      value: (cb: FrameRequestCallback) => { cb(0); return 1; },
+      configurable: true,
+      writable: true,
+    });
+    sessionStorage.setItem('workbench-scroll:default', '1200');
+    renderPage(<WorkbenchPage />, '/workbench');
+    await waitFor(() => expect(scrollTo).toHaveBeenCalledWith({ top: 1200 }));
+    Object.defineProperty(window, 'scrollTo', { value: originalScrollTo, configurable: true, writable: true });
+    Object.defineProperty(window, 'requestAnimationFrame', { value: originalRaf, configurable: true, writable: true });
+  });
+
+  it('离开页面时把当前 scrollY 写进 sessionStorage，供返回时使用', async () => {
+    Object.defineProperty(window, 'scrollY', { value: 880, configurable: true });
+    const view = renderPage(<WorkbenchPage />, '/workbench');
+    await waitFor(() => expect(api.getHome).toHaveBeenCalled());
+    view.unmount();
+    expect(sessionStorage.getItem('workbench-scroll:default')).toBe('880');
+    Object.defineProperty(window, 'scrollY', { value: 0, configurable: true });
   });
 });

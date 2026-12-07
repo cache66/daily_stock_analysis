@@ -5,6 +5,7 @@ import { CalendarDays, RefreshCw } from 'lucide-react';
 import { AppPage, Badge, Card, Loading, PageHeader } from '../components/common';
 import { workbenchApi, type WorkbenchHome } from '../api/workbench';
 import { useTrackReviewActions } from '../hooks/useTrackReviewActions';
+import { useWorkbenchBack } from '../hooks/useWorkbenchBack';
 import { TrackReviewActions, TrackReviewFeedback } from '../components/workbench/TrackReviewActions';
 
 function pctRaw(value?: number | null, digits = 2): string {
@@ -21,6 +22,7 @@ function pctRaw(value?: number | null, digits = 2): string {
  */
 const WorkbenchResearchPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
+  const goBack = useWorkbenchBack();
   const date = searchParams.get('date') ?? '';
   const [data, setData] = useState<WorkbenchHome | null>(null);
   const [loading, setLoading] = useState(true);
@@ -112,6 +114,7 @@ const WorkbenchResearchPage: React.FC = () => {
             <Link
               className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-input px-2 py-1 text-sm text-primary hover:bg-accent"
               to={`/workbench${contextDate ? `?date=${contextDate}` : ''}`}
+              onClick={goBack}
             >
               返回每日复盘
             </Link>

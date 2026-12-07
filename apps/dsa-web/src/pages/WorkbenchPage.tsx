@@ -1,6 +1,6 @@
 import type React from 'react';
-import { Fragment, useCallback, useEffect, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Link, useLocation, useNavigationType, useSearchParams } from 'react-router-dom';
 import { ArrowRight, CalendarDays, RefreshCw } from 'lucide-react';
 import { AppPage, Badge, Card, InlineAlert, Loading, PageHeader, Tooltip } from '../components/common';
 import {
@@ -11,7 +11,7 @@ import {
 } from '../api/workbench';
 import { useTrackReviewActions } from '../hooks/useTrackReviewActions';
 import { TrackReviewActions, TrackReviewFeedback } from '../components/workbench/TrackReviewActions';
-import { CompanyClues } from '../components/workbench/CompanyClues';
+import { CompanyClueFacts, CompanyClueMore, CompanyClues } from '../components/workbench/CompanyClues';
 import { ImportantEvents } from '../components/workbench/ImportantEvents';
 import { focusReasonText, lhbTag, limitStatText, slowClimbFlowText, wanText } from './workbenchDisplay';
 
@@ -205,6 +205,11 @@ const Sparkline: React.FC<{ points?: number[] }> = ({ points }) => {
 
 export const WorkbenchPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
+  const location = useLocation();
+  const navigationType = useNavigationType();
+  const scrollRestored = useRef(false);
+  // ⑤ 炸板跟踪 / 研究跟踪 / 短线方法 / 个股页都是独立路由：返回时把滚动位置放回原处
+  const scrollKey = `workbench-scroll:${location.key}`;
   const date = searchParams.get('date') ?? '';
   const [data, setData] = useState<WorkbenchHome | null>(null);
   const [loading, setLoading] = useState(true);
@@ -229,6 +234,39 @@ export const WorkbenchPage: React.FC = () => {
   const [brokenSort, setBrokenSort] = useState<SortState>({ key: 'break_count', dir: 'desc' });
   // 页面只读缓存：新日期还没生成时后端返回 pending，这里每 3 秒自动问一次（上限 20 次）
   const [pendingTries, setPendingTries] = useState(0);
+
+  // 离开页面时记住当前滚动位置（按 history entry）。必须用 layout cleanup：
+  // 路由切到独立页面后文档变短，浏览器会把 scrollY 夹到 0，passive cleanup 拿到的就是 0。
+  useLayoutEffect(() => {
+    const key = scrollKey;
+    return () => {
+      try {
+        sessionStorage.setItem(key, String(window.scrollY));
+      } catch {
+        // 隐私模式禁用存储时忽略：最多回到顶部，不影响功能
+      }
+    };
+  }, [scrollKey]);
+
+  useEffect(() => {
+    if (scrollRestored.current) return;
+    if (navigationType !== 'POP') {
+      scrollRestored.current = true;
+      return;
+    }
+    // pending 时页面只渲染进度占位，等正文出来再滚，否则 document 高度不够会被夹到顶部
+    if (!data || data.pending) return;
+    scrollRestored.current = true;
+    let saved = 0;
+    try {
+      saved = Number(sessionStorage.getItem(scrollKey) ?? '');
+    } catch {
+      saved = 0;
+    }
+    if (!Number.isFinite(saved) || saved <= 0) return;
+    const frame = globalThis.requestAnimationFrame(() => window.scrollTo({ top: saved }));
+    return () => globalThis.cancelAnimationFrame(frame);
+  }, [data, navigationType, scrollKey]);
 
   const load = useCallback(async (force = false) => {
     setLoading(true);
@@ -506,11 +544,16 @@ export const WorkbenchPage: React.FC = () => {
             ) : null}
           </Card>
 
-          <Card title="② 板块：谁在带，谁在崩">
+          <Card title="② 板块：谁在带，谁在崩（默认收起）">
             {review.sectors.length === 0 ? (
               <p className="text-sm text-muted-foreground">今日没有可统计的涨停板块。</p>
             ) : (
-              <table className="w-full text-left text-xs">
+              <details>
+                <summary className="cursor-pointer text-xs text-muted-foreground">
+                  按涨停家数列出前 {review.sectors.length} 个行业，点开看板块涨幅、炸板与领涨股
+                </summary>
+                <div className="mt-2">
+                  <table className="w-full text-left text-xs">
                 <thead className="text-muted-foreground">
                   <tr>
                     <th className="py-1">行业（涨停池口径）</th>
@@ -540,10 +583,12 @@ export const WorkbenchPage: React.FC = () => {
                   ))}
                 </tbody>
               </table>
+                </div>
+                <p className="mt-2 text-xs text-muted-foreground">
+                  口径：涨停家数来自东财涨停池「所属行业」（截断名），板块涨幅/涨跌家数/领涨股来自东财行业板块当日行情，按名称最长前缀匹配；两者分类不完全一致。列表按涨停家数取前几，不等于全市场只有这些行业有涨停。
+                </p>
+              </details>
             )}
-            <p className="mt-2 text-xs text-muted-foreground">
-              口径：涨停家数来自东财涨停池「所属行业」（截断名），板块涨幅/涨跌家数/领涨股来自东财行业板块当日行情，按名称最长前缀匹配；两者分类不完全一致。
-            </p>
           </Card>
 
           <Card title={review.broken.length > 0 ? `③ 今天炸板的 ${review.broken.length} 只（表头可点排序）` : '③ 今天没有炸板'}>
@@ -1067,6 +1112,41 @@ export const WorkbenchPage: React.FC = () => {
                               ? `这一组这次没抓到：${(hot.failures ?? []).slice(0, 2).join('；')}`
                               : '这一组今天为空'}
                           </p>
+                        ) : group.isUp ? (
+                          <div className="overflow-x-auto">
+                            <table className="w-full min-w-[24rem] text-left text-xs [&_th]:pr-3 [&_td]:pr-3">
+                              <thead className="text-muted-foreground">
+                                <tr>
+                                  <th className="py-0.5">#</th>
+                                  <th>股票</th>
+                                  <th>涨幅</th>
+                                  <th title="较昨日排名提升位数">跃迁</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {group.rows.map((row, index) => (
+                                  <tr key={`${group.title}-${row.code}`} className="border-t border-border/40">
+                                    <td className="py-0.5 text-muted-foreground">{index + 1}</td>
+                                    <td className="py-0.5 whitespace-nowrap">
+                                      <Link
+                                        className="font-medium text-primary hover:underline"
+                                        to={`/workbench/stock/${row.code}?as_of=${data.as_of}&date=${contextDate}`}
+                                      >
+                                        {row.name}
+                                      </Link>
+                                      <span className="ml-1 text-[11px] text-muted-foreground">{row.code}</span>
+                                    </td>
+                                    <td className={(row.change_pct ?? 0) >= 0 ? 'py-0.5 text-rose-600' : 'py-0.5 text-emerald-600'}>
+                                      {row.change_pct == null ? '—' : `${row.change_pct.toFixed(2)}%`}
+                                    </td>
+                                    <td className="py-0.5 text-amber-600">
+                                      {row.rank_jump == null ? '—' : `+${row.rank_jump}`}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
                         ) : (
                           <div>
                             <p className="mb-1 text-[11px] text-muted-foreground sm:hidden">左右滑动查看公司线索。</p>
@@ -1076,7 +1156,6 @@ export const WorkbenchPage: React.FC = () => {
                                   <th className="py-0.5">#</th>
                                   <th>股票</th>
                                   <th>涨幅</th>
-                                  {group.isUp ? <th title="较昨日排名提升位数">跃迁</th> : null}
                                   <th>明细（概念 / 盘面 / 公司线索 / 为什么热）</th>
                                 </tr>
                               </thead>
@@ -1084,7 +1163,7 @@ export const WorkbenchPage: React.FC = () => {
                                 {group.rows.map((row) => (
                                   <tr key={`${group.title}-${row.code}`} className="border-t border-border/50 align-top">
                                     <td className="py-1 text-muted-foreground">
-                                      {group.isUp ? row.up_rank ?? '—' : row.rank ?? '—'}
+                                      {row.rank ?? '—'}
                                     </td>
                                     <td className="py-1 whitespace-nowrap">
                                       <div className="flex flex-wrap items-baseline gap-x-1">
@@ -1138,35 +1217,35 @@ export const WorkbenchPage: React.FC = () => {
                                     <td className={(row.change_pct ?? 0) >= 0 ? 'py-1 text-rose-600' : 'py-1 text-emerald-600'}>
                                       {row.change_pct == null ? '—' : `${row.change_pct.toFixed(2)}%`}
                                     </td>
-                                    {group.isUp ? (
-                                      <td className="py-1 text-amber-600">
-                                        {row.rank_jump == null ? '—' : `+${row.rank_jump}`}
-                                      </td>
-                                    ) : null}
                                     <td className="py-1">
-                                      <ul className="space-y-0.5 text-[11px] leading-snug text-muted-foreground">
+                                      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[11px] leading-snug text-muted-foreground">
                                         {(row.keywords ?? []).length > 0 ? (
-                                          <li
+                                          <span
                                             title={(row.keywords ?? [])
                                               .map((k) => `${k.concept} 热度 ${k.heat}`)
                                               .join(' · ')}
                                           >
                                             <span className="text-muted-foreground/70">概念</span>{' '}
                                             {(row.keywords ?? []).map((k) => k.concept).join(' / ')}
-                                          </li>
+                                          </span>
                                         ) : null}
                                         {factLine(row) ? (
-                                          <li title={evidenceTitle(row) || undefined}>
+                                          <span title={evidenceTitle(row) || undefined}>
                                             <span className="text-muted-foreground/70">盘面</span> {factLine(row)}
-                                          </li>
+                                          </span>
                                         ) : null}
-                                        <li><CompanyClues clues={row.company_clues} business={row.business} /></li>
+                                        <CompanyClueFacts clues={row.company_clues} business={row.business} />
                                         {row.why && row.why_src === 'ai' ? (
-                                          <li>
+                                          <span>
                                             <span className="text-muted-foreground/70">为什么热</span> {row.why}
-                                          </li>
+                                          </span>
                                         ) : null}
-                                      </ul>
+                                      </div>
+                                      <CompanyClueMore
+                                        className="mt-0.5 text-[11px] leading-snug text-muted-foreground"
+                                        clues={row.company_clues}
+                                        business={row.business}
+                                      />
                                     </td>
                                   </tr>
                                 ))}

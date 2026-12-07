@@ -47,7 +47,7 @@ export function ImportantEvents({ events, asOf }: { events?: WorkbenchMarketEven
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h3 className="text-lg font-semibold text-foreground">今日重要事件</h3>
           <span className="text-xs text-muted-foreground">
-            {events?.as_of ?? asOf} · 只列重大事件，并标明方向
+            {events?.as_of ?? asOf} · 只列重大事件 · 点标题展开
           </span>
         </div>
         {events?.reason ? <p className="mt-2 text-sm text-amber-700 dark:text-amber-400">数据覆盖受限：{events.reason}</p> : null}
@@ -60,17 +60,20 @@ export function ImportantEvents({ events, asOf }: { events?: WorkbenchMarketEven
         ) : (
           <div className="mt-1 divide-y divide-border">
             {items.map((event) => (
-              <article key={event.id} className="py-5 first:pt-4 last:pb-1">
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                  <span>{event.category}</span>
-                  {event.fact_status_label ? <span>{event.fact_status_label}</span> : null}
-                  {event.listing_status === 'denied' || event.listing_status === 'no_comment' ? (
-                    <span>{event.listing_status_label}</span>
-                  ) : null}
-                  <span>{event.first_published_at}</span>
-                  {timingText(event) ? <span>{timingText(event)}</span> : null}
-                </div>
-                <h4 className="mt-2 break-words text-base font-semibold leading-relaxed text-foreground">{event.title}</h4>
+              <details key={event.id} className="py-2 first:pt-1 last:pb-0">
+                <summary className="cursor-pointer break-words [&::marker]:text-muted-foreground">
+                  <span className="text-sm font-medium leading-relaxed text-foreground">{event.title}</span>
+                  <span className="ml-2 inline-flex flex-wrap items-baseline gap-x-2 text-[11px] leading-relaxed text-muted-foreground">
+                    <span>{event.category}</span>
+                    {event.fact_status_label ? <span>{event.fact_status_label}</span> : null}
+                    {event.listing_status === 'denied' || event.listing_status === 'no_comment' ? (
+                      <span>{event.listing_status_label}</span>
+                    ) : null}
+                    <span>{event.first_published_at}</span>
+                    {timingText(event) ? <span>{timingText(event)}</span> : null}
+                  </span>
+                </summary>
+                <div className="mt-2">
                 {event.direction ? (
                   <div className="mt-3 space-y-1.5 text-sm leading-relaxed">
                     <p>
@@ -148,7 +151,8 @@ export function ImportantEvents({ events, asOf }: { events?: WorkbenchMarketEven
                     </ul>
                   </details>
                 ) : null}
-              </article>
+                </div>
+              </details>
             ))}
           </div>
         )}

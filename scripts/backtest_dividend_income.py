@@ -10,21 +10,29 @@
   - 低波/趋势指标只用 T 之前的行情（不足 251 根 K 线时为中性）；
 - 对照：全部合格股等权（"池子"）、中证红利指数 000922（价格指数，未含分红再投）。
 
-已知偏差（输出中会提示）：
-- 幸存者偏差：股票池取自 2026-07 本地缓存，退市股缺失；
-- 行情缓存为分批增量合并，可能存在复权口径接缝（月末收益率个别异常）；
-- 业绩面（ROE/扣非/现金流）仅约 500 只有缓存，缺缓存的按中性处理。
+已知偏差与对应开关（每次运行都会打印「已知偏差诊断」并写 bias JSON）：
+- 幸存者偏差：池子取自本地缓存，退市股天然缺失。`--include-delisted` 并入窗口内
+  退市股（数据由 ``scripts/dividend_delisted_universe.py`` 预取，Baostock 清单 +
+  日线 + 每股税前现金分红）；不开启时诊断里会给出「窗口内退市 N 只、已并入 0 只」。
+- 复权接缝：行情缓存分批增量合并，理论上可能出现复权口径混段。默认沿用
+  ``scripts/history_quality`` 的整只剔除；`--repair-seams` 改为分段比例归一化修复
+  （抹平接缝当日假跳变，段内相对收益不变），修不完的仍剔除。
+- 业绩面覆盖：ROE/扣非/现金流只有部分标的有缓存，缺缓存的按中性处理。
+  `--require-fundamentals` 只保留有缓存的标的重跑，用于量化这条偏差的影响。
+
+三个开关都默认关闭，保证与历史结论同口径；跨版本比较时请对齐同一组开关。
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import sys
 import time
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import pandas as pd
@@ -53,12 +61,62 @@ DEFAULT_TOP_N = 20
 DEFAULT_START = "2024-06-30"
 DEFAULT_END = "2026-06-30"
 
+# 接缝修复上限：单只票最多抹平几处跳变；超过则视为数据不可信，退回剔除。
+MAX_SEAM_REPAIRS = 3
+
 
 # ---------------------------------------------------------------------- 数据加载
 
 
+def repair_seam_series(
+    closes: Sequence[float], *, jump: float = 0.30, max_repairs: int = MAX_SEAM_REPAIRS
+) -> Tuple[np.ndarray, int]:
+    """把复权接缝造成的价格跳变按比例抹平，返回（修复后收盘序列、修复点数）。
+
+    做法：定位 |日收益| > jump 的位置，把该点之后的价格整体乘以 ``1/(1+ret)``，
+    使接缝处的日收益变为 0；段内相对收益完全不变，跨段收益由「假的 ±X%」变成真实的
+    0%。这是复权口径混段的标准处理（等价于统一复权基准）。
+
+    局限：接缝当天的真实收益无法恢复，按 0 处理；修不完（超过 max_repairs 处）返回
+    已修部分与修复点数，由调用方决定是否退回剔除。
+    """
+    values = np.asarray([float(x) for x in closes], dtype=float)
+    if values.size < 3:
+        return values, 0
+    repaired = values.copy()
+    count = 0
+    for _ in range(max_repairs):
+        rets = repaired[1:] / repaired[:-1] - 1.0
+        if not np.isfinite(rets).any():
+            break
+        positions = np.where(np.abs(rets) > jump)[0]
+        if positions.size == 0:
+            break
+        index = int(positions[0])
+        factor = 1.0 + float(rets[index])
+        if factor <= 0 or not np.isfinite(factor):
+            break
+        repaired[index + 1:] = repaired[index + 1:] / factor
+        count += 1
+    return repaired, count
+
+
+def line_is_clean(closes: Sequence[float], *, jump: float = 0.30) -> bool:
+    """序列里是否已无超过阈值（即无残留接缝）。"""
+    values = np.asarray([float(x) for x in closes], dtype=float)
+    if values.size < 2:
+        return True
+    rets = values[1:] / values[:-1] - 1.0
+    rets = rets[np.isfinite(rets)]
+    return bool(rets.size == 0 or float(np.max(np.abs(rets))) <= jump)
+
+
 def load_price_series(
-    limit: Optional[int] = None, *, prefer_deep: bool = False
+    limit: Optional[int] = None,
+    *,
+    prefer_deep: bool = False,
+    repair_seams: bool = False,
+    seam_stats: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
     """读取本地行情缓存：code6 -> (dates[datetime64], closes[float])。
 
@@ -109,9 +167,31 @@ def load_price_series(
     from scripts.history_quality import detect_seam_codes
 
     dirty = detect_seam_codes(series)
-    if dirty:
+    stats = seam_stats if seam_stats is not None else {}
+    stats["detected"] = int(stats.get("detected") or 0) + len(dirty)
+    if dirty and repair_seams:
+        repaired: List[str] = []
+        dropped: List[str] = []
+        for code in sorted(dirty):
+            dates, closes = series[code]
+            fixed, count = repair_seam_series(closes)
+            if count and line_is_clean(fixed):
+                series[code] = (dates, fixed)
+                repaired.append(code)
+            else:
+                series.pop(code, None)
+                dropped.append(code)
+        stats["repaired"] = int(stats.get("repaired") or 0) + len(repaired)
+        stats["dropped"] = int(stats.get("dropped") or 0) + len(dropped)
+        stats.setdefault("repaired_codes", []).extend(repaired)
+        print(
+            f"[回测] 接缝修复 {len(repaired)} 只 / 仍剔除 {len(dropped)} 只"
+            f"（|日跳变|>30%，分段比例归一化）"
+        )
+    elif dirty:
         for code in dirty:
             series.pop(code, None)
+        stats["dropped"] = int(stats.get("dropped") or 0) + len(dirty)
         print(f"[回测] 接缝剔除 {len(dirty)} 只（|日跳变|>30%，统一模块 scripts/history_quality）")
     return series
 
@@ -442,9 +522,13 @@ def price_metrics_at(
 def run_backtest(args: argparse.Namespace) -> int:
     start = pd.Timestamp(args.start).date()
     end = pd.Timestamp(args.end).date()
+    repair_seams = bool(getattr(args, "repair_seams", False))
+    seam_stats: Dict[str, Any] = {"detected": 0, "repaired": 0, "dropped": 0, "repaired_codes": []}
 
     print(f"[回测] 加载行情缓存 {HISTORY_DIR} ...")
-    prices = load_price_series(limit=args.limit)
+    prices = load_price_series(
+        limit=args.limit, repair_seams=repair_seams, seam_stats=seam_stats
+    )
     if not prices:
         print("没有可用行情缓存，退出。")
         return 1
@@ -452,7 +536,12 @@ def run_backtest(args: argparse.Namespace) -> int:
     # 2026-01-12 起），而回测专用深历史（独立目录，不受实盘写盘影响）覆盖完整窗口；
     # 合并后用于生成调仓日历，不再是「先按短缓存算日历、再换深历史」的顺序。
     if DEEP_HISTORY_DIR.exists():
-        deep_prices = load_price_series(limit=args.limit, prefer_deep=True)
+        deep_prices = load_price_series(
+            limit=args.limit,
+            prefer_deep=True,
+            repair_seams=repair_seams,
+            seam_stats=seam_stats,
+        )
         if deep_prices:
             prices = deep_prices
     print(f"[回测] 股票数 {len(prices)}")
@@ -468,6 +557,61 @@ def run_backtest(args: argparse.Namespace) -> int:
     fundamentals = load_fundamental_frames()
     print(f"[回测] 业绩面缓存 {len(fundamentals)}")
 
+    # 偏差①：幸存者偏差。把已缓存的退市股并入池子（只补不改）。
+    delisted_info: Dict[str, Any] = {"universe": 0, "merged": 0, "with_price": 0}
+    try:
+        from scripts.dividend_delisted_universe import (
+            build_delisted_universe,
+            ensure_delisted_prices,
+            fetch_delisted_dividends,
+            load_delisted_basic,
+            load_delisted_streams,
+        )
+
+        universe = build_delisted_universe(start, end)
+        delisted_info["universe"] = len(universe)
+        delisted_info["codes"] = [str(code) for code in universe["code"]]
+        if getattr(args, "include_delisted", False) and len(universe):
+            codes = list(delisted_info["codes"])
+            ensure_delisted_prices(codes)
+            for code in codes:
+                fetch_delisted_dividends(code, first_year=start.year - 6, last_year=end.year)
+            extra_prices = load_price_series(
+                limit=args.limit, prefer_deep=True, seam_stats={}
+            )
+            filled = 0
+            for code in codes:
+                if code in extra_prices and code not in prices:
+                    prices[code] = extra_prices[code]
+                    filled += 1
+            stock_basic.update(load_delisted_basic(universe))
+            delisted_streams = load_delisted_streams(codes)
+            streams.update(delisted_streams)
+            delisted_info["merged"] = filled
+            delisted_info["with_price"] = sum(1 for code in codes if code in extra_prices)
+            delisted_info["with_dividend"] = len(delisted_streams)
+            print(
+                f"[回测] 退市股：清单 {len(codes)} 只 | 有行情 {delisted_info['with_price']} 只 |"
+                f" 有分红 {delisted_info['with_dividend']} 只 | 新并入价格 {filled} 只"
+                f"（价格已落在深历史目录，未开本开关时因缺 stock_basic 不会参与打分）"
+            )
+    except Exception as exc:  # noqa: BLE001 - 退市股是增强项，失败不影响主流程
+        print(f"[回测] 退市股并入跳过：{type(exc).__name__}: {str(exc)[:80]}")
+
+    # 偏差③：业绩面覆盖。strict 模式只保留有缓存的票，用于敏感性对比。
+    covered_before = sum(1 for code in prices if code in fundamentals)
+    coverage = {
+        "total": len(prices),
+        "covered": covered_before,
+        "ratio_pct": round(covered_before / max(1, len(prices)) * 100.0, 1),
+    }
+    if getattr(args, "require_fundamentals", False):
+        prices = {code: payload for code, payload in prices.items() if code in fundamentals}
+        print(
+            f"[回测] 严格模式：只保留有业绩面的票 {len(prices)} 只"
+            f"（原 {coverage['total']} 只）"
+        )
+    
     all_dates = np.concatenate([dates for dates, _ in prices.values()])
     rebalance_dates = month_end_calendar(all_dates, start, end)
     if len(rebalance_dates) < 3:
@@ -804,7 +948,64 @@ def run_backtest(args: argparse.Namespace) -> int:
     print(f"月度明细：{monthly_path}")
     print(f"持仓明细：{holdings_path}")
     print(f"全池面板：{panel_path}")
-    print("\n注意：幸存者偏差（池子取自 2026-07 缓存）、行情缓存接缝、业绩面仅覆盖部分标的；基准为价格指数未含分红。")
+
+    # 业绩面覆盖按「真正入过池的票」统计才有意义：全行情里大多是永远不满足
+    # 股息率门槛的票，把它们的未覆盖算进分母会低估覆盖率。
+    pool_codes_all = collect_pool_codes(
+        prices, streams, stock_basic, rebalance_dates, args.min_yield
+    )
+    pool_covered = sum(1 for code in pool_codes_all if code in fundamentals)
+    coverage["pool_total"] = len(pool_codes_all)
+    coverage["pool_covered"] = pool_covered
+    coverage["pool_ratio_pct"] = round(
+        pool_covered / max(1, len(pool_codes_all)) * 100.0, 1
+    )
+    delisted_codes = set(delisted_info.get("codes") or [])
+    delisted_in_pool = len(pool_codes_all & delisted_codes) if delisted_codes else 0
+
+    bias = {
+        "survivorship": {
+            "delisted_in_window": delisted_info.get("universe", 0),
+            "delisted_merged": delisted_info.get("merged", 0),
+            "delisted_with_dividend": delisted_info.get("with_dividend", 0),
+            "delisted_entered_pool": delisted_in_pool,
+            "pool_size": len(prices),
+        },
+        "seam": {
+            "mode": "repair" if repair_seams else "drop",
+            "detected": seam_stats.get("detected", 0),
+            "repaired": seam_stats.get("repaired", 0),
+            "dropped": seam_stats.get("dropped", 0),
+        },
+        "fundamentals": coverage,
+    }
+    summary["bias"] = bias
+    bias_path = OUTPUT_DIR / f"backtest_dividend_income_bias_{tag}.json"
+    bias_path.write_text(json.dumps(bias, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    print("\n================ 已知偏差诊断 ================")
+    surv = bias["survivorship"]
+    delisted_text = (
+        f"窗口内退市 {surv['delisted_in_window']} 只，已并入 {surv['delisted_merged']} 只"
+        if surv["delisted_in_window"]
+        else "退市清单未建立（跑 scripts/dividend_delisted_universe.py 生成）"
+    )
+    print(f"① 幸存者偏差：{delisted_text}｜真正进过池的退市股 {surv['delisted_entered_pool']} 只")
+    seam = bias["seam"]
+    seam_mode = "修复" if seam["mode"] == "repair" else "剔除"
+    print(
+        f"② 复权接缝：检测 {seam['detected']} 只 → {seam_mode} {seam['repaired'] if seam['mode'] == 'repair' else seam['dropped']} 只"
+        f"（阈值 |日跳变|>30%；--repair-seams 可改修复模式）"
+    )
+    fund = bias["fundamentals"]
+    print(
+        f"③ 业绩面覆盖：入池 {fund['pool_covered']}/{fund['pool_total']} 只"
+        f"（{fund['pool_ratio_pct']}%）｜全行情 {fund['covered']}/{fund['total']} 只"
+        f"（{fund['ratio_pct']}%），未覆盖按中性处理"
+    )
+    print("   --require-fundamentals 只跑覆盖子集，用于量化这条偏差")
+    print(f"偏差诊断：{bias_path}")
+    print("\n基准为价格指数未含分红；上述三项偏差已量化，跨版本比较时请对齐同一开关。")
     return 0
 
 
@@ -825,6 +1026,24 @@ def main() -> int:
         help="为池子股票抓取回测专用深历史（Baostock，默认开启）",
     )
     parser.add_argument("--no-deep-fetch", dest="deep_fetch", action="store_false", help="跳过深历史抓取")
+    parser.add_argument(
+        "--repair-seams",
+        dest="repair_seams",
+        action="store_true",
+        help="接缝修复模式：对 |日跳变|>30% 的票做分段比例归一化，而不是整只剔除",
+    )
+    parser.add_argument(
+        "--include-delisted",
+        dest="include_delisted",
+        action="store_true",
+        help="并入窗口内退市股（需先跑 scripts/dividend_delisted_universe.py 生成缓存）",
+    )
+    parser.add_argument(
+        "--require-fundamentals",
+        dest="require_fundamentals",
+        action="store_true",
+        help="只保留有业绩面缓存的票（用于敏感性对比，不是默认口径）",
+    )
     args = parser.parse_args()
     return run_backtest(args)
 

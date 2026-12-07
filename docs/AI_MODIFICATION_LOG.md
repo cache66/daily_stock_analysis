@@ -14,6 +14,12 @@
 - 验证：`npx vitest run src/pages/workbenchDisplay.test.ts` 5/5 通过；`npm run lint` 仅 `StockScreeningPage.tsx` 既有 2 条 warning；`npm run build` 通过；浏览器实测 `home_20261204` 快照（1440×1000）：④ 显示「开板 7 次」「首板 · 3天2板」「IT服务Ⅱ · 3 家涨停」，热榜 26 行标签与近5日涨幅正常，⑦ 与横盘组默认 `open=false`，⑥ 理由显示「资金买 12.95亿」。
 - 风险 / 限制：只改展示，不改评分与名单；`why` 在 `why_src !== 'ai'` 时不再显示，信息仍可从盘面与悬停证据核对；涨停统计与行业家数取不到时按原样留空。
 - 同日修订（用户反馈）：`TURN_TONE.flushing` 由 `danger` 改 `default`，「转折：出清中（左侧）」不再红色；热榜与 ④ 的事实标签改用 `Badge` 主题徽标（涨停 / 资金买 = `info`，炸板 / 开板 = `warning`，日前炸板 / 资金卖 = `default`），与 ⑥ 聚焦 同一套配色，去掉白底红字。浏览器实测计算样式：转折 `bg-elevated/75 + text-secondary-text`，资金买与 ⑥ 聚焦同为 cyan；`npm run lint` / `npm run build` 通过。
+- 同日再修订（用户反馈：界面太拥挤）：① 今日重要事件每条改 `<details>`，默认只露标题 + 类目/状态/时间，点开才看方向、盘面与原文；② 板块卡整表收进 `<details>`，摘要写「按涨停家数列出前 N 个行业」；③ 热榜人气榜把「概念 / 盘面 / 主营 / 内外销 / 为什么热」压成一行 flex 事实，`CompanyClues` 拆出 `CompanyClueFacts`（行内事实）与 `CompanyClueMore`（更多明细，默认收起），④ 涨停表继续用原 stacked 版；热榜的飙升榜改 4 列紧凑表（序号 / 股票 / 涨幅 / 跃迁），顺带修正原先 `up_rank` 为空导致序号全是「—」的问题。实测 12-04 快照：事件卡高度约 179px，热榜单行高度约 75px；新增 `CompanyClueFacts/More` 测试，`CompanyClues` 原 5 项与事件 3 项测试均通过，lint 0 error、build 通过。
+- 同日第三次修订（用户反馈：从 ⑤ 返回会跳到顶部）：
+  1. `WorkbenchPage` 用 `useLayoutEffect` cleanup 把 `window.scrollY` 按 `history entry`（`location.key`）写进 `sessionStorage`；必须用 layout cleanup——路由切到独立页后文档变短，浏览器会把 scrollY 夹到 0，passive cleanup 只能存到 0（实测第一次实现存了 `0`）。
+  2. 返回（`navigationType === 'POP'`）且首页数据渲染完成后再 `window.scrollTo`，`pending` 占位期间不滚，避免高度不够被夹回顶部。
+  3. 新增 `hooks/useWorkbenchBack.ts`：页内「返回每日复盘 / 返回工作台」在有历史记录时走 `navigate(-1)`（变成 POP），直接打开子页面或带 Ctrl/⌘/Shift 时保留原 href；已接到 ⑤ 炸板跟踪、研究跟踪、短线方法、个股页四个入口。
+  4. 新增 2 项测试（POP 恢复、卸载保存），并把「热榜与涨停共用公司线索」的计数从 3 改为 2（飙升榜不再渲染公司线索）；`WorkbenchInteractions` 22 项、lint、build 通过；浏览器实测 ⑤ 返回 4989.5→4989.5、研究页 7531.5→7531.5、个股页 6385→6385。
 - 回滚：撤 `workbenchDisplay.ts`、`workbenchDisplay.test.ts` 与 `WorkbenchPage.tsx` 本轮展示改动即可，无数据迁移。
 
 ## 2026-12-03 每日复盘「今日重要事件」（P0）

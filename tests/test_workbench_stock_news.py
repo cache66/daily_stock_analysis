@@ -22,6 +22,18 @@ def test_news_polarity_flags_single_side_only() -> None:
     assert wb._news_polarity("A股上市银行市净率持续改善") == "中性"
 
 
+def test_news_polarity_denial_is_bearish() -> None:
+    """「无在手订单/不涉及/澄清」里的利好词不能算利好（2026-12-09 神州信息）。"""
+    assert wb._news_polarity(
+        "神州信息：抗量子密码、后量子密码等领域无在手订单及技术储备"
+    ) == "利空"
+    assert wb._news_polarity(
+        "9天5板神州信息：没有“抗量子密码”“后量子密码”等领域的在手订单、技术储备、人才储备"
+    ) == "利空"
+    assert wb._news_polarity("XX：公司不涉及机器人业务") == "利空"
+    assert wb._news_polarity("XX：澄清与某公司合作传闻不实") == "利空"
+
+
 def test_stock_news_requires_watchlist() -> None:
     section = wb._stock_news("2026-11-24", [])
     assert section["status"] == "no_watchlist"

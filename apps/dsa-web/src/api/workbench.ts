@@ -38,6 +38,11 @@ export type WorkbenchMarket = {
   evidence?: string;
   reason?: string;
   turn_signal?: WorkbenchTurnSignal;
+  /** 与上一交易日的关键市场宽度对比（只展示，不参与判定；MA20 两侧同口径） */
+  deltas?: {
+    prev_date?: string | null;
+    items?: Record<string, { now: number; prev: number }>;
+  } | null;
 };
 
 export type WorkbenchMethodSummary = {
@@ -153,6 +158,23 @@ export type WorkbenchFocusRow = {
   in_hot?: boolean;
   in_lhb?: boolean;
   in_limit_up?: boolean;
+  /** 结构是否确认（20 日超额为正 且 站上 MA20） */
+  in_structure?: boolean;
+  /** 超额为正但 MA20 缺失：结构未确认，且不计结构分 */
+  structure_missing_ma20?: boolean;
+};
+
+export type WorkbenchShortlist = {
+  as_of: string;
+  mode: 'ai' | 'rules';
+  candidate_count: number;
+  rows: Array<{
+    code: string;
+    name: string;
+    sources: Array<'focus_pool' | 'strategy_picks' | 'strong_watch'>;
+    evidence: string[];
+    risks: string[];
+  }>;
 };
 
 export type WorkbenchFocusPool = {
@@ -222,6 +244,24 @@ export type WorkbenchHotBoardRow = {
   both?: boolean;
   board?: 'rank' | 'up' | string | null;
   keywords?: Array<{ concept: string; heat: number }>;
+  /** 东财 F10 核心题材（过滤后的题材词，不含行业/地域/昨日涨停等状态） */
+  concept_boards?: string[];
+  /** 图形形态：当前只有「底部回踩再涨」；用户 2026-12-13 口径 */
+  pattern?: {
+    key: string;
+    label: string;
+    base_low?: number | null;
+    swing_high?: number | null;
+    pullback_low?: number | null;
+    base_gain_pct?: number | null;
+    pullback_pct?: number | null;
+    pullback_days?: number | null;
+    close?: number | null;
+    ma20?: number | null;
+    concept_count?: number | null;
+    score?: number | null;
+    resume?: boolean;
+  } | null;
   /** 逐只「为什么热」：涨停/涨幅 + 概念标签 + 消息 + 近 5 日涨幅（AI 或证据原文） */
   why?: string | null;
   why_src?: 'ai' | 'evidence' | null;
@@ -818,6 +858,8 @@ export type WorkbenchReviewLedger = {
   status: string;
   reason?: string;
   as_of?: string;
+  /** true = 当日没有账本，显示的是不晚于复盘日的最新一份 */
+  stale?: boolean;
   window?: number;
   coverage?: {
     samples?: number;
@@ -1005,6 +1047,8 @@ export type WorkbenchMarketEvent = {
   direction?: WorkbenchMarketEventDirection;
   event_type?: string;
   major_tier?: number;
+  /** 题材热点的聚合名（如 DeepSeek）；普通重大事件没有 */
+  theme?: string;
   impact: string;
   checkpoints: string[];
   risk: string;
@@ -1032,6 +1076,9 @@ export type WorkbenchMarketEvents = {
   reason?: string | null;
   total: number;
   items: WorkbenchMarketEvent[];
+  /** 个股快讯聚合出的题材热点：消息/传闻，只作炒作线索，不是已确认重大事件 */
+  hot_themes?: WorkbenchMarketEvent[];
+  hot_theme_note?: string | null;
   coverage: Array<{ label: string; status: string; count: number; reason?: string }>;
   limitations: string[];
 };
@@ -1064,6 +1111,7 @@ export type WorkbenchHome = {
     strong_watch?: WorkbenchStrongWatch;
     /** 今日聚焦池：注意力 × 资金 × 结构三线交集，只出 10~15 只 */
     focus_pool?: WorkbenchFocusPool;
+    review_shortlist?: WorkbenchShortlist;
     /** 炸板跟踪摘要（只读缓存，不触发计算；明细在独立页面） */
     broken_followup_brief?: WorkbenchBrokenFollowupBrief;
     news?: WorkbenchNews;
@@ -1271,6 +1319,14 @@ export type WorkbenchBreakoutConfirm = {
 };
 
 export type WorkbenchTriggerItem = {
+  /** 快照保留的实际行情区间。百分数已经乘过 100；旧快照没有此字段。 */
+  move?: {
+    start_date: string | null;
+    end_date: string | null;
+    trading_days: number;
+    change_pct: number;
+    pct_per_day: number;
+  };
   code: string;
   name?: string;
   board: string;
@@ -1279,6 +1335,21 @@ export type WorkbenchTriggerItem = {
   severity?: string;
   drawdown_pct?: number;
   days_since_peak?: number;
+  /** quick_pullback：底部→波段高→回踩低点→今天再涨 */
+  base_low?: number;
+  base_date?: string | null;
+  swing_high?: number;
+  swing_date?: string | null;
+  swing_age_days?: number;
+  rally_days?: number;
+  rally_gain_pct?: number;
+  pullback_low?: number;
+  pullback_date?: string | null;
+  pullback_days?: number;
+  pullback_pct?: number;
+  resume_delay_days?: number;
+  resume_pct?: number;
+  volume_shrink?: number | null;
   /** crash_stall：起涨幅度 / 峰后跌幅 / 下跌天数 / 止跌日涨跌 / 规模与换手 */
   run_up_pct?: number;
   drop_pct?: number;

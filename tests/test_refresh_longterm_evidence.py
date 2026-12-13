@@ -113,6 +113,15 @@ def test_refresh_reports_source_failures_and_preserves_old_files(source_cache, m
         assert path.read_bytes() == content
 
 
+def test_fetch_gdhs_detail_skips_b_shares(source_cache, monkeypatch):
+    """B 股无东财户数明细：跳过而不是记失败（900937 会让整步 exit 1）。"""
+    calls = []
+    monkeypatch.setattr(holders, "fetch_with_retry", lambda label, fn, **kw: calls.append(label))
+    failed = holders.fetch_gdhs_detail_codes(["900937", "200002"], max_age_days=0)
+    assert failed == []
+    assert calls == []
+
+
 def test_refresh_cli_reports_failed_sources(monkeypatch):
     monkeypatch.setattr(refresh_script, "refresh", lambda **kw: {
         "as_of": None, "scanned": 1, "changed": 0, "failed": 0, "dry_run": False,

@@ -102,6 +102,8 @@ def test_deep_recovery_requires_drawdown_and_reclaim(sandbox):
     for item in picks:
         assert item["drawdown_high120"] <= float((method.get("params") or {}).get("min_drawdown", -0.35))
         assert item["stop_pct"] >= -0.0901  # 止损封顶 9%
+        # 用户口径（2026-12-09）：长期超跌要显示高点日期与距今交易日数
+        assert any("个交易日前" in line for line in item["why"])
 
 
 def test_holders_uses_only_disclosed_periods(sandbox):

@@ -9,6 +9,9 @@
   「10 日级超跌」，不是「40 日一路跌」，慢涨 30% 不算。
 - ``slide_stall``：**长期跌太多后跌不动**（40 日回撤 ≤ -45%、20 日阴跌、当日小 K 线止跌）；
   只有小盘 + 高换手才列——大盘/机构股跌得再多也弹不动。
+- ``sharp_drop``：**短期急跌榜（纯展示）**——从近 N 日最高收盘到今跌了多少、用了几个交易日，
+  5 个交易日内跌破 20% 即入榜，按跌速（跌幅 ÷ 天数）排序；不等止跌、不判反弹，
+  也不做市值/换手/事件过滤，是不是机会由人判断。
 - ``stall``：横盘/跌不动（≥10 天、区间振幅 ≤5%、近 3 日没再创新低），且要求「能动」：
   剔除券商/银行/保险等金融名，以及建筑/煤炭/钢铁/水泥/地产等行业；流通 <100 亿
   （百亿以上的横盘没人看）；换手只展示不硬卡。
@@ -74,8 +77,8 @@ INDEX_CODES = {
 }
 
 TRIGGER_ORDER = (
-    "slow_climb", "breakout", "breakout_pending", "flow_dip", "crash_stall", "slide_stall",
-    "wave_pullback", "wave_up", "stall",
+    "slow_climb", "breakout", "breakout_pending", "flow_dip", "sharp_drop",
+    "quick_pullback", "crash_stall", "slide_stall", "wave_pullback", "wave_up", "stall",
 )
 
 # 龙虎榜席位分类：港资通道、机构专用、东财（拉萨系以量化/散户为主）各算一类，
@@ -393,6 +396,18 @@ def _flow_tag(flow: Optional[Dict[str, Any]], cfg: Dict[str, Any]) -> Dict[str, 
     return tagged
 
 
+def _price_move(bars: Sequence[Dict[str, Any]], start: int, end: int, pct: float) -> Dict[str, Any]:
+    """一段实际行情的两端（非负下标）及收盘间隔，不把自然日或窗口样本数当作分母。"""
+    if not 0 <= start < end < len(bars):
+        raise ValueError("行情区间至少需要两个有先后顺序的收盘点")
+    days = end - start
+    return {
+        "start_date": bars[start].get("date"), "end_date": bars[end].get("date"),
+        "trading_days": days, "change_pct": round(pct, 2),
+        "pct_per_day": round(pct / days, 2),
+    }
+
+
 def detect_flow_dip(
     bars: Sequence[Dict[str, Any]],
     cfg: Dict[str, Any],
@@ -441,18 +456,20 @@ def detect_flow_dip(
     run_up_pct = (peak / base - 1.0) * 100.0
     if run_up_pct < float(cfg.get("run_up_pct_min") or 30.0):
         return None
-    trough = min(closes[peak_offset + 1:])
-    drop_days = len(closes) - 1 - peak_offset
+    post_peak = closes[peak_offset + 1:]
+    trough = min(post_peak)
+    drop_days = post_peak.index(trough) + 1
     drop_pct = (trough / peak - 1.0) * 100.0
     if drop_pct > -float(cfg.get("drop_pct_min") or 28.0):
         return None
-    if drop_days > int(cfg.get("drop_days_max") or 12):
+    if peak_age > int(cfg.get("drop_days_max") or 12):  # 保留原入围窗口；跌速只算到谷底
         return None
 
     return {
         **size,
         "run_up_pct": round(run_up_pct, 2),
         "drop_pct": round(drop_pct, 2),
+        "move": _price_move(bars, peak_offset, peak_offset + drop_days, drop_pct),
         "drop_days": drop_days,
         "peak_age_days": peak_age,
         "lhb_net_wan": round(net_wan, 0),
@@ -460,6 +477,289 @@ def detect_flow_dip(
         "lhb_days": int(flow.get("days") or 0),
         "lhb_last_date": flow.get("last_date"),
         "cross": "flow+oversold" if drop_pct <= -25 else "flow",
+    }
+
+
+def sharp_drop_sort_key(item: Dict[str, Any]) -> Tuple[Any, ...]:
+    """短期急跌榜排序（2026-12-10 简化口径）。
+
+    用户口径：短期跌幅越大、用时越短越优；快速拉升只是同等跌速下的加分项，
+    不能压过「2 天跌 20%」这种更急的走势。
+    """
+    speed = item.get("crash_speed_pct_per_day")
+    if speed is None:
+        speed = 0.0
+    fast = 0 if item.get("fast_rise") else 1
+    return (
+        0,
+        -float(speed),
+        fast,
+        item.get("drop_pct") or 0.0,
+        -(item.get("run_up_pct") or 0.0),
+        item["code"],
+    )
+
+
+def decline_sort_key(item: Dict[str, Any]) -> Tuple[Any, ...]:
+    """组内排序在截取名单之前完成；失效单列，不让已破位的快跌挤掉有效项。"""
+    trigger = item["trigger"]
+    if trigger == "sharp_drop":
+        return sharp_drop_sort_key(item)
+    move = item["move"]
+    if trigger == "crash_stall":
+        tie = (BOUNCE_STATE_ORDER.get(item.get("bounce_state"), 9), not item.get("cross"))
+    elif trigger == "flow_dip":
+        tie = (-((item.get("lhb_inst_wan") or 0) * 2 + (item.get("lhb_net_wan") or 0)),)
+    else:
+        tie = (item.get("severity") != "extreme",)
+    return (item.get("bounce_state") == "失效", move["pct_per_day"], *tie, move["change_pct"], item["code"])
+
+
+def detect_sharp_drop(
+    bars: Sequence[Dict[str, Any]],
+    cfg: Dict[str, Any],
+    nmc_yi: Optional[float] = None,
+    board: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """短期急跌榜（纯展示，2026-12-10 简化口径）。
+
+    只回答「从当前下跌段最近一个局部高点，几天跌了多少」：
+    - 剔除 ST（由扫描主循环统一过滤）；
+    - 当前至少比高点低 10%；
+    - 5 个交易日内跌破 20% 即进榜（不再设 3/4/5 天 25%/30%/35% 阶梯）；
+    - 按 ``exclude_boards`` 剔除指定板块（当前剔除科创板 ``star``）；
+    - 按跌速排序：跌破 20% 当天的跌幅 / 所用天数，越快越靠前；
+    - 展示 1~5 日逐日跌幅、第几天跌破 20%、跌速、起涨幅度；
+    - 慢慢阴跌（例如几个月跌 30%）不会进榜，交给长期下跌榜。
+    """
+    excluded_boards = {str(item) for item in (cfg.get("exclude_boards") or [])}
+    if board and board in excluded_boards:
+        return None
+    lookback = int(cfg.get("lookback_days") or 10)
+    closes = [bar.get("close") or 0.0 for bar in bars]
+    if len(closes) < 2 or min(closes) <= 0:
+        return None
+    effective_lookback = min(lookback, len(closes))
+    current_min = float(cfg.get("current_drop_pct_min") or 10.0)
+    window_days = max(1, int(cfg.get("crash_window_days") or 5))
+    min_drop = float(cfg.get("min_drop_pct") or 20.0)
+
+    # 从最近一天往前找当前下跌段的局部高点（高于前一天、高于后一天）
+    peak = None
+    peak_index = None
+    for age in range(1, effective_lookback):
+        index = len(closes) - 1 - age
+        candidate = closes[index]
+        if candidate <= 0:
+            continue
+        previous = closes[index - 1] if index > 0 else None
+        following = closes[index + 1]
+        if following >= candidate:
+            continue
+        if previous is not None and previous > candidate:
+            continue
+        drop_now = (closes[-1] / candidate - 1.0) * 100.0
+        if drop_now > -current_min + 1e-6:
+            continue
+        peak, peak_index = candidate, index
+        break
+    if peak is None or peak_index is None:
+        return None
+
+    peak_age_days = len(closes) - 1 - peak_index
+    # 从峰值后的第 1 天、第 2 天……到今天的逐日累计跌幅
+    drop_path = [
+        (closes[peak_index + offset] / peak - 1.0) * 100.0
+        for offset in range(1, peak_age_days + 1)
+    ]
+
+    # 只认峰值后 window_days 个交易日内的跌破；更慢的下跌不算「急跌」
+    days_to_20 = None
+    breach_drop = None
+    for offset, drop in enumerate(drop_path[:window_days], start=1):
+        if drop <= -min_drop + 1e-6:
+            days_to_20 = offset
+            breach_drop = drop
+            break
+    if days_to_20 is None or breach_drop is None:
+        return None
+
+    # 跌速 = 跌破 20% 当天的实际跌幅 / 天数；2 天 -20% 比 5 天 -30% 更快
+    move = _price_move(bars, peak_index, peak_index + days_to_20, breach_drop)
+
+    run_up_lookback = int(cfg.get("run_up_lookback_days") or 15)
+    base = min(closes[max(0, peak_index - run_up_lookback): peak_index + 1])
+    run_up_pct = (peak / base - 1.0) * 100.0 if base > 0 else None
+    fast_rise = run_up_pct is not None and run_up_pct >= float(
+        cfg.get("fast_rise_pct_min") or 30.0
+    )
+
+    def _drop(offset: int) -> Optional[float]:
+        return round(drop_path[offset - 1], 2) if len(drop_path) >= offset else None
+
+    down_streak_days = 0
+    for index in range(len(closes) - 1, 0, -1):
+        if closes[index] < closes[index - 1]:
+            down_streak_days += 1
+        else:
+            break
+    down_streak_pct = None
+    if down_streak_days >= 2:
+        down_streak_pct = (closes[-1] / closes[-1 - down_streak_days] - 1.0) * 100.0
+
+    return {
+        "lookback_days": effective_lookback,
+        "peak_close": round(peak, 2),
+        "peak_date": bars[peak_index].get("date"),
+        "peak_age_days": peak_age_days,
+        "drop_pct": round(drop_path[-1], 2),
+        "drop_1d_pct": _drop(1),
+        "drop_2d_pct": _drop(2),
+        "drop_3d_pct": _drop(3),
+        "drop_4d_pct": _drop(4),
+        "drop_5d_pct": _drop(5),
+        "days_to_20": days_to_20,
+        "breach_threshold_pct": min_drop,
+        "breach_drop_pct": round(breach_drop, 2),
+        "crash_speed_pct_per_day": -move["pct_per_day"],
+        "move": move,
+        "run_up_pct": round(run_up_pct, 2) if run_up_pct is not None else None,
+        "fast_rise": fast_rise,
+        "down_streak_days": down_streak_days,
+        "down_streak_pct": round(down_streak_pct, 2) if down_streak_pct is not None else None,
+        "nmc_yi": round(nmc_yi, 1) if nmc_yi else None,
+    }
+
+
+def detect_quick_pullback(
+    bars: Sequence[Dict[str, Any]], cfg: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """急涨后短回踩再涨（纯观察，2026-12-13 用户口径）。
+
+    只回答「突然涨了一段 → 只回调 2~3 天、幅度不大 → 今天又涨」：
+    - 波段高点在 2~8 个交易日前；
+    - 底部到波段高点涨幅 15%~80%、用时 ≤10 个交易日（突然涨，不是慢涨）；
+    - 回调 2~3 个交易日、幅度 -15%~-2%，低点不破底部 5%；
+    - 回调低点后 1~3 个交易日内今天重新上涨（涨幅 ≥2%）并站上 MA10；
+    - 回调期成交额不超过上涨期（缩量回踩）。
+    只描述图形，不判断后续。
+    """
+    swing_window = int(cfg.get("swing_window_days") or 12)
+    if len(bars) < max(25, swing_window + 5):
+        return None
+    closes = [float(bar.get("close") or 0.0) for bar in bars]
+    highs = [float(bar.get("high") or bar.get("close") or 0.0) for bar in bars]
+    lows = [float(bar.get("low") or bar.get("close") or 0.0) for bar in bars]
+    if min(highs) <= 0 or min(lows) <= 0:
+        return None
+
+    swing_slice = bars[-swing_window:-1]
+    if len(swing_slice) < 5:
+        return None
+    swing_rel = max(
+        range(len(swing_slice)),
+        key=lambda index: float(swing_slice[index].get("high") or 0.0),
+    )
+    swing_idx = len(bars) - swing_window + swing_rel
+    swing_age = len(bars) - 1 - swing_idx
+    if not (
+        int(cfg.get("swing_age_min_days") or 2)
+        <= swing_age
+        <= int(cfg.get("swing_age_max_days") or 8)
+    ):
+        return None
+
+    base_start = max(0, swing_idx - int(cfg.get("base_lookback_days") or 10))
+    base_slice = bars[base_start:swing_idx + 1]
+    if len(base_slice) < 5:
+        return None
+    base_rel = min(
+        range(len(base_slice)),
+        key=lambda index: float(base_slice[index].get("low") or 0.0),
+    )
+    base_idx = base_start + base_rel
+    base_low = lows[base_idx]
+    swing_high = highs[swing_idx]
+    rally_days = swing_idx - base_idx
+    if rally_days <= 0 or rally_days > int(cfg.get("rally_days_max") or 10):
+        return None
+    rally_gain_pct = (swing_high / base_low - 1.0) * 100.0
+    if not (
+        float(cfg.get("rally_gain_pct_min") or 15.0)
+        <= rally_gain_pct
+        <= float(cfg.get("rally_gain_pct_max") or 80.0)
+    ):
+        return None
+
+    pull_slice = bars[swing_idx + 1:-1]
+    if len(pull_slice) < int(cfg.get("pullback_days_min") or 2):
+        return None
+    pull_rel = min(
+        range(len(pull_slice)),
+        key=lambda index: float(pull_slice[index].get("low") or 0.0),
+    )
+    pull_idx = swing_idx + 1 + pull_rel
+    pullback_days = pull_idx - swing_idx
+    if not (
+        int(cfg.get("pullback_days_min") or 2)
+        <= pullback_days
+        <= int(cfg.get("pullback_days_max") or 3)
+    ):
+        return None
+    pullback_low = lows[pull_idx]
+    pullback_pct = (pullback_low / swing_high - 1.0) * 100.0
+    if not (
+        float(cfg.get("pullback_pct_min") or -15.0)
+        <= pullback_pct
+        <= float(cfg.get("pullback_pct_max") or -2.0)
+    ):
+        return None
+    if pullback_low < base_low * 1.05:
+        return None
+
+    resume_delay = len(bars) - 1 - pull_idx
+    if not (1 <= resume_delay <= int(cfg.get("resume_delay_max_days") or 3)):
+        return None
+    close = closes[-1]
+    prev_close = closes[-2]
+    resume_pct = (close / prev_close - 1.0) * 100.0 if prev_close else 0.0
+    if resume_pct < float(cfg.get("resume_pct_min") or 2.0) or close <= prev_close:
+        return None
+    ma10 = sum(closes[-10:]) / 10.0
+    if bool(cfg.get("hold_ma10", True)) and close < ma10:
+        return None
+
+    amounts = [float(bar.get("amount") or 0.0) for bar in bars]
+    volume_shrink = None
+    if all(value > 0 for value in amounts[base_idx:pull_idx + 1]):
+        # 和「波段最后 5 天」比，而不是和底部横盘比：底部量本来就小，
+        # 拿整段底部+拉升做分母会把所有回踩都判成放量。
+        rally_amounts = amounts[max(base_idx, swing_idx - 4):swing_idx + 1]
+        pull_amounts = amounts[swing_idx + 1:pull_idx + 1]
+        if rally_amounts and pull_amounts:
+            volume_shrink = (sum(pull_amounts) / len(pull_amounts)) / (
+                sum(rally_amounts) / len(rally_amounts)
+            )
+            if volume_shrink > float(cfg.get("volume_shrink_max") or 1.0):
+                return None
+
+    return {
+        "base_low": round(base_low, 2),
+        "base_date": bars[base_idx].get("date"),
+        "swing_high": round(swing_high, 2),
+        "swing_date": bars[swing_idx].get("date"),
+        "swing_age_days": swing_age,
+        "rally_days": rally_days,
+        "rally_gain_pct": round(rally_gain_pct, 2),
+        "pullback_low": round(pullback_low, 2),
+        "pullback_date": bars[pull_idx].get("date"),
+        "pullback_days": pullback_days,
+        "pullback_pct": round(pullback_pct, 2),
+        "resume_delay_days": resume_delay,
+        "resume_pct": round(resume_pct, 2),
+        "volume_shrink": round(volume_shrink, 2) if volume_shrink is not None else None,
+        "ma10": round(ma10, 2),
+        "spark": [round(value, 2) for value in closes[-SPARK_POINTS:] if value],
     }
 
 
@@ -582,7 +882,8 @@ def detect_crash_stall(
     if not post:
         return None
     trough = min(post)
-    drop_days = post.index(trough) + 1  # 峰 → 谷 用掉的交易日
+    trough_index = peak_offset + 1 + post.index(trough)
+    drop_days = trough_index - peak_offset  # 峰 → 谷 用掉的交易日
     drop_pct = (trough / peak - 1.0) * 100.0
     if drop_pct > -float(cfg.get("drop_pct_min") or 25.0):
         return None
@@ -605,6 +906,9 @@ def detect_crash_stall(
         "max_5d_gain_pct": round(max_5d_gain_pct, 2),
         "peak_close": round(peak, 2),
         "trough_close": round(trough, 2),
+        "peak_date": bars[peak_offset].get("date"),
+        "trough_date": bars[trough_index].get("date"),
+        "move": _price_move(bars, peak_offset, trough_index, drop_pct),
     }
 
 
@@ -633,6 +937,8 @@ def detect_slide_stall(
 
     window = closes[-lookback:]
     peak = max(window)
+    peak_index = len(closes) - lookback + window.index(peak)
+    peak_age_days = len(closes) - 1 - peak_index
     drawdown_pct = (closes[-1] / peak - 1.0) * 100.0
     if drawdown_pct > float(cfg.get("drawdown_pct_max") or -45.0):
         return None
@@ -657,7 +963,11 @@ def detect_slide_stall(
         **size,
         **_flow_tag(flow, cfg),
         "drawdown_pct": round(drawdown_pct, 2),
+        "move": _price_move(bars, peak_index, len(bars) - 1, drawdown_pct),
         "chg20_pct": round(chg20_pct, 2),
+        "peak_close": round(peak, 2),
+        "peak_age_days": peak_age_days,
+        "peak_date": bars[peak_index].get("date"),
         "up_days20": up_days20,
         "days_since_peak": len(window) - 1 - window.index(peak),
     }
@@ -753,7 +1063,10 @@ def detect_breakout(bars: Sequence[Dict[str, Any]], cfg: Dict[str, Any]) -> Opti
         return None
     if float(chg) < float(cfg.get("chg_pct_min") or 3.0):
         return None
-    return {"volume_ratio": round(float(ratio), 2), "chg_pct": round(float(chg), 2)}
+    return {
+        "volume_ratio": round(float(ratio), 2), "chg_pct": round(float(chg), 2),
+        "move": _price_move(bars, len(bars) - 2, len(bars) - 1, float(chg)),
+    }
 
 
 def daily_returns(closes: Sequence[float], window: int) -> Optional[List[float]]:
@@ -1169,6 +1482,7 @@ def detect_slow_climb(
     )
     lhb = lhb or {}
     return {
+        "move": _price_move(bars, len(bars) - 1 - lookback, len(bars) - 1, chg_pct),
         "up_day_ratio": round(up_ratio, 3),
         "median_abs_ret": round(median_abs, 2),
         "chg20_pct": round(chg_pct, 1),
@@ -1240,23 +1554,104 @@ def build_reason(item: Dict[str, Any]) -> str:
         return "；".join(parts)
 
     if trigger == "slow_climb":
-        parts = [f"20 日 {item.get('chg20_pct')}%"]
+        days = (item.get("move") or {}).get("trading_days", 20)
+        parts = [f"{days} 日 {item.get('chg20_pct')}%"]
         ratio = item.get("up_day_ratio")
         if ratio is not None:
             # up_day_ratio 是 0~1 的占比（20 日窗口），换成「涨了几天」更好读
-            parts.append(f"上涨 {round(float(ratio) * 20)}/20 天")
+            parts.append(f"上涨 {round(float(ratio) * days)}/{days} 天")
         if item.get("max_pullback_pct") is not None:
             parts.append(f"最大回撤 {item['max_pullback_pct']}%（{item.get('recovery_days') or 0} 日收回）")
         if cap_text:
             parts.append(cap_text)
         return "；".join(parts)
 
-    if trigger == "crash_stall":
+    if trigger == "quick_pullback":
+        base_low = item.get("base_low")
+        swing_high = item.get("swing_high")
+        pullback_low = item.get("pullback_low")
+        swing_date = str(item.get("swing_date") or "")[5:]
+        base_date = str(item.get("base_date") or "")[5:]
+        pull_date = str(item.get("pullback_date") or "")[5:]
+        move = (
+            f"近 {item.get('rally_days')} 日 {base_low}"
+            + (f"（{base_date}）" if base_date else "")
+            + f" → {swing_high}（+{item.get('rally_gain_pct')}%"
+            + (f"，{swing_date}" if swing_date else "")
+            + "）"
+            if base_low is not None and swing_high is not None
+            else f"前面 {item.get('rally_days')} 日涨 {item.get('rally_gain_pct')}%"
+        )
         parts = [
-            f"起涨 +{item.get('run_up_pct')}% → 峰后 {item.get('drop_pct')}%（{item.get('drop_days')} 日）",
-            f"起涨段 {item.get('max_limit_up_streak') or 0} 连板 / 5日+{item.get('max_5d_gain_pct') or 0}%",
-            f"昨 {_fmt_money(item.get('stall_pct'))}%",
+            move,
+            f"回调 {item.get('pullback_days')} 日 {item.get('pullback_pct')}%"
+            + (f"（{pullback_low}" + (f"，{pull_date}" if pull_date else "") + "）" if pullback_low is not None else ""),
+            f"今 +{item.get('resume_pct')}% 再涨",
         ]
+        if item.get("volume_shrink") is not None:
+            parts.append(f"回踩缩量 {item.get('volume_shrink')}x")
+        parts.append(f"MA10 {item.get('ma10')}")
+        if cap_text:
+            parts.append(cap_text)
+        return "；".join(parts)
+
+    if trigger == "sharp_drop":
+        # 纯展示：从高点、几天跌破哪个档位、1~5 日逐日跌幅；不写「可能反弹」。
+        lookback = item.get("lookback_days") or 10
+        peak = item.get("peak_close")
+        close = item.get("close")
+        if peak is not None and close is not None:
+            parts = [f"近 {lookback} 日内的局部高点 {peak} → 扫描日收盘 {close}（{item.get('drop_pct')}%）"]
+        else:
+            parts = [f"今较峰值 {item.get('drop_pct')}%"]
+        days = item.get("days_to_20")
+        if days is not None:
+            breach = item.get("breach_drop_pct")
+            speed = item.get("crash_speed_pct_per_day")
+            detail = f"第 {days} 天跌破 {item.get('breach_threshold_pct', 20):g}%"
+            if breach is not None:
+                extra = f"自高点累计 {breach}%"
+                if speed is not None:
+                    extra += f"，跌速 {speed}%/天"
+                detail += f"（{extra}）"
+            parts.append(detail)
+        day_drops = []
+        for days, key in (
+            (1, "drop_1d_pct"),
+            (2, "drop_2d_pct"),
+            (3, "drop_3d_pct"),
+            (4, "drop_4d_pct"),
+            (5, "drop_5d_pct"),
+        ):
+            value = item.get(key)
+            if value is not None:
+                day_drops.append(f"{days}日 {value}%")
+        if day_drops:
+            parts.append(" / ".join(day_drops))
+        run_up = item.get("run_up_pct")
+        if run_up is not None:
+            suffix = "（快速拉升）" if item.get("fast_rise") else ""
+            parts.append(f"起涨 +{run_up}%{suffix}")
+        if cap_text:
+            parts.append(cap_text)
+        return "；".join(parts)
+
+    if trigger == "crash_stall":
+        # 用户口径（2026-12-09）：先说清「从最高点、几个交易日、跌了多少」，再说起涨与止跌。
+        peak = item.get("peak_close")
+        trough = item.get("trough_close")
+        move = (
+            f"从高点 {peak} 到谷底 {trough}，{item.get('drop_days')} 个交易日 {item.get('drop_pct')}%"
+            if peak is not None and trough is not None
+            else f"从高点 {item.get('drop_days')} 个交易日 {item.get('drop_pct')}%"
+        )
+        parts = [
+            move,
+            f"起涨 +{item.get('run_up_pct')}%（{item.get('max_limit_up_streak') or 0} 连板 / 5日+{item.get('max_5d_gain_pct') or 0}%）",
+        ]
+        if item.get("peak_age_days") is not None:
+            parts.append(f"高点在 {item.get('peak_age_days')} 个交易日前")
+        parts.append(f"止跌日 {_fmt_money(item.get('stall_pct'))}%")
         if item.get("age_days"):
             state = item.get("bounce_state") or "未反弹"
             detail = f"进榜第 {item['age_days']} 天 · {state}"
@@ -1270,9 +1665,18 @@ def build_reason(item: Dict[str, Any]) -> str:
         return "；".join(part for part in parts if part)
 
     if trigger == "slide_stall":
+        peak = item.get("peak_close")
+        age = item.get("peak_age_days")
+        close = item.get("close")
+        head = "40 日高点"
+        if peak is not None:
+            head += f" {peak}"
+        if age is not None:
+            head += f"（{age} 个交易日前）"
+        now = f"今 {close}（{item.get('drawdown_pct')}%）" if close is not None else f"今 {item.get('drawdown_pct')}%"
         return (
-            f"40 日 {item.get('drawdown_pct')}%；20 日 {item.get('chg20_pct')}%"
-            f"；阴跌 {item.get('up_days20')}/20；{cap_text}"
+            f"{head} → {now}；20 日 {item.get('chg20_pct')}%"
+            f"；上涨 {item.get('up_days20')}/20 天；{cap_text}"
         ).strip("；")
 
     if trigger == "flow_dip":
@@ -1383,6 +1787,15 @@ def evaluate(
             )
             signals.append(dict(base, trigger="slide_stall", severity=severity, **slide))
 
+    # 短期急跌榜（纯展示）：不要求市值/换手/止跌/无事件，ST/新股也照列，由人判断
+    sharp = detect_sharp_drop(bars, config.get("sharp_drop") or {}, cap, board=board)
+    if sharp:
+        signals.append(dict(base, trigger="sharp_drop", **sharp))
+
+    quick = detect_quick_pullback(bars, config.get("quick_pullback") or {})
+    if quick:
+        signals.append(dict(base, trigger="quick_pullback", **quick))
+
     stall = detect_stall(closes, lows, config.get("stall") or {})
     if stall:
         gate = stall_liquidity_gate(
@@ -1432,6 +1845,10 @@ def evaluate(
                     trigger="stall",
                     **stall,
                     **gate,
+                    move=_price_move(
+                        bars, len(bars) - stall["stall_days"], len(bars) - 1,
+                        (closes[-1] / closes[-stall["stall_days"]] - 1.0) * 100.0,
+                    ),
                     today_yang=today_yang,
                     today_strong=today_strong,
                     today_limit_up=bool(today_pct is not None and today_pct >= limit_line),
@@ -1788,9 +2205,15 @@ def scan(
     earnings_codes = load_earnings_codes(days=30, as_of=as_of) if with_events else set()
     buckets: Dict[str, List[Dict[str, Any]]] = {name: [] for name in TRIGGER_ORDER}
     current: Dict[str, List[Dict[str, Any]]] = {}
+    short_history: Dict[str, List[Dict[str, Any]]] = {}
     stale = 0
     for code, bars in bars_by_code.items():
-        if code in INDEX_CODES or len(bars) < min(window, 25):
+        if not bars or code in INDEX_CODES:
+            continue
+        if len(bars) < min(window, 25):
+            # 上市不足 25 根 K 线的新股不参与形态判定，但保留给纯展示的短期急跌榜
+            if len(bars) >= 5 and bars[-1].get("date") == as_of:
+                short_history[code] = bars
             continue
         # 停牌/退市股的最后一条不是基准日：不回撤判定（否则会把退市股算成超跌）
         if bars[-1].get("date") != as_of:
@@ -1837,19 +2260,39 @@ def scan(
                 continue
             bucket.append(signal)
 
+    # 新股/短历史：只跑纯展示的 sharp_drop，不参与其它形态判定；ST 仍剔除
+    for code, bars in short_history.items():
+        if _is_st_name(_stock_name(code)):
+            continue
+        board = classify_board(code, cfg)
+        if board is None:
+            continue
+        cap = market_cap.nmc_yi(cap_rows, code) if cap_available else None
+        sharp = detect_sharp_drop(bars, cfg.get("sharp_drop") or {}, cap, board=board)
+        if not sharp:
+            continue
+        base = {
+            "code": code,
+            "name": _stock_name(code),
+            "board": board,
+            "close": round(bars[-1].get("close") or 0.0, 2),
+            "as_of": bars[-1].get("date"),
+        }
+        buckets.setdefault("sharp_drop", []).append(dict(base, trigger="sharp_drop", **sharp))
+
     def _sort_key(item: Dict[str, Any]) -> Tuple[Any, ...]:
         trigger = item["trigger"]
-        if trigger == "flow_dip":
-            return (0, -((item.get("lhb_inst_wan") or 0.0) * 2 + (item.get("lhb_net_wan") or 0.0)), item["code"])
-        if trigger == "crash_stall":
-            # 用户口径（2026-11-30）：反弹进度优先于跌幅——二波启动排最前，失效排最后
-            # （页面上失效那批默认折叠），旧的「×资金优先 + 跌得深优先」作为组内次序保留。
-            state_rank = BOUNCE_STATE_ORDER.get(str(item.get("bounce_state") or ""), 9)
-            cross_rank = 0 if item.get("cross") else 1
-            return (state_rank, cross_rank, item.get("drop_pct") or 0.0, item["code"])
-        if trigger == "slide_stall":
-            extreme = 0 if item.get("severity") == "extreme" else 1
-            return (extreme, item.get("drawdown_pct") or 0.0, item["code"])
+        if trigger in ("flow_dip", "crash_stall", "slide_stall", "sharp_drop"):
+            return decline_sort_key(item)
+        if trigger == "quick_pullback":
+            # 先看前面「突然涨」的力度，再看今天反弹；同等涨幅下回调越浅越靠前
+            return (
+                0,
+                -(item.get("rally_gain_pct") or 0.0),
+                -(item.get("resume_pct") or 0.0),
+                abs(item.get("pullback_pct") or 99.0),
+                item["code"],
+            )
         if trigger == "stall":
             # 用户口径（2026-11-30）：今天动了（涨停 / 涨幅≥3% / 阳线放量）的先列；
             # 然后再比连续在榜天数（盯得越久越值得看），最后才比振幅。
@@ -1904,7 +2347,13 @@ def scan(
             "（缺快照的交易日会中断连续计数），不是全历史"
         )
     if st_skipped:
-        limitations.append(f"{st_skipped} 条命中来自 ST/退市整理股，按用户口径已整组剔除")
+        limitations.append(
+            f"{st_skipped} 条命中来自 ST/退市整理股，已整组剔除（含短期急跌榜）"
+        )
+    if short_history:
+        limitations.append(
+            f"{len(short_history)} 只上市不足 25 根 K 线的新股只参与短期急跌榜，不参与其它形态判定"
+        )
     if stale:
         limitations.append(f"{stale} 只停牌/退市（末日不及扫描基准日）已跳过，不参与形态判定")
     if flow_map:
@@ -1917,7 +2366,7 @@ def scan(
         )
         limitations.append(
             "「超跌 × 资金」交叉（crash_stall 带×资金）：36 日回放 25 个信号，次日 ≥9% 概率 12.0%"
-            "（无交叉 4.2%、全市场 1.7%），已排到 crash_stall 组内最前"
+            "（无交叉 4.2%、全市场 1.7%）；只作历史对照，止跌组先比跌速，同速再看反弹进度与资金交叉"
         )
     else:
         limitations.append("缺龙虎榜缓存：现金流（flow_dip）与「×资金」交叉标记整体跳过")
@@ -1978,6 +2427,16 @@ def scan(
         limitations.append(
             "缺流通市值快照：slow_climb（40~300 亿）整体跳过（先跑 scripts/fetch_market_cap.py）"
         )
+    quick_cfg = cfg.get("quick_pullback") or {}
+    limitations.append(
+        f"quick_pullback（急涨短回踩再涨，纯观察）= 底部→波段高 "
+        f"{quick_cfg.get('rally_gain_pct_min') or 15}%~{quick_cfg.get('rally_gain_pct_max') or 80}%、"
+        f"用时 ≤{quick_cfg.get('rally_days_max') or 10} 日；回调 "
+        f"{quick_cfg.get('pullback_days_min') or 2}~{quick_cfg.get('pullback_days_max') or 3} 日、"
+        f"{abs(quick_cfg.get('pullback_pct_max') or -2):.0f}%~{abs(quick_cfg.get('pullback_pct_min') or -15):.0f}%，"
+        f"低点不破底部 5%；回调低点后 1~{quick_cfg.get('resume_delay_max_days') or 3} 日内"
+        f"今涨 ≥{quick_cfg.get('resume_pct_min') or 2}% 且站上 MA10；只描述图形，不判断后续"
+    )
     limitations.append(
         f"wave_up（涨停波段，类九阳/冰山）= {wave_lookback} 日内 ≥{wave_cfg.get('limit_up_min') or 3} 次收盘涨停 + "
         f"最近 {wave_cfg.get('recent_days') or 5} 日仍在涨停 + {wave_lookback} 日涨幅 ≥{wave_cfg.get('chg20_pct_min') or 35}% + "
@@ -2176,7 +2635,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for line in payload["limitations"]:
         print(f"[limitation] {line}")
     if args.write:
-        target = write_snapshot(payload)
+        target = write_snapshot(payload, Path(args.out_dir) if args.out_dir else None)
         print(f"[scan] 快照已写：{target}")
     return 0
 

@@ -84,6 +84,39 @@ def test_focus_pool_requires_attention_or_capital() -> None:
     assert scores["600410"] > scores["600600"]
 
 
+def test_focus_pool_structure_requires_ma20_confirmation() -> None:
+    """超额为正但 MA20 缺失：如实展示超额，不给「站稳」结论、也不加结构分（2026-12-07）。"""
+    payload = fp.build_focus_pool(
+        "2026-12-04",
+        hot_board=None,
+        lhb=None,
+        review=None,
+        structure=[{"code": "600600", "name": "青岛啤酒", "excess20_pp": 1.5}],
+        size=5,
+    )
+    row = payload["rows"][0]
+    assert row["score"] == 0.0
+    assert row["in_structure"] is False
+    assert row["structure_missing_ma20"] is True
+    reasons = " ".join(row["reasons"])
+    assert "站稳 MA20" not in reasons
+    assert "MA20 数据缺失" in reasons
+
+
+def test_focus_pool_structure_confirmed_requires_ma20_above() -> None:
+    """超额为正但未站上 MA20：不给结构分，也不进池（没有其它证据时）。"""
+    payload = fp.build_focus_pool(
+        "2026-12-04",
+        hot_board=None,
+        lhb=None,
+        review=None,
+        structure=[{"code": "600600", "name": "青岛啤酒", "excess20_pp": 1.5, "dist_ma20": -0.01}],
+        size=5,
+    )
+    assert payload["status"] == "pending"
+    assert payload["rows"] == []
+
+
 def test_focus_pool_scores_limit_up_and_lhb() -> None:
     payload = fp.build_focus_pool(
         "2026-11-27",

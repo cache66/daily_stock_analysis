@@ -97,10 +97,13 @@ def test_stall_requires_ten_days_and_no_new_low(config) -> None:
 def test_breakout_needs_volume_ratio_and_change(config) -> None:
     cfg = config["breakout"]
     bars = _bars([10.0, 10.0, 10.0, 10.0, 10.0, 10.5], volumes=[1000, 1000, 1000, 1000, 1000, 2000])
+    bars[-2]["date"], bars[-1]["date"] = "2026-12-04", "2026-12-07"  # 周五 → 周一
     hit = st.detect_breakout(bars, cfg)
     assert hit is not None
     assert hit["volume_ratio"] == pytest.approx(2.0)
     assert hit["chg_pct"] == pytest.approx(5.0)
+    assert hit["move"] == {"start_date": "2026-12-04", "end_date": "2026-12-07",
+                           "trading_days": 1, "change_pct": 5.0, "pct_per_day": 5.0}
 
     weak = _bars([10.0, 10.0, 10.0, 10.0, 10.0, 10.5], volumes=[1000, 1000, 1000, 1000, 1000, 1100])
     assert st.detect_breakout(weak, cfg) is None, "量比不够不算走强"
@@ -136,8 +139,14 @@ def test_crash_stall_matches_lemei_pattern(config) -> None:
     assert hit is not None
     assert hit["run_up_pct"] == pytest.approx(51.9, abs=1.0)
     assert hit["drop_pct"] == pytest.approx(-38.3, abs=0.5)
+    assert hit["move"] == {"start_date": bars[16]["date"], "end_date": bars[-2]["date"],
+                           "trading_days": 6, "change_pct": hit["drop_pct"], "pct_per_day": -6.38}
     assert hit["drop_days"] == 6
     assert hit["stall_pct"] == pytest.approx(-0.68, abs=0.1)
+    # 用户口径（2026-12-09）：条目要说清从哪个高点、几个交易日跌了多少
+    assert hit["peak_date"] and hit["trough_date"]
+    reason = st.build_reason({**hit, "trigger": "crash_stall", "code": "600200"})
+    assert "从高点" in reason and "个交易日" in reason and "起涨" in reason
 
 
 def test_crash_stall_rejects_big_cap_and_unstable_tail(config) -> None:
@@ -176,6 +185,171 @@ def test_crash_stall_rejects_slow_30pct_rise(config) -> None:
     assert st.detect_crash_stall(fast, config["crash_stall"], nmc_yi=74.5, board="main") is not None
 
 
+def test_sharp_drop_2d20_qualifies(config) -> None:
+    """2 天跌 20% 就进榜；显示第 2 天跌破 20% 和跌速。"""
+    closes = [10.0] * 7 + [10.0, 10.8, 10.0, 8.64]
+    hit = st.detect_sharp_drop(_bars(closes), config["sharp_drop"], nmc_yi=50.0)
+    assert hit is not None
+    assert hit["peak_close"] == 10.8
+    assert hit["peak_age_days"] == 2
+    assert hit["drop_pct"] == pytest.approx(-20.0, abs=0.1)
+    assert hit["days_to_20"] == 2
+    assert hit["breach_drop_pct"] == pytest.approx(-20.0, abs=0.1)
+    assert hit["crash_speed_pct_per_day"] == pytest.approx(10.0, abs=0.1)
+    assert "days_to_25" not in hit, "不再保留多档阶梯"
+    assert hit["drop_1d_pct"] == pytest.approx(-7.41, abs=0.1)
+    assert hit["drop_2d_pct"] == pytest.approx(-20.0, abs=0.1)
+    reason = st.build_reason({**hit, "trigger": "sharp_drop", "close": 8.64, "code": "600200"})
+    assert "第 2 天跌破 20%" in reason and "跌速 10.0%/天" in reason
+    assert "1日 -7.41%" in reason and "2日 -20.0%" in reason
+
+
+def test_sharp_drop_3d25_qualifies_and_fast_rise(config) -> None:
+    """3 天跌 25%：第 2 天就已跌破 20%，按跌速和保护性展示仍进榜。"""
+    closes = [8.0] * 7 + [8.0, 12.0, 10.8, 9.6, 9.0]
+    hit = st.detect_sharp_drop(_bars(closes), config["sharp_drop"], nmc_yi=50.0)
+    assert hit is not None
+    assert hit["peak_close"] == 12.0
+    assert hit["peak_age_days"] == 3
+    assert hit["drop_pct"] == pytest.approx(-25.0, abs=0.1)
+    assert hit["move"] == {"start_date": "2026-01-09", "end_date": "2026-01-11",
+                           "trading_days": 2, "change_pct": -20.0, "pct_per_day": -10.0}
+    assert hit["days_to_20"] == 2
+    assert hit["breach_drop_pct"] == pytest.approx(-20.0, abs=0.1)
+    assert hit["run_up_pct"] == pytest.approx(50.0, abs=0.1)
+    assert hit["fast_rise"] is True
+    reason = st.build_reason({**hit, "trigger": "sharp_drop", "close": 9.0, "code": "002579"})
+    assert "第 2 天跌破 20%" in reason
+    assert "起涨 +50.0%（快速拉升）" in reason
+
+
+def test_sharp_drop_excludes_star_board(config) -> None:
+    """用户口径（2026-12-10）：先不展示科创板（688/689）。"""
+    closes = [10.0] * 7 + [10.0, 10.8, 10.0, 8.64]
+    bars = _bars(closes)
+    assert st.detect_sharp_drop(bars, config["sharp_drop"], nmc_yi=50.0, board="star") is None
+    assert st.detect_sharp_drop(bars, config["sharp_drop"], nmc_yi=50.0, board="main") is not None
+
+
+def test_sharp_drop_current_drop_must_be_at_least_10(config) -> None:
+    """先跌 25% 又反弹到只比高点低 5%：当前不超跌，不进榜。"""
+    closes = [10.0, 12.0, 10.8, 9.6, 9.0, 11.4]
+    assert st.detect_sharp_drop(_bars(closes), config["sharp_drop"]) is None
+
+
+def test_sharp_drop_slow_decline_is_not_listed(config) -> None:
+    """慢慢阴跌：总共跌 26.7%，但 5 天内只跌 16.7% → 不算急跌，交给长期下跌榜。"""
+    closes = [10.0, 10.5] + [12.0, 11.6, 11.2, 10.8, 10.4, 10.0, 9.6, 9.2, 8.8]
+    assert st.detect_sharp_drop(_bars(closes), config["sharp_drop"]) is None
+
+    # 同样跌幅放到 2 天内完成 → 进榜
+    fast = [10.0] * 7 + [10.0, 12.0, 10.0, 9.6]
+    hit = st.detect_sharp_drop(_bars(fast), config["sharp_drop"], nmc_yi=50.0)
+    assert hit is not None
+    assert hit["days_to_20"] == 2
+    assert hit["drop_pct"] == pytest.approx(-20.0, abs=0.1)
+    assert hit["crash_speed_pct_per_day"] == pytest.approx(10.0, abs=0.1)
+
+
+def test_sharp_drop_supports_short_history(config) -> None:
+    """上市不足 10 根 K 线也要按实际窗口算。"""
+    closes = [8.0, 10.0, 12.0, 10.8, 9.6, 9.0]
+    hit = st.detect_sharp_drop(_bars(closes), config["sharp_drop"], nmc_yi=50.0)
+    assert hit is not None
+    assert hit["lookback_days"] == 6
+    assert hit["peak_close"] == 12.0
+    assert hit["peak_age_days"] == 3
+    assert hit["drop_pct"] == pytest.approx(-25.0, abs=0.1)
+    assert hit["days_to_20"] == 2
+
+
+def test_sharp_drop_same_peak_uses_most_recent_occurrence(config) -> None:
+    """同一最高价出现多次时取最近一次，避免把中间反弹也算进跌幅天数。"""
+    closes = [10.0, 12.0, 10.0, 12.0, 9.0, 9.0]
+    hit = st.detect_sharp_drop(
+        _bars(closes),
+        {**config["sharp_drop"], "lookback_days": 5},
+        nmc_yi=50.0,
+    )
+    assert hit is not None
+    assert hit["peak_close"] == 12.0
+    assert hit["peak_age_days"] == 2
+    assert hit["drop_pct"] == pytest.approx(-25.0, abs=0.1)
+    assert hit["days_to_20"] == 1
+    assert hit["crash_speed_pct_per_day"] == pytest.approx(25.0, abs=0.1)
+
+
+def test_sharp_drop_uses_most_recent_qualifying_peak(config) -> None:
+    """3 天跌破 25% 就从 3 天前的局部高点算，不被 10 日内更早的更高点拉长。"""
+    closes = [10.0, 12.0, 10.0, 9.0, 12.0, 11.0, 10.0, 8.8]
+    hit = st.detect_sharp_drop(_bars(closes), config["sharp_drop"], nmc_yi=50.0)
+    assert hit is not None
+    assert hit["peak_close"] == 12.0
+    assert hit["peak_age_days"] == 3
+    assert hit["drop_pct"] == pytest.approx(-26.67, abs=0.1)
+    assert hit["days_to_20"] == 3
+    assert hit["breach_drop_pct"] == pytest.approx(-26.67, abs=0.1)
+    assert hit["crash_speed_pct_per_day"] == pytest.approx(8.89, abs=0.05)
+
+
+def test_sharp_drop_sort_puts_fastest_crash_first() -> None:
+    """跌速优先：2 天 -20% 排在 5 天 -31% 前面；同速时快速拉升优先。"""
+    fast_2d = {
+        "code": "600001",
+        "crash_speed_pct_per_day": 10.0,
+        "fast_rise": False,
+        "drop_pct": -20.0,
+        "run_up_pct": 10.0,
+    }
+    slow_5d = {
+        "code": "600002",
+        "crash_speed_pct_per_day": 6.2,
+        "fast_rise": True,
+        "drop_pct": -31.0,
+        "run_up_pct": 100.0,
+    }
+    assert st.sharp_drop_sort_key(fast_2d) < st.sharp_drop_sort_key(slow_5d)
+
+    fast_rise_same_speed = {**fast_2d, "code": "600003", "fast_rise": True}
+    assert st.sharp_drop_sort_key(fast_rise_same_speed) < st.sharp_drop_sort_key(fast_2d)
+
+
+def _quick_pullback_bars(*, pullback=(12.6, 12.2, 12.0), last_close=12.8):
+    closes = [10.0] * 20 + [10.8, 11.6, 12.4, 13.0, 13.2] + list(pullback) + [last_close]
+    highs = [10.2] * 20 + [value + 0.2 for value in (10.8, 11.6, 12.4, 13.0, 13.2)] + [value + 0.1 for value in pullback] + [last_close + 0.1]
+    lows = [9.8] * 20 + [value - 0.2 for value in (10.8, 11.6, 12.4, 13.0, 13.2)] + [value - 0.1 for value in pullback] + [last_close - 0.2]
+    amounts = [100.0] * 20 + [200.0] * 5 + [80.0] * len(pullback) + [250.0]
+    return _bars(closes, highs=highs, lows=lows, amounts=amounts)
+
+
+def test_quick_pullback_matches_short_shallow_pullback(config) -> None:
+    """突然涨 15%+ → 只回调 2~3 天、幅度不大 → 今天再涨。"""
+    bars = _quick_pullback_bars()
+    hit = st.detect_quick_pullback(bars, config["quick_pullback"])
+    assert hit is not None
+    assert hit["swing_high"] == pytest.approx(13.4, abs=0.1)
+    assert hit["rally_gain_pct"] == pytest.approx(36.7, abs=1.0)
+    assert hit["pullback_days"] == 3
+    assert hit["pullback_pct"] == pytest.approx(-11.2, abs=0.5)
+    assert hit["resume_pct"] == pytest.approx(6.67, abs=0.2)
+    assert hit["volume_shrink"] == pytest.approx(0.4, abs=0.05)
+    reason = st.build_reason({**hit, "trigger": "quick_pullback", "code": "600797"})
+    assert "回调 3 日" in reason and "今 +6.67% 再涨" in reason
+    assert "回踩缩量" in reason
+
+
+def test_quick_pullback_rejects_deep_pullback_or_no_resume(config) -> None:
+    deep = _quick_pullback_bars(pullback=(11.6, 11.2, 11.0))
+    assert st.detect_quick_pullback(deep, config["quick_pullback"]) is None
+    flat = _quick_pullback_bars(last_close=12.0)
+    assert st.detect_quick_pullback(flat, config["quick_pullback"]) is None
+
+
+def test_quick_pullback_rejects_long_pullback(config) -> None:
+    long_pullback = _quick_pullback_bars(pullback=(12.8, 12.6, 12.4, 12.2, 11.9))
+    assert st.detect_quick_pullback(long_pullback, config["quick_pullback"]) is None
+
+
 def test_slide_stall_needs_small_cap_and_stall(config) -> None:
     """长期跌太多：40 日 -47%、20 日阴跌、最后一根小阳止跌，且盘子小。"""
     closes = [round(100.0 * (0.98 ** day), 3) for day in range(50)]
@@ -185,7 +359,14 @@ def test_slide_stall_needs_small_cap_and_stall(config) -> None:
     hit = st.detect_slide_stall(bars, config["slide_stall"], nmc_yi=30.0)
     assert hit is not None
     assert hit["drawdown_pct"] <= -45.0
+    assert hit["move"]["start_date"] == bars[-40]["date"]
+    assert hit["move"]["end_date"] == bars[-1]["date"]
+    assert hit["move"]["change_pct"] == hit["drawdown_pct"]
+    assert hit["move"]["trading_days"] == 39
     assert hit["up_days20"] <= 9
+    assert hit["peak_close"] is not None and hit["peak_age_days"] >= 0
+    reason = st.build_reason({**hit, "trigger": "slide_stall", "close": bars[-1]["close"], "code": "600200"})
+    assert "40 日高点" in reason and "个交易日前" in reason
 
     assert st.detect_slide_stall(bars, config["slide_stall"], nmc_yi=500.0) is None, "大票不列"
 
@@ -210,6 +391,13 @@ def test_flow_dip_needs_lhb_money(config) -> None:
     buy = {"net_wan": 8000.0, "inst_wan": 3000.0, "days": 3, "last_date": "20261120"}
     assert st.detect_flow_dip(bars, cfg, 92.3, buy) is not None, "深跌 + 龙虎榜净买 就是资金逆势接"
 
+    # 谷底后反弹一天：分母和跌幅都必须停在谷底，不能混用今天距峰值的天数。
+    bars[-1]["close"] = 7.6
+    hit = st.detect_flow_dip(bars, cfg, 92.3, buy)
+    assert hit["peak_age_days"] == 7 and hit["drop_days"] == 6
+    assert hit["move"]["end_date"] == bars[-2]["date"]
+    assert hit["move"]["pct_per_day"] == -6.38
+
     outflow = {"net_wan": -20000.0, "inst_wan": 0.0, "days": 3, "last_date": "20261120"}
     assert st.detect_flow_dip(bars, cfg, 92.3, outflow) is None, "榜净大幅流出 = 资金在跑"
 
@@ -226,12 +414,15 @@ def test_event_guard_blocks_limit_down_cluster(config) -> None:
     assert st.detect_event_risk(_crash_bars(limit_down_tail=1), cfg) is not None, "一字跌停 = 事件型"
     assert st.detect_event_risk(_crash_bars(limit_down_tail=2), cfg) is not None
 
-    # 事件型下跌时，即便形态和资金都符合，也不出任何超跌信号
-    bars = _crash_bars(limit_down_tail=2)
-    risk = st.detect_event_risk(bars, cfg)
+    # 事件型下跌时，即便形态和资金都符合，也不出任何「止跌/资金」类超跌信号；
+    # 纯展示的 sharp_drop 急跌榜仍会列出（2026-12-10 口径：只按阶梯跌幅展示）
+    risk = st.detect_event_risk(_crash_bars(limit_down_tail=2), cfg)
     buy = {"net_wan": 8000.0, "inst_wan": 3000.0, "days": 3, "last_date": "20261120"}
-    hits = st.evaluate("300006", bars, config, cap=92.3, flow=buy, event_risk=risk)
-    assert hits == []
+    steep = _bars([8.0] * 7 + [8.0, 12.0, 10.8, 9.6, 9.0])
+    hits = st.evaluate("300006", steep, config, cap=92.3, flow=buy, event_risk=risk)
+    triggers = [item["trigger"] for item in hits]
+    assert "flow_dip" not in triggers and "crash_stall" not in triggers and "slide_stall" not in triggers
+    assert "sharp_drop" in triggers
 
 
 def test_load_lhb_flow_dedupes_and_reads_inst_seats(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -267,8 +458,12 @@ def test_evaluate_skips_super_oversold_without_market_cap(config) -> None:
     hits = st.evaluate("300006", bars, config, cap=92.3, cap_available=True)
     assert "crash_stall" in [item["trigger"] for item in hits]
 
-    no_cap = st.evaluate("300006", bars, config, cap_available=False)
-    assert [item["trigger"] for item in no_cap] == [], "没有市值快照就不猜，宁可不报"
+    # 没有市值快照：crash/slide 不猜；纯展示的急跌榜不依赖市值，照常列出
+    steep = _bars([8.0] * 7 + [8.0, 12.0, 10.8, 9.6, 9.0], amounts=[2.2e9] * 12)
+    no_cap = st.evaluate("300006", steep, config, cap_available=False)
+    triggers = [item["trigger"] for item in no_cap]
+    assert "crash_stall" not in triggers and "slide_stall" not in triggers
+    assert "sharp_drop" in triggers
 
 
 def test_evaluate_skips_index_and_unknown_board(config) -> None:
@@ -292,6 +487,26 @@ def test_breakout_split_by_quality(config) -> None:
     assert strong[0]["quality"] == "strong"
 
 
+@pytest.mark.parametrize("trigger", ["flow_dip", "crash_stall", "slide_stall"])
+def test_decline_groups_rank_speed_before_secondary_evidence(trigger) -> None:
+    fast = {"trigger": trigger, "code": "601000", "move": {"change_pct": -20, "pct_per_day": -10}}
+    slow = {**fast, "code": "600000", "move": {"change_pct": -30, "pct_per_day": -6},
+            "bounce_state": "二波启动", "severity": "extreme", "cross": "flow+oversold", "lhb_inst_wan": 9000}
+    assert st.decline_sort_key(fast) < st.decline_sort_key(slow)
+    assert st.decline_sort_key(fast) < st.decline_sort_key({**fast, "code": "601001"})
+    if trigger == "crash_stall":
+        assert st.decline_sort_key(slow) < st.decline_sort_key({**fast, "bounce_state": "失效"})
+
+
+def test_stall_reports_net_change_and_range_separately(config, monkeypatch) -> None:
+    bars = _bars([10] * 16 + [10, 9.9, 10.1, 10, 10, 10, 10, 10, 10, 10])
+    monkeypatch.setattr(st, "_stock_name", lambda code: "示例股份")
+    hit = next(i for i in st.evaluate("600200", bars, config, cap=50) if i["trigger"] == "stall")
+    assert hit["range_pct"] == 2.02 and hit["stall_days"] == 10
+    assert hit["move"] == {"start_date": bars[-10]["date"], "end_date": bars[-1]["date"],
+                           "trading_days": 9, "change_pct": 0.0, "pct_per_day": 0.0}
+
+
 def test_severe_line_is_percentile_of_market(config) -> None:
     bars_by_code = {
         f"60000{index}": _bars([100.0] * 5 + [100.0 * (1 - 0.01 * (index + 1))])
@@ -304,7 +519,7 @@ def test_severe_line_is_percentile_of_market(config) -> None:
     assert line == pytest.approx(-10.0, abs=0.5)
 
 
-def test_backfill_writes_snapshots_with_origin(tmp_path: Path) -> None:
+def test_backfill_writes_snapshots_with_origin(tmp_path: Path, monkeypatch) -> None:
     """历史回补：逐交易日落快照并标 origin=backfill，读层按日期精确取不受影响。"""
     import json
     import sqlite3
@@ -342,6 +557,14 @@ def test_backfill_writes_snapshots_with_origin(tmp_path: Path) -> None:
     assert payload["as_of"] == "2026-11-20"
     # 每日都在跌 → 超跌命中；因为只有 3 根 K 线，peak_drawdown 要求 >=5 根，不会误报
     assert report["summary"][-1]["as_of"] == "2026-11-20"
+
+    # 单日试跑指定目录，也不能覆盖默认目录内已有的快照。
+    monkeypatch.setattr(st, "OUTPUT_DIR", out_dir)
+    single = tmp_path / "single"
+    assert st.main(["--as-of", "2026-11-20", "--db", str(db_path), "--no-events",
+                    "--write", "--out-dir", str(single)]) == 0
+    assert json.loads((single / "scan_20261120.json").read_text())["origin"] == "live"
+    assert json.loads((out_dir / "scan_20261120.json").read_text()) == payload
 
 
 def _wave_bars(
@@ -560,6 +783,10 @@ def test_slow_climb_matches_steady_small_rises(config) -> None:
     assert hit is not None
     assert hit["grade"] == "A"
     assert hit["phase"] == "climbing"
+    assert hit["move"]["start_date"] == bars[-21]["date"]
+    assert hit["move"]["end_date"] == bars[-1]["date"]
+    assert hit["move"]["trading_days"] == 20
+    assert hit["move"]["change_pct"] == round((bars[-1]["close"] / bars[-21]["close"] - 1) * 100, 2)
     assert hit["up_day_ratio"] >= 0.55
     assert hit["median_abs_ret"] <= 2.5
     assert hit["max_pullback_pct"] == pytest.approx(-6.0, abs=0.3)

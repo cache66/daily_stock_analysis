@@ -20,12 +20,13 @@ import sys
 from collections import Counter
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.core.trading_calendar import get_trading_sessions  # noqa: E402
+from src.core.trading_calendar import calendar_bounds, get_trading_sessions  # noqa: E402
 from src.services.daily_board_service import (  # noqa: E402
     build_board_for_date,
     select_track_candidates,
@@ -40,6 +41,36 @@ from src.services.track_admission_service import (  # noqa: E402,F401
 from src.services.research_sample import FORWARD_ADMISSION_RULE  # noqa: E402
 
 logger = logging.getLogger("track_from_board")
+
+
+def _review_at(base: date) -> tuple[datetime, Optional[str]]:
+    """按「信号日起第 REVIEW_AFTER_DAYS 个交易日」算复核日。
+
+    exchange-calendars 的日历数据会先于下一年更新（例如 4.13.x 的 XSHG 止于
+    2026-12-31），固定请求 base+30 天会在年末抛 DateOutOfBounds。这里把窗口截断到
+    日历边界：凑不齐复核日就退到最后一个已知交易日并返回提示；日历完全没覆盖
+    信号日时明确报错（提示升级），不猜交易日。
+    """
+    bounds = calendar_bounds("cn")
+    if bounds is None:
+        raise SystemExit("交易日历不可用（exchange-calendars 未安装）")
+    first, last = bounds
+    if base < first or base > last:
+        raise SystemExit(
+            f"交易日历数据只覆盖 {first} ~ {last}，无法确认 {base} 的开市日；"
+            "请升级 exchange-calendars（requirements: exchange-calendars>=4.13.0）后重跑"
+        )
+    sessions = get_trading_sessions("cn", base, min(base + timedelta(days=30), last))
+    if base not in sessions:
+        raise SystemExit(f"信号日 {base} 不是开市日")
+    if len(sessions) > REVIEW_AFTER_DAYS:
+        return datetime.combine(sessions[REVIEW_AFTER_DAYS], datetime.min.time()), None
+    fallback = sessions[-1]
+    return datetime.combine(fallback, datetime.min.time()), (
+        f"交易日历数据只到 {last}，{base} 之后不足 {REVIEW_AFTER_DAYS} 个已知交易日；"
+        f"复核日暂定 {fallback}（升级 exchange-calendars 后恢复精确）"
+    )
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="按当日总览批量建立研究跟踪记录")
@@ -64,10 +95,10 @@ def main() -> int:
     except ValueError:
         raise SystemExit(f"日期格式错误：{board_date}")
 
-    sessions = get_trading_sessions("cn", base, base + timedelta(days=30))
-    if base not in sessions or len(sessions) <= REVIEW_AFTER_DAYS:
-        raise SystemExit("信号日不是开市日或复核日历不可用")
-    review_at = datetime.combine(sessions[REVIEW_AFTER_DAYS], datetime.min.time())
+    review_at, horizon_note = _review_at(base)
+    if horizon_note:
+        logger.warning(horizon_note)
+        print(f"[track_from_board] {horizon_note}")
     board, _ = build_board_for_date(board_date, output_path=None)
     # 先过闸门再截断，避免被环境/冷却过滤掉的名单占满 limit 名额
     pool = select_track_candidates(board.candidates, limit=10 ** 6)

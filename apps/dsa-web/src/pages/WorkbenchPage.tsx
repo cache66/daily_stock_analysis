@@ -5,13 +5,17 @@ import { ArrowRight, CalendarDays, RefreshCw } from 'lucide-react';
 import { AppPage, Badge, Card, InlineAlert, Loading, PageHeader, Tooltip } from '../components/common';
 import {
   workbenchApi,
+  type WorkbenchFocusRow,
   type WorkbenchHome,
   type WorkbenchLedgerRow,
   type WorkbenchSourceHealth,
+  type WorkbenchTriggerItem,
 } from '../api/workbench';
 import { useTrackReviewActions } from '../hooks/useTrackReviewActions';
 import { TrackReviewActions, TrackReviewFeedback } from '../components/workbench/TrackReviewActions';
 import { CompanyClueFacts, CompanyClueMore, CompanyClues } from '../components/workbench/CompanyClues';
+import { ReviewSection } from '../components/workbench/ReviewSection';
+import { ReviewShortlist } from '../components/workbench/ReviewShortlist';
 import { ImportantEvents } from '../components/workbench/ImportantEvents';
 import { focusReasonText, lhbTag, limitStatText, slowClimbFlowText, wanText } from './workbenchDisplay';
 
@@ -29,16 +33,55 @@ const TURN_TONE: Record<string, 'success' | 'warning' | 'default'> = {
   flushing: 'default',
 };
 
+function listSummary(
+  section: { status: string; stale?: boolean; as_of?: string | null } | undefined,
+  summary: string,
+): string {
+  if (section?.status !== 'ok') return '待更新';
+  return section.stale ? `${summary} · ${section.as_of ?? '旧'} 快照` : summary;
+}
+
 function pct(value?: number | null, digits = 1): string {
   if (value === null || value === undefined) return '—';
   return `${(value * 100).toFixed(digits)}%`;
 }
 
+/** A 股口径：红涨绿跌。全页涨跌类数字统一用它（2026-12-07 统一） */
+function changeTone(value?: number | null): string {
+  return (value ?? 0) >= 0 ? 'text-rose-600' : 'text-emerald-600';
+}
+
+/** 聚焦池候选的证据维度：热度 / 资金 / 结构，分别标注有没有证据（缺证据不算确认） */
+function focusEvidenceDims(row: WorkbenchFocusRow): Array<{ label: string; value: string; ok: boolean }> {
+  const reasons = row.reasons ?? [];
+  const capital = Boolean(row.in_lhb || row.in_limit_up);
+  // 2026-12-07 之前的快照没有这两个字段，按理由文本兜底
+  const structureMissing = Boolean(
+    row.structure_missing_ma20 ?? reasons.some((reason) => reason.includes('MA20 数据缺失')),
+  );
+  const structureOk = Boolean(row.in_structure ?? reasons.some((reason) => reason.includes('站稳 MA20')));
+  return [
+    { label: '热度', value: row.in_hot ? '✓' : '—', ok: Boolean(row.in_hot) },
+    { label: '资金', value: capital ? '✓' : '—', ok: capital },
+    {
+      label: '结构',
+      value: structureOk ? '✓' : structureMissing ? '未确认' : '—',
+      ok: structureOk,
+    },
+  ];
+}
+
 /**
- * 账本读法：只比样本 ≥30 的档位，直接给出最好/最差与差距。
- * 用户看一屏数字很难判断“分档到底有没有区分度”，这里替他算成一句话。
+ * 账本读法：只比补录回溯里样本 ≥30 的档位，给出最好/最差与差距。
+ * 只描述回溯结果，不下「优先跟」的策略结论；两档没有前向样本时明确写出来。
  */
-function LedgerSpread({ rows }: { rows: WorkbenchLedgerRow[] }) {
+function LedgerSpread({
+  rows,
+  forward,
+}: {
+  rows: WorkbenchLedgerRow[];
+  forward: WorkbenchLedgerRow[];
+}) {
   const ranked = rows
     .filter(
       (row) =>
@@ -52,19 +95,26 @@ function LedgerSpread({ rows }: { rows: WorkbenchLedgerRow[] }) {
   const best = ranked[0];
   const worst = ranked[ranked.length - 1];
   const gap = ((best.ret3 ?? 0) - (worst.ret3 ?? 0)) * 100;
+  const labelOf = (row: WorkbenchLedgerRow) =>
+    // 长中文档位名已含位置语义，bucket 只剩英文枚举时不要拼出来
+    row.bucket && /[\u4e00-\u9fa5]/.test(row.bucket) ? `${row.label}·${row.bucket}` : row.label;
+  // 前向区里是否已有同档（label + bucket 相同）的到期样本，决定最后一句怎么写
+  const hasForward = (row: WorkbenchLedgerRow) =>
+    forward.some(
+      (item) =>
+        item.label === row.label &&
+        (item.bucket ?? '') === (row.bucket ?? '') &&
+        (item.matured ?? 0) > 0,
+    );
+  const covered = hasForward(best) || hasForward(worst);
   return (
     <p className="mt-2 rounded border border-border/60 bg-muted/30 px-2 py-1 text-xs">
-      分档差异（只看样本 ≥30 的档）：
-      <b>{best.label}</b> T+3{' '}
-      <b className={(best.ret3 ?? 0) >= 0 ? 'text-emerald-600' : 'text-rose-600'}>
-        {pct(best.ret3, 2)}
-      </b>
-      （{best.n} 只） vs <b>{worst.label}</b> T+3{' '}
-      <b className={(worst.ret3 ?? 0) >= 0 ? 'text-emerald-600' : 'text-rose-600'}>
-        {pct(worst.ret3, 2)}
-      </b>
-      （{worst.n} 只），差 {gap.toFixed(1)} pct。
-      {gap >= 2 ? '分档有区分度，优先跟好的一档。' : '差距不大，别按分档做决策。'}
+      <b>补录回溯</b>（不是实盘成绩）：「{labelOf(best)}」T+3 均值{' '}
+      <b className={changeTone(best.ret3)}>{pct(best.ret3, 2)}</b>
+      （{(best.matured ?? 0)}/{best.n} 条到期）；「{labelOf(worst)}」T+3 均值{' '}
+      <b className={changeTone(worst.ret3)}>{pct(worst.ret3, 2)}</b>
+      （{(worst.matured ?? 0)}/{worst.n} 条到期）。两档相差 {gap.toFixed(1)} 个百分点，
+      {covered ? '前向样本已到期，可直接对照。' : '尚无这两档的前向对照。'}
     </p>
   );
 }
@@ -172,8 +222,40 @@ function sourceHealthSummary(health?: WorkbenchSourceHealth): { dot: string; tex
 
 // 同一游资营业部在 ≥N 个交易日反复出现在买方 = 资金在来回接力（阈值与 config/triggers.json 对齐）
 const SLOW_RELAY_DAYS_MIN = 3;
-// 触发扫描每组默认渲染前 N 只：100 只 × 7 组 = 1600+ 节点，滚动会明显掉帧
-const SCAN_PREVIEW_ROWS = 20;
+// 先读各组前几名，再按需展开快照中其余候选。
+const SCAN_PREVIEW_ROWS = 5;
+
+function patternRowsCount(
+  rankRows: Array<{ pattern?: { key: string } | null }>,
+  upRows: Array<{ pattern?: { key: string } | null }>,
+): number {
+  return [...rankRows, ...upRows].filter((row) => row.pattern?.key === 'base_pullback').length;
+}
+const TRIGGER_GROUPS = [
+  { name: 'sharp_drop', title: '短期急跌榜', period: '局部高点 → 首次达到急跌门槛', order: '跌速优先，未要求止跌', decline: true },
+  { name: 'quick_pullback', title: '急涨短回踩再涨', period: '底部 → 波段高 → 回踩低点 → 今天', order: '前面涨势优先，再看今日反弹', decline: false },
+  { name: 'crash_stall', title: '急涨急跌后止跌', period: '高点 → 谷底', order: '跌速优先，已失效单列', decline: true },
+  { name: 'flow_dip', title: '资金逆势接', period: '高点 → 谷底', order: '跌速优先，已见净买、不要求企稳', decline: true },
+  { name: 'slide_stall', title: '深跌后跌不动', period: '区间高点 → 扫描日', order: '跌速优先', decline: true },
+  { name: 'stall', title: '横盘跌不动', period: '横盘首尾收盘', order: '当日涨停、异动优先', decline: false },
+  { name: 'breakout', title: '走强', period: '前收 → 扫描日', order: '量比高的在前', decline: false },
+  { name: 'breakout_pending', title: '走强待确认', period: '前收 → 扫描日', order: '仍需次日复核', decline: false },
+  { name: 'slow_climb', title: '小涨连绵', period: '观察窗口首尾收盘', order: '先看 A 档，再看资金接力', decline: false },
+] as const;
+
+function triggerEvidence(item: WorkbenchTriggerItem, group: string): string {
+  const parts = [item.why];
+  if (group === 'slow_climb') {
+    parts.push(
+      item.stage === 'extended' ? '高位' : item.stage === 'mid' ? '中段' : item.stage === 'early' ? '起步' : '',
+      item.phase === 'pullback' ? '回踩中' : item.phase === 'climbing' ? '沿均线上行' : '',
+      item.grade ? `${item.grade} 档` : '',
+      item.market_ret20_pct != null ? `大盘 20 日 ${pctRaw(item.market_ret20_pct)}` : '',
+      slowClimbFlowText(item),
+    );
+  }
+  return parts.filter(Boolean).join(' · ');
+}
 
 const Sparkline: React.FC<{ points?: number[] }> = ({ points }) => {
   if (!points || points.length < 2) return null;
@@ -214,17 +296,18 @@ export const WorkbenchPage: React.FC = () => {
   const [data, setData] = useState<WorkbenchHome | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  // 快讯默认只显示 12 条，可展开全部（用户要看得到 60 条）
+  // 快讯展开后默认只显示 10 条，可查看全部
   const [newsExpanded, setNewsExpanded] = useState(false);
   // 涨停榜默认前 15 只（按主动性排序），可展开全部
   const [limitUpExpanded, setLimitUpExpanded] = useState(false);
   // 账本按分档展开明细（哪几只票、后来多少）；明细默认前 40 只，可单档展开全部
   const [ledgerOpen, setLedgerOpen] = useState<string | null>(null);
   const [ledgerAllOpen, setLedgerAllOpen] = useState<Record<string, boolean>>({});
-  // 触发扫描每组默认只渲染前 20 只（DOM 少一半以上，滚动更顺），可单组展开
+  // 触发扫描展开后，按组预览，可单独展开完整名单
   const [scanExpanded, setScanExpanded] = useState<Record<string, boolean>>({});
   // 热榜是实时数据：快照不会自己更新，提供手动刷新
   const [hotRefreshing, setHotRefreshing] = useState(false);
+  const [hotPattern, setHotPattern] = useState<'all' | 'base_pullback'>('all');
   // 个股快讯：收盘后新闻还在更新 + 需要按多空筛
   const [newsRefreshing, setNewsRefreshing] = useState(false);
   const [newsError, setNewsError] = useState<string | null>(null);
@@ -375,10 +458,11 @@ export const WorkbenchPage: React.FC = () => {
     <AppPage>
       <PageHeader
         title="每日复盘"
-        description="先看今天谁封住、谁炸了、板块怎么走；再看热榜 / 聚焦池 / 强势票挑出十几只；研究案与待办在独立研究页处理"
+        description="先看最多 3 只，其他名单按需展开。"
+        className="max-sm:p-3"
         actions={
-          <div className="flex flex-wrap items-center gap-2">
-            <CalendarDays className="h-4 w-4 shrink-0 text-muted-foreground" />
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+            <CalendarDays className="hidden h-4 w-4 shrink-0 text-muted-foreground sm:block" />
             <input
               type="date"
               value={date || data?.review_as_of || data?.as_of || ''}
@@ -425,14 +509,15 @@ export const WorkbenchPage: React.FC = () => {
       {error ? <InlineAlert variant="danger" title="加载失败" message={error} /> : null}
 
       {data && review ? (
-        <div className="space-y-4">
-          <Card>
-            <div className="flex flex-wrap items-center gap-3 text-sm">
+        <div key={`${location.key}:${data.review_as_of ?? data.as_of}`} className="mt-4 space-y-4">
+          <Card className="max-sm:p-3">
+            <div className="flex flex-wrap items-center gap-2 text-sm sm:gap-3">
               <Badge variant={STATUS_TONE[data.market.status] ?? 'default'}>
                 市场：{data.market.status === 'ok' ? '已计算' : data.market.status}
               </Badge>
               <span className="text-muted-foreground">
-                个股/横截面 {data.as_of} · 复盘 {data.review_as_of ?? data.as_of}
+                复盘 {data.review_as_of ?? data.as_of}｜热榜 {data.sections.hot_board?.as_of ?? '—'}｜横截面{' '}
+                {data.as_of}
               </span>
               {data.generated_at ? (
                 <span className="text-xs text-muted-foreground">
@@ -483,16 +568,15 @@ export const WorkbenchPage: React.FC = () => {
                 <Badge variant={TURN_TONE[data.market.turn_signal.verdict ?? ''] ?? 'default'}>
                   转折：{data.market.turn_signal.verdict_label}
                 </Badge>
-                {data.market.turn_signal.conditions
-                  .filter((item) => item.state)
-                  .map((item) => (
-                    <span key={item.key} className="text-muted-foreground">
-                      {item.label} {item.display}（{item.state_label}）
-                    </span>
-                  ))}
-                <span className="text-muted-foreground">
-                  {data.market.turn_signal.baseline}
-                </span>
+                <details className="text-muted-foreground">
+                  <summary className="cursor-pointer">查看指标与判定标准</summary>
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    {data.market.turn_signal.conditions.filter((item) => item.state).map((item) => (
+                      <span key={item.key}>{item.label} {item.display}（{item.state_label}）</span>
+                    ))}
+                  </div>
+                  <p className="mt-2">{data.market.turn_signal.baseline}</p>
+                </details>
               </div>
             ) : null}
             {data.review_as_of && data.review_as_of !== data.as_of ? (
@@ -502,6 +586,65 @@ export const WorkbenchPage: React.FC = () => {
               </p>
             ) : null}
           </Card>
+
+          {(() => {
+            // 首屏摘要（2026-12-07 用户口径）：先回答「看的是哪天 / 今天变了什么 / 先核查哪几只」
+            const hotBoard = data.sections.hot_board;
+            const focus = data.sections.focus_pool;
+            const deltaItems = data.market.deltas?.items ?? {};
+            const deltaSpecs: Array<{ key: string; label: string; fmt: (value: number) => string }> = [
+              { key: 'limit_down', label: '跌停', fmt: (value) => `${value} 家` },
+              { key: 'above_ma20_ratio', label: '站上 MA20', fmt: (value) => `${(value * 100).toFixed(1)}%` },
+              { key: 'limit_up', label: '涨停', fmt: (value) => `${value} 家` },
+            ];
+            const deltas = deltaSpecs
+              .filter((spec) => deltaItems[spec.key])
+              .map((spec) => {
+                const row = deltaItems[spec.key];
+                return `${spec.label} ${spec.fmt(row.prev)} → ${spec.fmt(row.now)}`;
+              })
+              .slice(0, 3);
+            const issues: string[] = [];
+            for (const row of data.sections.receipts?.failed ?? []) {
+              const exit = row.exit_code === null || row.exit_code === undefined ? '' : `，exit ${row.exit_code}`;
+              issues.push(`步骤 ${row.step} 失败（${row.status}${exit}）`);
+            }
+            const missingSteps = data.sections.receipts?.missing_steps ?? [];
+            if (missingSteps.length > 0) issues.push(`缺少步骤回执：${missingSteps.join('、')}`);
+            const modules: Array<[string, { status?: string } | undefined]> = [
+              ['热榜', hotBoard],
+              ['聚焦池', focus],
+              ['强势票', data.sections.strong_watch],
+              ['触发扫描', data.sections.trigger_scan],
+            ];
+            for (const [name, section] of modules) {
+              if (section && section.status && section.status !== 'ok') {
+                issues.push(`${name} 未就绪（${section.status}）`);
+              }
+            }
+            return (
+              <Card title="今天变了什么" className="max-sm:p-3">
+                {deltas.length > 0 ? (
+                  <p className="mt-2 flex flex-wrap items-baseline gap-x-4 gap-y-1 text-sm">
+                    <span className="text-xs text-muted-foreground">
+                      对比上一交易日（{data.market.deltas?.prev_date ?? '—'}）：
+                    </span>
+                    {deltas.map((line) => (
+                      <span key={line}>{line}</span>
+                    ))}
+                  </p>
+                ) : null}
+                {issues.length > 0 ? (
+                  <div className="mt-2 rounded border border-amber-300 bg-amber-50 px-2 py-1 text-xs text-amber-800">
+                    <b>本轮要打折看：</b>
+                    {issues.slice(0, 4).join('；')}
+                    {issues.length > 4 ? `；其余 ${issues.length - 4} 条见页底「数据限制」` : ''}
+                  </div>
+                ) : null}
+                <ReviewShortlist data={data} contextDate={contextDate} />
+              </Card>
+            );
+          })()}
 
           <ImportantEvents events={data.sections.important_events} asOf={data.review_as_of ?? data.as_of} />
 
@@ -530,28 +673,35 @@ export const WorkbenchPage: React.FC = () => {
               </Badge>
             </div>
             {review.ladder.length > 0 ? (
-              <div className="mt-3 flex flex-wrap gap-2">
-                {review.ladder.map((tier) => (
-                  <span key={tier.boards} className="rounded-md border border-border px-2 py-1 text-xs">
-                    <b>{tier.label}</b> {tier.count} 家
-                    <span className="ml-1 text-muted-foreground">{tier.names.slice(0, 3).join('、')}</span>
-                  </span>
-                ))}
-              </div>
+              <details className="mt-3 text-xs">
+                <summary className="cursor-pointer text-muted-foreground">
+                  连板梯队 · {review.ladder.map((tier) => `${tier.label} ${tier.count} 家`).join(' · ')}
+                </summary>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {review.ladder.map((tier) => (
+                    <span key={tier.boards} className="rounded-md border border-border px-2 py-1 text-xs">
+                      <b>{tier.label}</b> {tier.count} 家
+                      <span className="ml-1 text-muted-foreground">{tier.names.slice(0, 3).join('、')}</span>
+                    </span>
+                  ))}
+                </div>
+              </details>
             ) : null}
             {review.status !== 'ok' ? (
               <p className="mt-2 text-xs text-muted-foreground">{review.limitations[0] ?? review.reason}</p>
             ) : null}
           </Card>
 
-          <Card title="② 板块：谁在带，谁在崩（默认收起）">
+          <ReviewSection
+            day={data.review_as_of ?? data.as_of}
+            id="sectors"
+            title="② 板块"
+            summary={listSummary(review, `按涨停家数 · ${review.sectors.length} 个行业`)}
+          >
             {review.sectors.length === 0 ? (
               <p className="text-sm text-muted-foreground">今日没有可统计的涨停板块。</p>
             ) : (
-              <details>
-                <summary className="cursor-pointer text-xs text-muted-foreground">
-                  按涨停家数列出前 {review.sectors.length} 个行业，点开看板块涨幅、炸板与领涨股
-                </summary>
+              <>
                 <div className="mt-2">
                   <table className="w-full text-left text-xs">
                 <thead className="text-muted-foreground">
@@ -587,11 +737,16 @@ export const WorkbenchPage: React.FC = () => {
                 <p className="mt-2 text-xs text-muted-foreground">
                   口径：涨停家数来自东财涨停池「所属行业」（截断名），板块涨幅/涨跌家数/领涨股来自东财行业板块当日行情，按名称最长前缀匹配；两者分类不完全一致。列表按涨停家数取前几，不等于全市场只有这些行业有涨停。
                 </p>
-              </details>
+              </>
             )}
-          </Card>
+          </ReviewSection>
 
-          <Card title={review.broken.length > 0 ? `③ 今天炸板的 ${review.broken.length} 只（表头可点排序）` : '③ 今天没有炸板'}>
+          <ReviewSection
+            day={data.review_as_of ?? data.as_of}
+            id="broken"
+            title="③ 炸板"
+            summary={listSummary(review, `${review.broken.length} 只 · 默认按炸板次数排序`)}
+          >
             {review.broken.length === 0 ? (
               <p className="text-sm text-muted-foreground">当日无炸板记录（或取数缺失，见下方口径）。</p>
             ) : (
@@ -748,9 +903,14 @@ export const WorkbenchPage: React.FC = () => {
                 </div>
               </>
             )}
-          </Card>
+          </ReviewSection>
 
-          <Card title={`④ 涨停 ${review.limit_up.length} 只（默认按主动性排序，表头可点）`}>
+          <ReviewSection
+            day={data.review_as_of ?? data.as_of}
+            id="limit-up"
+            title="④ 涨停"
+            summary={listSummary(review, `名单 ${review.limit_up.length} 只 · 默认按主动性排序`)}
+          >
             {review.limit_up.length === 0 ? (
               <p className="text-sm text-muted-foreground">当日涨停池为空或取数失败。</p>
             ) : (
@@ -943,9 +1103,15 @@ export const WorkbenchPage: React.FC = () => {
                 ))}
               </ul>
             ) : null}
-          </Card>
+          </ReviewSection>
 
-          <Card title="🔥 今日热榜（东财人气榜 + 飙升榜，逐只说为什么热）">
+          <ReviewSection
+            day={data.review_as_of ?? data.as_of}
+            id="hot-board"
+            title="今日热榜"
+            summary={listSummary(data.sections.hot_board,
+              `人气榜 ${data.sections.hot_board?.rows?.length ?? 0} 只 · 飙升榜 ${data.sections.hot_board?.up_rows?.length ?? 0} 只`)}
+          >
             {(() => {
               const hot = data.sections.hot_board;
               if (!hot || hot.status === 'pending') {
@@ -954,8 +1120,16 @@ export const WorkbenchPage: React.FC = () => {
               const concepts = hot.hot_concepts ?? [];
               const rankRows = hot.rows ?? [];
               const upRows = hot.up_rows ?? [];
+              const visibleRankRows = hotPattern === 'all'
+                ? rankRows
+                : rankRows.filter((row) => row.pattern?.key === 'base_pullback');
+              const visibleUpRows = hotPattern === 'all'
+                ? upRows
+                : upRows.filter((row) => row.pattern?.key === 'base_pullback');
+              const patternCount = patternRowsCount(rankRows, upRows);
               // 名单联动：热榜只是「注意力」，真正要看的名单在 ⑥/⑧；这里标出来，
-              // 免得在两处名单之间来回对照。
+              // 免得在两处名单之间来回对照。名单与热榜不同日时必须写清日期，
+              // 不能让人读成「今天热，而且今天也入池」（2026-12-07 用户口径）。
               const focusCodes = new Set(
                 (data.sections.focus_pool?.rows ?? []).map((item) => item.code),
               );
@@ -965,6 +1139,23 @@ export const WorkbenchPage: React.FC = () => {
               const leaderCodes = new Set(
                 (data.sections.strong_watch?.leader_rows ?? []).map((item) => item.code),
               );
+              const hotDate = hot.as_of ?? '';
+              const focusDate = data.sections.focus_pool?.as_of ?? '';
+              const strongDate = data.sections.strong_watch?.as_of ?? '';
+              const focusCross = Boolean(focusDate && hotDate && focusDate !== hotDate);
+              const strongCross = Boolean(strongDate && hotDate && strongDate !== hotDate);
+              const patternTitle = (row: (typeof rankRows)[number]): string => {
+                const p = row.pattern;
+                if (!p) return '';
+                return `底部 ${p.base_low} → 高 ${p.swing_high}（+${p.base_gain_pct}%）→ 回踩 ${p.pullback_low}（${p.pullback_pct}%，${p.pullback_days} 个交易日）→ 今日 ${p.close}；概念 ${p.concept_count} 个`;
+              };
+              const conceptLabels = (row: (typeof rankRows)[number]): string[] => {
+                const evidence = row.evidence?.concepts ?? [];
+                const labels = evidence.length
+                  ? evidence
+                  : [...(row.concept_boards ?? []), ...(row.keywords ?? []).map((k) => k.concept)];
+                return labels.map((name) => name.replace(/\(\d+\)$/, ''));
+              };
               const factLine = (row: (typeof rankRows)[number]): string => {
                 const ev = row.evidence;
                 if (!ev) return '';
@@ -1051,6 +1242,38 @@ export const WorkbenchPage: React.FC = () => {
                       这份快照还没有 AI 归纳（重跑 scripts/build_hot_board.py 会补上）
                     </p>
                   )}
+                  <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
+                    <span className="text-muted-foreground">形态筛选：</span>
+                    <button
+                      type="button"
+                      className={`rounded-md px-2 py-1 ${
+                        hotPattern === 'all'
+                          ? 'bg-primary text-primary-foreground'
+                          : 'border border-input hover:bg-accent'
+                      }`}
+                      onClick={() => setHotPattern('all')}
+                    >
+                      全部
+                    </button>
+                    <button
+                      type="button"
+                      className={`rounded-md px-2 py-1 ${
+                        hotPattern === 'base_pullback'
+                          ? 'bg-primary text-primary-foreground'
+                          : 'border border-input hover:bg-accent'
+                      }`}
+                      onClick={() => setHotPattern('base_pullback')}
+                      disabled={patternCount === 0}
+                      title="底部涨起来 → 回调 3%~15%、2~8 个交易日 → 今天继续涨，且有东财概念标签"
+                    >
+                      底部回踩再涨 {patternCount}
+                    </button>
+                    {hotPattern !== 'all' ? (
+                      <span className="text-muted-foreground">
+                        只显示「底部涨起来 → 小幅回调 → 今天继续涨 + 概念支撑」的票
+                      </span>
+                    ) : null}
+                  </div>
                   {hot.macro_note ? (
                     <div className="mb-3 rounded-md border border-border bg-elevated/60 p-2 text-xs leading-relaxed">
                       <p className="mb-1 font-medium">
@@ -1089,13 +1312,13 @@ export const WorkbenchPage: React.FC = () => {
                       {
                         title: '人气榜（存量注意力）',
                         hint: '东财 App 内「被看次数」排名，偏向已经热的票',
-                        rows: rankRows,
+                        rows: visibleRankRows,
                         isUp: false,
                       },
                       {
                         title: '飙升榜（当天排名跃迁）',
                         hint: '较昨日排名提升，偏向当天突然被搜的小票',
-                        rows: upRows,
+                        rows: visibleUpRows,
                         isUp: true,
                       },
                     ].map((group) => (
@@ -1108,9 +1331,11 @@ export const WorkbenchPage: React.FC = () => {
                         </div>
                         {group.rows.length === 0 ? (
                           <p className="text-xs text-amber-600">
-                            {(hot.failures ?? []).length > 0
-                              ? `这一组这次没抓到：${(hot.failures ?? []).slice(0, 2).join('；')}`
-                              : '这一组今天为空'}
+                            {hotPattern !== 'all'
+                              ? '该形态在这组没有命中'
+                              : (hot.failures ?? []).length > 0
+                                ? `这一组这次没抓到：${(hot.failures ?? []).slice(0, 2).join('；')}`
+                                : '这一组今天为空'}
                           </p>
                         ) : group.isUp ? (
                           <div className="overflow-x-auto">
@@ -1135,6 +1360,11 @@ export const WorkbenchPage: React.FC = () => {
                                         {row.name}
                                       </Link>
                                       <span className="ml-1 text-[11px] text-muted-foreground">{row.code}</span>
+                                      {row.pattern ? (
+                                        <Badge variant="success" title={patternTitle(row)}>
+                                          {row.pattern.label}
+                                        </Badge>
+                                      ) : null}
                                     </td>
                                     <td className={(row.change_pct ?? 0) >= 0 ? 'py-0.5 text-rose-600' : 'py-0.5 text-emerald-600'}>
                                       {row.change_pct == null ? '—' : `${row.change_pct.toFixed(2)}%`}
@@ -1209,9 +1439,47 @@ export const WorkbenchPage: React.FC = () => {
                                           );
                                         })()}
                                         {row.both ? <Badge variant="warning">两榜都在</Badge> : null}
-                                        {focusCodes.has(row.code) ? <Badge variant="info">⑥ 聚焦</Badge> : null}
-                                        {strongCodes.has(row.code) ? <Badge variant="success">⑧ 强势</Badge> : null}
-                                        {leaderCodes.has(row.code) ? <Badge variant="default">⑧ 领涨</Badge> : null}
+                                        {row.pattern ? (
+                                          <Badge variant="success" title={patternTitle(row)}>
+                                            {row.pattern.label}
+                                          </Badge>
+                                        ) : null}
+                                        {focusCodes.has(row.code) ? (
+                                          <Badge
+                                            variant={focusCross ? 'default' : 'info'}
+                                            title={
+                                              focusCross
+                                                ? `聚焦池是 ${focusDate} 的快照，不是热榜日 ${hotDate}`
+                                                : '当日聚焦池'
+                                            }
+                                          >
+                                            {focusCross ? `${focusDate.slice(5)} 曾入池` : '⑥ 当日聚焦'}
+                                          </Badge>
+                                        ) : null}
+                                        {strongCodes.has(row.code) ? (
+                                          <Badge
+                                            variant={strongCross ? 'default' : 'success'}
+                                            title={
+                                              strongCross
+                                                ? `强势票是 ${strongDate} 的快照，不是热榜日 ${hotDate}`
+                                                : '当日强势票'
+                                            }
+                                          >
+                                            {strongCross ? `${strongDate.slice(5)} 曾强势` : '⑧ 当日强势'}
+                                          </Badge>
+                                        ) : null}
+                                        {leaderCodes.has(row.code) ? (
+                                          <Badge
+                                            variant="default"
+                                            title={
+                                              strongCross
+                                                ? `领涨参照是 ${strongDate} 的快照，不是热榜日 ${hotDate}`
+                                                : '当日领涨参照'
+                                            }
+                                          >
+                                            {strongCross ? `${strongDate.slice(5)} 曾领涨` : '⑧ 领涨'}
+                                          </Badge>
+                                        ) : null}
                                       </div>
                                     </td>
                                     <td className={(row.change_pct ?? 0) >= 0 ? 'py-1 text-rose-600' : 'py-1 text-emerald-600'}>
@@ -1219,14 +1487,10 @@ export const WorkbenchPage: React.FC = () => {
                                     </td>
                                     <td className="py-1">
                                       <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[11px] leading-snug text-muted-foreground">
-                                        {(row.keywords ?? []).length > 0 ? (
-                                          <span
-                                            title={(row.keywords ?? [])
-                                              .map((k) => `${k.concept} 热度 ${k.heat}`)
-                                              .join(' · ')}
-                                          >
+                                        {conceptLabels(row).length > 0 ? (
+                                          <span title={conceptLabels(row).join(' · ')}>
                                             <span className="text-muted-foreground/70">概念</span>{' '}
-                                            {(row.keywords ?? []).map((k) => k.concept).join(' / ')}
+                                            {conceptLabels(row).slice(0, 6).join(' / ')}
                                           </span>
                                         ) : null}
                                         {factLine(row) ? (
@@ -1235,9 +1499,12 @@ export const WorkbenchPage: React.FC = () => {
                                           </span>
                                         ) : null}
                                         <CompanyClueFacts clues={row.company_clues} business={row.business} />
-                                        {row.why && row.why_src === 'ai' ? (
+                                        {row.why ? (
                                           <span>
                                             <span className="text-muted-foreground/70">为什么热</span> {row.why}
+                                            {row.why_src !== 'ai' ? (
+                                              <span className="ml-1 text-[10px] text-muted-foreground/70">（证据）</span>
+                                            ) : null}
                                           </span>
                                         ) : null}
                                       </div>
@@ -1260,16 +1527,22 @@ export const WorkbenchPage: React.FC = () => {
                     热度关键词是东财给个股绑定的概念标签（热度值在悬停里），客观但不等于是涨因。名字后面的「涨停 / 炸板 /
                     资金买 / 资金卖」是可核对的事实标签：涨停带连板数与涨停统计，炸板是当天开过板，
                     资金买/卖只在龙虎榜净额过亿时出现、只回答方向。再往后的「⑥ 聚焦 / ⑧ 强势 / ⑧ 领涨」表示这只票
-                    同时出现在对应名单里。名字下面的「盘面」给出行业、近 5 日涨幅、换手与成交额；「为什么热」是 AI
+                    出现在对应名单里；名单和热榜不是同一天时，徽标会改成「MM-DD 曾入池 / 曾强势 / 曾领涨」，
+                    不要读成当日共振。名字下面的「盘面」给出行业、近 5 日涨幅、换手与成交额；「为什么热」是 AI
                     用这些事实压缩的一句，悬停看完整证据。东财涨停池不返回「涨停原因」，所以这里不给涨因结论。
                     顽主杯（淘股吧实盘赛）持仓明细需登录，本仓库不抓。
                   </p>
                 </>
               );
             })()}
-          </Card>
+          </ReviewSection>
 
-          <Card title="⑤ 炸板后跟踪（已拆到独立页面）">
+          <ReviewSection
+            day={data.review_as_of ?? data.as_of}
+            id="broken-followup"
+            title="⑤ 炸板后跟踪"
+            summary={brief?.summary?.watching != null ? `观察中 ${brief.summary.watching} 只` : '查看跟踪进度'}
+          >
             <p className="text-xs text-muted-foreground">
               这块每次要逐只拉资金流、炸板时段与分笔，放在首页会把整页拖慢，所以单独一页。
               现在支持多日逐日走势：炸板后第 1~N 个交易日每天涨跌多少，
@@ -1317,14 +1590,14 @@ export const WorkbenchPage: React.FC = () => {
             >
               打开炸板后跟踪 <ArrowRight className="h-3.5 w-3.5" />
             </Link>
-          </Card>
+          </ReviewSection>
 
-          <Card
-            title={
-              data.sections.strategy_picks?.status === 'ok'
-                ? `策略精选：今天算出来 ${data.sections.strategy_picks.total} 只（业绩强势 / 百日新高 / 趋势龙头）`
-                : '策略精选（业绩强势 / 百日新高 / 趋势龙头）'
-            }
+          <ReviewSection
+            day={data.review_as_of ?? data.as_of}
+            id="strategy-picks"
+            title="策略精选"
+            summary={listSummary(data.sections.strategy_picks,
+              `命中 ${data.sections.strategy_picks?.total ?? 0} 只 · 展示 ${data.sections.strategy_picks?.rows?.length ?? 0} 只`)}
           >
             {(() => {
               const picks = data.sections.strategy_picks;
@@ -1415,14 +1688,16 @@ export const WorkbenchPage: React.FC = () => {
                 </>
               );
             })()}
-          </Card>
+          </ReviewSection>
 
-          <Card
-            title={
-              data.sections.stock_news?.status === 'ok'
-                ? `个股快讯（值得看 ${data.sections.stock_news.items?.length ?? 0} 条 / 命中我的票 ${data.sections.stock_news.matched ?? 0} 条）`
-                : '个股快讯（和我在看的票相关）'
-            }
+          <ReviewSection
+            day={data.review_as_of ?? data.as_of}
+            id="stock-news"
+            title="个股快讯"
+            summary={data.sections.stock_news?.status === 'no_watchlist' ? '暂无关注对象' : listSummary(
+              data.sections.stock_news,
+              `相关 ${data.sections.stock_news?.matched ?? 0} 条 · 精选 ${data.sections.stock_news?.items?.length ?? 0} 条`,
+            )}
           >
             <div className="mb-2 flex flex-wrap items-center gap-2">
               <Tooltip className="ml-auto" content="快照是夜间抓的，收盘后新闻还在更新：这里只重抓快讯，不做 AI 评估">
@@ -1599,12 +1874,17 @@ export const WorkbenchPage: React.FC = () => {
                 </>
               );
             })()}
-          </Card>
+          </ReviewSection>
 
           {/* 龙虎榜不再单独出卡片（2026-11-27 用户口径：只作证据，不当清单）：
               资金证据用于 ⑥ 聚焦池的净买分、⑩ 触发扫描的「×资金」交叉与个股页。 */}
 
-          <Card title="复盘账本（各档后来赚没赚）">
+          <ReviewSection
+            day={data.review_as_of ?? data.as_of}
+            id="review-ledger"
+            title="复盘账本"
+            summary={listSummary(data.sections.review_ledger, '前向验证与回溯统计')}
+          >
             {data.sections.review_ledger?.status !== 'ok' ? (
               <p className="text-sm text-muted-foreground">
                 {data.sections.review_ledger?.reason ?? '还没有账本，运行 scripts/build_review_ledger.py'}
@@ -1612,14 +1892,24 @@ export const WorkbenchPage: React.FC = () => {
             ) : (
               <>
                 <p className="text-xs text-muted-foreground">
-                  近 {data.sections.review_ledger.window ?? '—'} 个交易日 · 实盘前向{' '}
+                  截至 {data.sections.review_ledger.as_of ?? '—'} · 近{' '}
+                  {data.sections.review_ledger.window ?? '—'} 个交易日 · 实盘前向{' '}
                   {(data.sections.review_ledger.forward ?? []).reduce((sum, row) => sum + row.n, 0)} 只 ·
                   筛选类{' '}
                   {(data.sections.review_ledger.other ?? []).reduce((sum, row) => sum + row.n, 0)} 只 ·
                   补录回溯 {data.sections.review_ledger.coverage?.replay_samples ?? 0} 只 · 退潮日{' '}
                   {data.sections.review_ledger.coverage?.cold_days ?? 0} 天
                 </p>
-                <LedgerSpread rows={data.sections.review_ledger.replay ?? []} />
+                {data.sections.review_ledger.stale ? (
+                  <p className="mt-1 text-xs text-amber-600">
+                    当前复盘日没有账本，显示的是 {data.sections.review_ledger.as_of} 生成的最新一份
+                    （只取不晚于复盘日的快照，不会读到之后的结果）。
+                  </p>
+                ) : null}
+                <LedgerSpread
+                  rows={data.sections.review_ledger.replay ?? []}
+                  forward={data.sections.review_ledger.forward ?? []}
+                />
                 {[
                   {
                     group: 'forward',
@@ -1668,7 +1958,7 @@ export const WorkbenchPage: React.FC = () => {
                                 </span>
                                 <span className="text-xs text-muted-foreground">
                                   样本 {row.n} · 已到期 {row.matured} · T+3{' '}
-                                  <b className={(row.ret3 ?? 0) >= 0 ? 'text-emerald-600' : 'text-rose-600'}>
+                                  <b className={changeTone(row.ret3)}>
                                     {pct(row.ret3, 2)}
                                   </b>{' '}
                                   · 胜率{' '}
@@ -1785,20 +2075,45 @@ export const WorkbenchPage: React.FC = () => {
                 </p>
               </>
             )}
-          </Card>
+          </ReviewSection>
 
-          <Card title="⑥ 今天先盯这十几只（聚焦池）">
+          <ReviewSection
+            day={data.review_as_of ?? data.as_of}
+            id="focus-pool"
+            title="⑥ 聚焦池"
+            summary={listSummary(data.sections.focus_pool, `${data.sections.focus_pool?.rows?.length ?? 0} 只 · 热度 / 资金 / 结构`)}
+          >
             {(() => {
               const focus = data.sections.focus_pool;
               if (!focus || focus.status === 'pending') {
                 return <p className="text-sm text-muted-foreground">{focus?.reason ?? '还没有聚焦池快照'}</p>;
               }
               const rows = focus.rows ?? [];
+              const evidenceLine = (row: WorkbenchFocusRow) => (
+                <span className="flex flex-wrap gap-x-2 text-[11px]">
+                  {focusEvidenceDims(row).map((dim) => (
+                    <span
+                      key={`${row.code}-${dim.label}`}
+                      className={dim.ok ? 'text-muted-foreground' : 'text-amber-600'}
+                      title={
+                        dim.label === '结构' && row.structure_missing_ma20
+                          ? '超额为正但 MA20 数据缺失：结构未确认，也不计结构分'
+                          : dim.ok
+                            ? `${dim.label}有证据`
+                            : `${dim.label}暂无证据`
+                      }
+                    >
+                      {dim.label}
+                      {dim.value}
+                    </span>
+                  ))}
+                </span>
+              );
               return (
                 <>
                   <p className="text-xs text-muted-foreground">
-                    三条线取交集：注意力（人气榜/飙升榜）＋ 资金（龙虎榜净买、涨停主动性）＋
-                    结构（跑赢全市场、站稳 MA20）。只回答「今天先看哪几只」，不是买卖建议。
+                    任一来源命中即可入围，按 注意力（人气榜/飙升榜）＋ 资金（龙虎榜净买、涨停主动性）＋
+                    结构（跑赢全市场、站稳 MA20）加权排序——不是三线同时满足。只回答「今天先看哪几只」，不是买卖建议。
                   </p>
                   {focus.stale ? (
                     <p className="mt-1 text-xs text-amber-600">当前显示 {focus.as_of} 的快照（不是所选交易日）</p>
@@ -1814,58 +2129,90 @@ export const WorkbenchPage: React.FC = () => {
                     </div>
                   ) : null}
                   {rows.length === 0 ? (
-                    <p className="mt-2 text-sm text-muted-foreground">今天没有同时满足三条线的票。</p>
+                    <p className="mt-2 text-sm text-muted-foreground">今天没有命中任一维度的票。</p>
                   ) : (
-                    <div className="mt-2 overflow-x-auto">
-                      <table className="w-full text-left text-xs">
-                        <thead className="text-muted-foreground">
-                          <tr>
-                            <th className="py-1" title="注意力 26 + 飙升 24 + 主线概念 18 + 龙虎榜 16 + 涨停 14 + 结构 12，归一化到 100">
-                              分数
-                            </th>
-                            <th>代码</th>
-                            <th>名称</th>
-                            <th>涨幅</th>
-                            <th>为什么进池</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {rows.map((row) => (
-                            <tr key={row.code} className="border-t border-border/50">
-                              <td className="py-1 font-medium">{row.score.toFixed(0)}</td>
-                              <td>
-                                <Link
-                                  className="text-primary hover:underline"
-                                  to={`/workbench/stock/${row.code}?as_of=${data.as_of}&date=${contextDate}`}
-                                >
-                                  {row.code}
-                                </Link>
-                              </td>
-                              <td>{row.name}</td>
-                              <td className={(row.change_pct ?? 0) >= 0 ? 'text-rose-600' : 'text-emerald-600'}>
+                    <>
+                      {/* 手机端：股名 + 关键事实 + 证据缺口，不要求横滑 */}
+                      <div className="mt-2 space-y-2 md:hidden">
+                        {rows.map((row) => (
+                          <div key={`m-${row.code}`} className="rounded border border-border/60 p-2 text-xs">
+                            <div className="flex flex-wrap items-baseline gap-2">
+                              <Link
+                                className="font-medium text-primary hover:underline"
+                                to={`/workbench/stock/${row.code}?as_of=${data.as_of}&date=${contextDate}`}
+                              >
+                                {row.name || row.code}
+                              </Link>
+                              <span className="text-muted-foreground">
+                                {row.code} · {row.score.toFixed(0)} 分
+                              </span>
+                              <span className={`font-medium ${changeTone(row.change_pct)}`}>
                                 {row.change_pct == null ? '—' : `${row.change_pct.toFixed(2)}%`}
-                              </td>
-                              <td className="text-muted-foreground">
-                                {row.reasons.map(focusReasonText).join(' · ')}
-                                {(row.tags ?? []).length > 0 ? (
-                                  <span className="ml-1">
-                                    {(row.tags ?? []).map((tag) => (
-                                      <Badge key={`${row.code}-${tag}`} className="ml-1">
-                                        {tag}
-                                      </Badge>
-                                    ))}
-                                  </span>
-                                ) : null}
-                              </td>
+                              </span>
+                              {(row.tags ?? []).map((tag) => (
+                                <Badge key={`m-${row.code}-${tag}`}>{tag}</Badge>
+                              ))}
+                            </div>
+                            <p className="mt-0.5 text-muted-foreground">
+                              {row.reasons.map(focusReasonText).join(' · ')}
+                            </p>
+                            {evidenceLine(row)}
+                          </div>
+                        ))}
+                      </div>
+                      <div className="mt-2 hidden overflow-x-auto md:block">
+                        <table className="w-full text-left text-xs">
+                          <thead className="text-muted-foreground">
+                            <tr>
+                              <th className="py-1" title="注意力 26 + 飙升 24 + 主线概念 18 + 龙虎榜 16 + 涨停 14 + 结构 12，归一化到 100">
+                                分数
+                              </th>
+                              <th>代码</th>
+                              <th>名称</th>
+                              <th>涨幅</th>
+                              <th>为什么进池</th>
                             </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
+                          </thead>
+                          <tbody>
+                            {rows.map((row) => (
+                              <tr key={row.code} className="border-t border-border/50">
+                                <td className="py-1 font-medium">{row.score.toFixed(0)}</td>
+                                <td>
+                                  <Link
+                                    className="text-primary hover:underline"
+                                    to={`/workbench/stock/${row.code}?as_of=${data.as_of}&date=${contextDate}`}
+                                  >
+                                    {row.code}
+                                  </Link>
+                                </td>
+                                <td>{row.name}</td>
+                                <td className={changeTone(row.change_pct)}>
+                                  {row.change_pct == null ? '—' : `${row.change_pct.toFixed(2)}%`}
+                                </td>
+                                <td className="text-muted-foreground">
+                                  {row.reasons.map(focusReasonText).join(' · ')}
+                                  {(row.tags ?? []).length > 0 ? (
+                                    <span className="ml-1">
+                                      {(row.tags ?? []).map((tag) => (
+                                        <Badge key={`${row.code}-${tag}`} className="ml-1">
+                                          {tag}
+                                        </Badge>
+                                      ))}
+                                    </span>
+                                  ) : null}
+                                  <div className="mt-0.5">{evidenceLine(row)}</div>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </>
                   )}
                   <p className="mt-2 text-xs text-muted-foreground">
                     {focus.truncated ?? 0} 只未入选（分数更低）。
-                    短板：热榜是注意力不是资金；龙虎榜盘后披露只能用于次日；结构分只作兜底。
+                    短板：热榜是注意力不是资金；龙虎榜盘后披露只能用于次日；结构分只作兜底，
+                    且必须「跑赢 + 站上 MA20」同时成立才计分（MA20 缺失时标「未确认」）。
                   </p>
                 </>
               );
@@ -1902,21 +2249,15 @@ export const WorkbenchPage: React.FC = () => {
                 所以降级为参考；每日主视角改为上面的聚焦池。
               </p>
             </details>
-          </Card>
+          </ReviewSection>
 
-          <Card title="⑦ 长线公司有什么新变化（短线之外，默认收起）">
-            <details>
-              <summary className="cursor-pointer text-xs text-muted-foreground">
-                {data.sections.longterm_changes.status !== 'ok'
-                  ? '长线跟踪暂不可用，点开看原因'
-                  : `展开看 ${
-                      data.sections.longterm_changes.visible_count ??
-                      data.sections.longterm_changes.rows.length
-                    } 条有启动痕迹 · 跟踪 ${
-                      data.sections.longterm_changes.tracking_count ?? 0
-                    } 条（短线主视图之外，不占版面）`}
-              </summary>
-              <div className="mt-2">
+          <ReviewSection
+            day={data.review_as_of ?? data.as_of}
+            id="longterm-changes"
+            title="⑦ 长线变化"
+            summary={listSummary(data.sections.longterm_changes,
+              `有启动痕迹 ${data.sections.longterm_changes.visible_count ?? data.sections.longterm_changes.rows.length} 条 · 跟踪 ${data.sections.longterm_changes.tracking_count ?? 0} 条`)}
+          >
             <TrackReviewFeedback actions={trackActions} />
             {data.sections.longterm_changes.status !== 'ok' ? (
               <>
@@ -2033,13 +2374,17 @@ export const WorkbenchPage: React.FC = () => {
                 )}
               </>
             )}
-              </div>
-            </details>
-          </Card>
+          </ReviewSection>
 
           {/* ⑧ 原「今天待处理什么」按用户 2026-11-27 口径下线：人不可能逐只复盘，
               研究案复核动作挪到 ⑨ 的折叠区，主视图换成「最近涨得好的票」。 */}
-          <Card title="⑧ 最近涨得好的票（近 5 日涨幅，观察用）">
+          <ReviewSection
+            day={data.review_as_of ?? data.as_of}
+            id="strong-watch"
+            title="⑧ 强势观察"
+            summary={listSummary(data.sections.strong_watch,
+              `近 5 日 · 观察 ${data.sections.strong_watch?.rows?.length ?? 0} 只 · 领涨参照 ${data.sections.strong_watch?.leader_rows?.length ?? 0} 只`)}
+          >
             {data.sections.strong_watch?.status !== 'ok' ? (
               <p className="text-sm text-muted-foreground">
                 {data.sections.strong_watch?.reason ?? '还没有强势票快照，运行 scripts/build_strong_watch.py'}
@@ -2093,11 +2438,9 @@ export const WorkbenchPage: React.FC = () => {
                             </Link>
                             {row.name ? <span className="ml-1">{row.name}</span> : null}
                           </td>
-                          <td className="text-right font-medium text-emerald-600">{pct(row.ret5, 1)}</td>
+                          <td className={`text-right font-medium ${changeTone(row.ret5)}`}>{pct(row.ret5, 1)}</td>
                           <td className="text-right">{pct(row.ret20, 1)}</td>
-                          <td
-                            className={`text-right ${(row.pct_today ?? 0) >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}
-                          >
+                          <td className={`text-right ${changeTone(row.pct_today)}`}>
                             {pct(row.pct_today, 1)}
                           </td>
                           <td className="text-right text-muted-foreground">{pct(row.gap_to_high20, 1)}</td>
@@ -2146,27 +2489,30 @@ export const WorkbenchPage: React.FC = () => {
                 </p>
               </>
             )}
-          </Card>
+          </ReviewSection>
 
           {/* ⑨ 研究案跨日观察已搬到独立页面 /workbench/research（2026-11-27 用户口径）：
               首页要回答「今天盯谁」，研究案按复核日推进、长期「本轮有变化 0 案」，
               留在首页只会挤掉真正要看的票。这里只留一个入口。 */}
-          <Card title="研究跟踪（已拆到独立页面）">
-            <p className="text-sm text-muted-foreground">
-              研究案 {data.sections.research_observe?.observed ?? 0} 案在观察，本轮有变化{' '}
-              {data.sections.research_observe?.changed ?? 0} 案
-              {data.sections.todos.length > 0 ? ` · 还有 ${data.sections.todos.length} 条没定要不要跟` : ''}
-              。跨日明细、在等什么、跟 / 延后 / 关 都在独立页面。
-            </p>
-            <Link
-              className="mt-3 inline-flex items-center gap-1 rounded-md border border-input px-3 py-1 text-sm text-primary hover:bg-accent"
-              to={`/workbench/research?date=${data.review_as_of ?? data.as_of}`}
-            >
-              打开研究跟踪 <ArrowRight className="h-3.5 w-3.5" />
-            </Link>
-          </Card>
+          <Link
+            className="flex min-h-12 items-center gap-2 rounded-md border-b border-border px-3 py-2 text-sm hover:bg-accent"
+            to={`/workbench/research?date=${data.review_as_of ?? data.as_of}`}
+          >
+            <ArrowRight aria-hidden className="size-4 shrink-0 text-primary" />
+            <span className="shrink-0 font-semibold text-foreground">⑨ 研究跟踪</span>
+            <span className="ml-auto text-right text-xs text-muted-foreground tabular-nums">
+              {listSummary(data.sections.research_observe,
+                `观察 ${data.sections.research_observe?.observed ?? 0} 案 · 有变化 ${data.sections.research_observe?.changed ?? 0} 案`)}
+              {data.sections.todos.length > 0 ? ` · 待确认 ${data.sections.todos.length} 条` : ''}
+            </span>
+          </Link>
 
-          <Card title="⑩ 今日触发扫描（超跌 / 横盘 / 走强 / 小涨连绵）">
+          <ReviewSection
+            day={data.review_as_of ?? data.as_of}
+            id="trigger-scan"
+            title="⑩ 今日触发扫描"
+            summary={listSummary(data.sections.trigger_scan, '超跌 / 急涨回踩 / 横盘 / 走强 / 小涨连绵')}
+          >
             {data.sections.trigger_scan?.status !== 'ok' ? (
               <p className="text-sm text-muted-foreground">
                 {data.sections.trigger_scan?.reason ?? '还没有触发扫描快照，运行 scripts/scan_triggers.py --write'}
@@ -2179,23 +2525,25 @@ export const WorkbenchPage: React.FC = () => {
                   {data.sections.trigger_scan?.stale_skipped
                     ? ` · 停牌/退市跳过 ${data.sections.trigger_scan?.stale_skipped} 只`
                     : ''}
-                  {' · '}资金逆势接 {data.sections.trigger_scan?.counts?.flow_dip ?? 0}
-                  {' · '}急涨急跌止跌 {data.sections.trigger_scan?.counts?.crash_stall ?? 0}
-                  {' · '}深跌跌不动 {data.sections.trigger_scan?.counts?.slide_stall ?? 0}
-                  {(data.sections.trigger_scan?.extreme_counts?.slide_stall ?? 0) > 0
-                    ? `（极值 ${data.sections.trigger_scan?.extreme_counts?.slide_stall}）`
-                    : ''}
-                  {' · '}横盘 {data.sections.trigger_scan?.counts?.stall ?? 0}
-                  {' · '}小涨连绵 {data.sections.trigger_scan?.counts?.slow_climb ?? 0}
-                  {' · '}走强 {data.sections.trigger_scan?.counts?.breakout ?? 0}
-                  {' · '}待确认 {data.sections.trigger_scan?.counts?.breakout_pending ?? 0}
                 </p>
+                <nav aria-label="跳到触发分类" className="mt-1 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs">
+                  {TRIGGER_GROUPS.map(({ name, title }) => {
+                    const scan = data.sections.trigger_scan;
+                    const extreme = name === 'slide_stall' ? scan?.extreme_counts?.slide_stall : null;
+                    const text = `${title} ${scan?.counts?.[name] ?? '—'}${extreme ? `（极值 ${extreme}）` : ''}`;
+                    if (!scan?.items?.[name]?.length) return <span key={name} className="text-muted-foreground">{text}</span>;
+                    const id = `trigger-${name}`;
+                    return (
+                      <a key={name} className="text-primary hover:underline" href={`#${id}`} onClick={() => {
+                        const group = document.getElementById(id);
+                        if (group instanceof HTMLDetailsElement) group.open = true;
+                      }}>{text}</a>
+                    );
+                  })}
+                </nav>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  已剔除 ST / 退市整理股（整组）；走强只展示量比最大的前 20 只；
-                  「走强待确认」不进清单——它本来就是自动复核（次日续强 + 大单才升级），
-                  不需要你手动点确认，下面那行就是复核结果。
-                  横盘组数量大、弹性低，默认收起成一行，点开才铺表。
-                  只想看十几只的话，用 ⑥ 聚焦池 / ⑧ 强势票，⑩ 是全市场扫描的补充。
+                  各组先看前 {SCAN_PREVIEW_ROWS} 只。跌速 = 同一区间累计跌幅 ÷ 交易日数，不是反弹概率。
+                  涨跌按收盘比较；横盘振幅另列。点开区间看入围依据。
                 </p>
                 {data.sections.trigger_scan?.stale ? (
                   <p className="mt-1 text-xs text-amber-600">
@@ -2220,12 +2568,12 @@ export const WorkbenchPage: React.FC = () => {
                     ))}
                   </ul>
                 ) : null}
-                {(data.sections.trigger_scan?.counts?.slow_climb ?? 0) === 0 ? (
+                {data.sections.trigger_scan?.counts?.slow_climb === 0 ? (
                   <p className="mt-3 text-xs text-muted-foreground">
-                    小涨连绵：今天没有「20 日小涨 + 回撤 ≤15% 快速收回 + 40~300 亿」的票。
+                    小涨连绵：本次扫描未列出候选，数据覆盖见口径说明。
                   </p>
                 ) : null}
-                {(['slow_climb', 'breakout', 'breakout_pending', 'flow_dip', 'crash_stall', 'slide_stall', 'stall'] as const).map((name) => {
+                {TRIGGER_GROUPS.map(({ name, title, period, order, decline }) => {
                   const rows = data.sections.trigger_scan?.items?.[name] ?? [];
                   if (rows.length === 0) return null;
                   const expanded = scanExpanded[name] ?? false;
@@ -2233,108 +2581,103 @@ export const WorkbenchPage: React.FC = () => {
                   // 否则同一只票每天挂着，看不出「已经走坏了」。
                   const expiredRows = name === 'crash_stall' ? rows.filter((row) => row.bounce_state === '失效') : [];
                   const activeRows = expiredRows.length > 0 ? rows.filter((row) => row.bounce_state !== '失效') : rows;
-                  const visible = expanded ? activeRows.slice(0, 300) : activeRows.slice(0, SCAN_PREVIEW_ROWS);
-                  const label =
-                    name === 'slow_climb'
-                      ? '小涨连绵（类九阳/冰山：20 日一直小涨 + 回撤 ≤15% 且快速收回 + 流通盘 40~300 亿 + 龙虎榜看资金有没有来回接力）'
-                      : name === 'breakout'
-                        ? '走强（大票/有业绩）'
-                        : name === 'breakout_pending'
-                          ? '走强待确认（次日须续强+大单）'
-                          : name === 'flow_dip'
-                            ? '资金逆势接（观察池：龙虎榜在买但还没企稳，等次日不破前低再做）'
-                            : name === 'crash_stall'
-                              ? '急涨急跌后止跌（先连续涨停/快速拉升，再急跌；10 日级超跌，次日博反弹）'
-                              : name === 'slide_stall'
-                                ? '跌太多后跌不动（3-5 日看反弹）'
-                                : '横盘跌不动（<100亿，剔除建筑/煤炭/钢铁/水泥/地产等低弹性行业）';
+                  const visible = expanded ? activeRows : activeRows.slice(0, SCAN_PREVIEW_ROWS);
+                  const hits = data.sections.trigger_scan?.counts?.[name] ?? rows.length;
+                  const label = `${title} · ${rows[0].move || name === 'quick_pullback' ? order : '按历史快照原序'}`;
                   const body = (
                     <>
-                      <div className="mt-1 max-h-60 overflow-y-auto">
+                      <div className={expanded ? "mt-1 max-h-96 overflow-y-auto" : "mt-1"}>
                         <ul className="flex flex-col gap-y-0.5 text-xs text-muted-foreground">
                           {visible.map((item, index) => (
-                            <li key={`${name}-${item.code}`} className="flex flex-col border-b border-border/30 pb-1 last:border-0">
+                            <li key={`${name}-${item.code}`} className="grid gap-x-3 border-b border-border/30 py-1 last:border-0 sm:grid-cols-[minmax(12rem,1fr)_2fr]">
                               <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                              <span className="w-6 shrink-0 text-right text-[10px] text-muted-foreground">
-                                {index + 1}
-                              </span>
-                              <Link
-                                className="text-primary hover:underline"
-                                to={`/workbench/stock/${item.code}?as_of=${data.as_of}&date=${contextDate}`}
-                              >
-                                {item.code}
-                              </Link>
-                              {item.name ? (
-                                <span className="shrink-0 text-foreground">{item.name}</span>
-                              ) : null}
-                              <span className="shrink-0 rounded bg-elevated px-1 text-[10px] text-muted-foreground">
-                                {boardLabel(item.board)}
-                              </span>
-                              {name === 'slow_climb' && item.spark ? (
-                                <Sparkline points={item.spark} />
-                              ) : null}
-                              {name !== 'flow_dip' && item.cross === 'flow+oversold' ? (
-                                <span className="shrink-0 text-[10px] font-medium text-rose-600" title="同期龙虎榜净买/机构净买达标：超跌 × 资金 交叉">
-                                  ×资金
+                                <span className="w-6 shrink-0 text-right text-[10px] text-muted-foreground">
+                                  {index + 1}
                                 </span>
-                              ) : null}
-                              {name === 'slow_climb' && (item.lhb_seat_days ?? 0) >= SLOW_RELAY_DAYS_MIN ? (
-                                <span className="shrink-0 text-[10px] font-medium text-emerald-600" title="同一游资营业部多日出现在买方：资金在来回接力">
-                                  接力
-                                </span>
-                              ) : null}
-                              {name === 'slow_climb' && (item.lhb_net_wan ?? 0) < 0 ? (
-                                <span className="shrink-0 text-[10px] font-medium text-rose-600" title="近 20 日龙虎榜整体净卖出">
-                                  净卖
-                                </span>
-                              ) : null}
-                              {name === 'stall' && item.today_limit_up ? (
-                                <span className="shrink-0 text-[10px] font-medium text-rose-600" title="横盘期间当天涨停：可能有资金开始做">
-                                  涨停
-                                </span>
-                              ) : null}
-                              {name === 'stall' && !item.today_limit_up && item.today_strong ? (
-                                <span
-                                  className="shrink-0 text-[10px] font-medium text-amber-600"
-                                  title="横盘期间出现明显异动：涨幅 ≥3%，或阳线 + 涨幅 ≥1% + 成交额放大 1.2 倍"
+                                <Link
+                                  className="text-primary hover:underline"
+                                  to={`/workbench/stock/${item.code}?as_of=${data.as_of}&date=${contextDate}`}
                                 >
-                                  今日异动
+                                  {item.code}
+                                </Link>
+                                {item.name ? (
+                                  <span className="shrink-0 text-foreground">{item.name}</span>
+                                ) : null}
+                                <span className="shrink-0 rounded bg-elevated px-1 text-[10px] text-muted-foreground">
+                                  {boardLabel(item.board)}
                                 </span>
-                              ) : null}
-                              {name === 'stall' && (item.streak_days ?? 0) > 1 ? (
-                                <span className="shrink-0 text-[10px] text-muted-foreground">
-                                  连续 {item.streak_days} 天
-                                </span>
-                              ) : null}
-                              {name === 'crash_stall' && item.bounce_state === '二波启动' ? (
-                                <span className="shrink-0 text-[10px] font-medium text-emerald-600" title="反弹过、回踩过、又开始走：二波启动">
-                                  二波启动
-                                </span>
-                              ) : null}
-                              {name === 'slide_stall' && item.severity === 'extreme' ? (
-                                <span className="shrink-0 text-[10px] text-rose-600">极值</span>
-                              ) : null}
-                            </div>
-                            {item.why || (name === 'slow_climb' && item.stage) ? (
-                              <div className="mt-0.5 break-words pl-8 text-[11px] leading-relaxed text-muted-foreground">
-                                {item.why}
-                                {name === 'slow_climb'
-                                  ? [
-                                      item.stage === 'extended' ? '高位' : item.stage === 'mid' ? '中段' : '起步',
-                                      item.phase === 'pullback' ? '回踩中' : '沿均线上行',
-                                      item.grade === 'B' ? 'B 档' : 'A 档',
-                                      `大盘 20 日 ${pctRaw(item.market_ret20_pct)}`,
-                                      slowClimbFlowText(item),
-                                    ]
-                                      .filter(Boolean)
-                                      .map((part) => ` · ${part}`)
-                                      .join('')
-                                  : ''}
+                                {name === 'slow_climb' && item.spark ? (
+                                  <Sparkline points={item.spark} />
+                                ) : null}
+                                {name !== 'flow_dip' && item.cross === 'flow+oversold' ? (
+                                  <span className="shrink-0 text-[10px] font-medium text-rose-600" title="同期龙虎榜净买/机构净买达标：超跌 × 资金 交叉">
+                                    ×资金
+                                  </span>
+                                ) : null}
+                                {name === 'slow_climb' && (item.lhb_seat_days ?? 0) >= SLOW_RELAY_DAYS_MIN ? (
+                                  <span className="shrink-0 text-[10px] font-medium text-emerald-600" title="同一游资营业部多日出现在买方：资金在来回接力">
+                                    接力
+                                  </span>
+                                ) : null}
+                                {name === 'slow_climb' && (item.lhb_net_wan ?? 0) < 0 ? (
+                                  <span className="shrink-0 text-[10px] font-medium text-rose-600" title="近 20 日龙虎榜整体净卖出">
+                                    净卖
+                                  </span>
+                                ) : null}
+                                {name === 'stall' && item.today_limit_up ? (
+                                  <span className="shrink-0 text-[10px] font-medium text-rose-600" title="横盘期间当天涨停：可能有资金开始做">
+                                    涨停
+                                  </span>
+                                ) : null}
+                                {name === 'stall' && !item.today_limit_up && item.today_strong ? (
+                                  <span
+                                    className="shrink-0 text-[10px] font-medium text-amber-600"
+                                    title="横盘期间出现明显异动：涨幅 ≥3%，或阳线 + 涨幅 ≥1% + 成交额放大 1.2 倍"
+                                  >
+                                    今日异动
+                                  </span>
+                                ) : null}
+                                {name === 'stall' && (item.streak_days ?? 0) > 1 ? (
+                                  <span className="shrink-0 text-[10px] text-muted-foreground">
+                                    连续 {item.streak_days} 天
+                                  </span>
+                                ) : null}
+                                {name === 'crash_stall' && item.bounce_state === '二波启动' ? (
+                                  <span className="shrink-0 text-[10px] font-medium text-emerald-600" title="反弹过、回踩过、又开始走：二波启动">
+                                    二波启动
+                                  </span>
+                                ) : null}
+                                {name === 'slide_stall' && item.severity === 'extreme' ? (
+                                  <span className="shrink-0 text-[10px] text-rose-600">极值</span>
+                                ) : null}
                               </div>
-                            ) : null}
-                          </li>
-                        ))}
-                      </ul>
+                              {item.move ? (
+                                <details className="ml-8 text-xs leading-relaxed sm:ml-0">
+                                  <summary className="cursor-pointer py-0.5 tabular-nums">
+                                    <strong className={item.move.change_pct === 0 ? 'text-foreground' : changeTone(item.move.change_pct)}>
+                                      {item.move.change_pct > 0 ? '+' : ''}{pctRaw(item.move.change_pct)}
+                                    </strong>
+                                    {' / '}{item.move.trading_days} 个交易日
+                                    {decline ? ` · 跌速 ${pctRaw(Math.abs(item.move.pct_per_day))}/日` : ''}
+                                    {name === 'stall' && item.range_pct != null ? ` · 振幅 ${pctRaw(item.range_pct)}` : ''}
+                                    {(name === 'breakout' || name === 'breakout_pending') && item.volume_ratio != null ? ` · 量比 ${item.volume_ratio}` : ''}
+                                    {name === 'slow_climb' && item.up_day_ratio != null ? ` · 其中上涨 ${Math.round(item.up_day_ratio * item.move.trading_days)} 天` : ''}
+                                    {name === 'slow_climb' && item.grade ? ` · ${item.grade} 档` : ''}
+                                    <span className="block pl-4 text-muted-foreground">
+                                      {period}：{item.move.start_date ?? '日期缺失'} 至 {item.move.end_date ?? '日期缺失'}
+                                      {name === 'sharp_drop' && item.move.end_date !== data.sections.trigger_scan?.as_of && item.drop_pct != null ? `；截至扫描日 ${pctRaw(item.drop_pct)}` : ''}
+                                    </span>
+                                  </summary>
+                                  <div className="pl-4 text-muted-foreground">
+                                    {triggerEvidence(item, name)}
+                                  </div>
+                                </details>
+                              ) : (
+                                <p className="ml-8 text-xs text-muted-foreground sm:ml-0">{triggerEvidence(item, name) || '旧快照未记录区间'}</p>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
                       </div>
                       {expiredRows.length > 0 ? (
                         <details className="mt-1 border-t border-border/40 pt-1">
@@ -2348,6 +2691,7 @@ export const WorkbenchPage: React.FC = () => {
                                   {item.code}
                                 </Link>
                                 {item.name ? <span className="text-foreground">{item.name}</span> : null}
+                                {item.move ? <span>{item.move.start_date ?? '日期缺失'} 至 {item.move.end_date ?? '日期缺失'} · {item.move.trading_days} 个交易日 {pctRaw(item.move.change_pct)}</span> : null}
                                 <span className="text-[10px]">
                                   进榜第 {item.age_days ?? 1} 天 · 最高反弹 {pctRaw(item.max_bounce_pct, 1)} · 相对信号日{' '}
                                   {pctRaw(item.ret_since_signal_pct, 1)}
@@ -2358,8 +2702,8 @@ export const WorkbenchPage: React.FC = () => {
                         </details>
                       ) : null}
                       <p className="mt-1 text-[10px] text-muted-foreground">
-                        显示前 {Math.min(activeRows.length, expanded ? 300 : SCAN_PREVIEW_ROWS)} / 共{' '}
-                        {data.sections.trigger_scan?.counts?.[name] ?? rows.length} 只
+                        显示 {visible.length} 只 · 扫描命中{' '}
+                        {hits} 只
                         {activeRows.length > SCAN_PREVIEW_ROWS ? (
                           <button
                             type="button"
@@ -2375,16 +2719,16 @@ export const WorkbenchPage: React.FC = () => {
                   if (name === 'stall') {
                     // 用户口径（2026-12-04）：横盘一百来只，默认折成一张表，点开再看
                     return (
-                      <details key={name} className="mt-3">
+                      <details id={`trigger-${name}`} key={name} className="mt-3 scroll-mt-4">
                         <summary className="cursor-pointer text-xs font-medium">
-                          {label} · 共 {activeRows.length} 只（点开看）
+                          {label} · 命中 {hits} 只{rows.length < hits ? `，名单保留 ${rows.length} 只` : ''}（点开看）
                         </summary>
                         {body}
                       </details>
                     );
                   }
                   return (
-                    <div key={name} className="mt-3">
+                    <div id={`trigger-${name}`} key={name} className="mt-3 scroll-mt-4">
                       <p className="text-xs font-medium">{label}</p>
                       {body}
                     </div>
@@ -2405,7 +2749,7 @@ export const WorkbenchPage: React.FC = () => {
                 ) : null}
               </>
             )}
-          </Card>
+          </ReviewSection>
 
           {data.limitations.length > 0 ? (
             <Card title="数据限制">

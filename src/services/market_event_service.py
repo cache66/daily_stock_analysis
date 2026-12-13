@@ -22,6 +22,21 @@ from src.services.news_quality import CATEGORY_ORDER, classify
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 EVENT_ARCHIVE_DIR = PROJECT_ROOT / "data" / "cache" / "workbench" / "events"
+COMPANY_NEWS_DIR = PROJECT_ROOT / "data" / "cache" / "company_news"
+HOT_THEME_LIMIT = 3
+# 题材热点：不要求官方确认，靠「同题材在多只个股快讯里重复出现」判断热度。
+# 只作炒作线索，不能当成个股受益或业绩订单。
+HOT_THEME_WORDS = (
+    "概念", "涨停", "连板", "龙头", "爆发", "拉升", "上市", "IPO", "估值",
+    "融资", "递表", "借壳", "资产注入", "参股", "入股", "并购", "重组",
+    "开源", "大模型", "官宣", "引爆", "发布会",
+)
+HOT_THEME_STRONG_WORDS = ("概念", "涨停", "连板", "龙头", "爆发", "拉升")
+HOT_THEME_RECAP_WORDS = (
+    "复盘", "资金流向", "主力资金", "净流入", "净流出", "龙虎榜", "收盘",
+    "行情播报", "涨幅偏离", "成交额", "沪指", "创指", "大盘",
+)
+_THEME_ASCII_STOP = {"IPO", "AI", "ETF", "A", "H", "US", "PE", "PB", "CPO", "PCB", "GPU", "API", "POC"}
 DEFAULT_EVENT_LIMIT = 3
 MAX_CORROBORATING_REPORTS = 3
 MARKET_OPEN = time(9, 30)
@@ -729,6 +744,209 @@ def _market_context(review: dict, as_of: str, clues: List[dict], rows: List[dict
     return context
 
 
+def _company_news_rows(as_of: str) -> List[dict]:
+    """读当日个股快讯缓存；没有该目录或没有当日条目时返回空，不影响主卡。"""
+    if not COMPANY_NEWS_DIR.is_dir():
+        return []
+    rows: List[dict] = []
+    for path in sorted(COMPANY_NEWS_DIR.glob("*.json")):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        code = str(payload.get("code") or path.stem)
+        for item in payload.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "").strip()
+            if not title:
+                continue
+            stamp = _timestamp(item.get("published_at"))
+            item_date = str(item.get("date") or "")[:10]
+            item_day = stamp.date().isoformat() if stamp else item_date
+            if item_day != as_of:
+                continue
+            rows.append({
+                "code": code,
+                "title": title,
+                "summary": str(item.get("summary") or ""),
+                "published_at": stamp.isoformat(sep=" ") if stamp else str(item.get("published_at") or ""),
+                "source_label": str(item.get("source") or "个股快讯"),
+                "url": _url(item.get("url")),
+            })
+    return rows
+
+
+def _is_market_recap(title: str) -> bool:
+    """复盘、资金流向、板块涨跌幅这类盘面稿不是题材线索。"""
+    if any(word in title for word in HOT_THEME_RECAP_WORDS):
+        return True
+    return bool(re.search(r"(概念|板块)(上涨|下跌|涨|跌)\s*[0-9]", title))
+
+
+def _theme_identity(title: str) -> str:
+    """把同一题材的不同标题（如「X概念早盘拉升」与「X冲刺万亿估值」）归到一起。"""
+    text = str(title)
+    if any(word in text for word in ("概念", "上市", "IPO", "估值", "融资", "涨停", "连板", "开源", "大模型", "官宣", "发布")):
+        for token in re.findall(r"[A-Za-z][A-Za-z0-9+.\-]{2,24}", text):
+            if token.upper() in _THEME_ASCII_STOP:
+                continue
+            if len(token) >= 4:
+                return f"theme:{token}"
+        match = re.search(r"([\u4e00-\u9fff]{2,10})(?:概念|板块|产业链|题材)", text)
+        if match and match.group(1) not in ("这一", "该", "板块"):
+            return f"theme:{match.group(1)}"
+    return f"headline:{normalize_title(text)}"
+
+
+def _hot_theme_groups(as_of: str) -> List[dict]:
+    """按题材聚合当日个股快讯；只有「多只票同时出现」或强热度词才保留。"""
+    groups: Dict[str, dict] = {}
+    for row in _company_news_rows(as_of):
+        text = f"{row['title']} {row['summary']}"
+        if _is_low_value_event(text) or any(word in text for word in _MAJOR_ROUTINE_WORDS):
+            continue
+        if _is_market_recap(row["title"]):
+            continue
+        hot = {word for word in HOT_THEME_WORDS if word in text}
+        if not hot:
+            continue
+        key = _theme_identity(row["title"])
+        if not key.startswith("theme:"):
+            continue
+        group = groups.setdefault(key, {"key": key, "rows": [], "codes": set(), "hot": set()})
+        group["rows"].append(row)
+        group["codes"].add(row["code"])
+        group["hot"].update(hot)
+    ranked: List[dict] = []
+    for group in groups.values():
+        strong = any(word in group["hot"] for word in HOT_THEME_STRONG_WORDS)
+        if len(group["codes"]) < 2 and not strong:
+            continue
+        group["score"] = (
+            len(group["codes"]) * 4 + len(group["hot"]) * 2
+            + (3 if strong else 0) + min(len(group["rows"]), 5)
+        )
+        ranked.append(group)
+    ranked.sort(key=lambda group: (
+        -group["score"], -len(group["codes"]),
+        min(row["published_at"] for row in group["rows"]), group["key"],
+    ))
+    return ranked
+
+
+def _hot_theme_card(group: dict, as_of: str, review: dict, watch_codes: Sequence[str]) -> dict:
+    rows = sorted(group["rows"], key=lambda row: row["published_at"])
+    primary = next(
+        (row for row in rows if any(
+            word in row["title"]
+            for word in ("上市", "IPO", "估值", "融资", "借壳", "资产注入", "并购", "参股", "入股")
+        )),
+        rows[0],
+    )
+    theme = str(group["key"]).split(":", 1)[1]
+    codes = sorted(group["codes"])
+    try:
+        from src.services.stock_name_index import name_of
+    except Exception:  # noqa: BLE001 - 名称索引不可用不影响事件卡
+        name_of = lambda code: ""  # type: ignore[assignment]
+    clues = [{
+        "code": code,
+        "name": name_of(code) or code,
+        "reason": "同日出现该题材快讯（热度线索，非受益确认）",
+        "in_watchlist": code in watch_codes,
+        "source_title": primary["title"],
+        "source_url": primary["url"],
+    } for code in codes]
+    text = " ".join(f"{row['title']} {row['summary']}" for row in rows)
+    sectors = [f"{theme}概念"]
+    for tag in ("算力", "AI应用", "大模型", "华为昇腾", "芯片", "机器人", "量子科技", "存储", "PCB", "光模块", "消费电子"):
+        if tag in text and tag not in sectors and tag not in theme:
+            sectors.append(tag)
+    direction = _direction_payload(
+        "短线题材偏利好（待核）", sectors, [],
+        f"同题材在 {len(codes)} 只个股快讯中出现，市场在炒「{theme}」；消息本身未必已证实，但可能被短线资金借题发挥。",
+        "纯消息/传闻驱动，可能被证伪；不把题材映射当业绩或订单，高位追涨风险大。",
+        "短期", "低",
+    )
+    sessions = [
+        _session(_timestamp(row["published_at"]))
+        for row in rows if _timestamp(row["published_at"])
+    ]
+    has_intraday = "交易时段" in sessions
+    has_pre_market = "盘前发布" in sessions
+    has_lunch_break = "午间休市" in sessions
+    has_after_close = "盘后发布" in sessions
+    after_close = has_after_close and not has_intraday and not has_pre_market and not has_lunch_break
+    if has_intraday:
+        observation = "盘中出现同题材集中报道，属于题材热度；不证明消息真实或个股受益，次日看分歧。"
+    elif after_close:
+        observation = "盘后出现同题材报道，不用于解释当天涨跌，等下一交易日验证。"
+    else:
+        observation = "仅作题材线索，等原文/公告确认。"
+    sources: List[dict] = []
+    seen = set()
+    for row in rows:
+        key = (row["title"], row["published_at"], row["source_label"])
+        if key in seen:
+            continue
+        seen.add(key)
+        stamp = _timestamp(row["published_at"])
+        sources.append({
+            "title": row["title"], "published_at": row["published_at"],
+            "source_label": row["source_label"],
+            "after_close": bool(stamp and stamp.time() >= MARKET_CLOSE),
+            "session": _session(stamp) if stamp else None,
+            "url": row["url"],
+        })
+    market_context = _market_context(review, as_of, clues, rows)
+    return {
+        "id": hashlib.sha256(f"{as_of}:{group['key']}".encode()).hexdigest()[:16],
+        "title": primary["title"], "category": "题材",
+        "first_published_at": rows[0]["published_at"],
+        "last_published_at": rows[-1]["published_at"],
+        "after_close": after_close,
+        "has_pre_market": has_pre_market, "has_lunch_break": has_lunch_break,
+        "has_intraday": has_intraday, "has_after_close": has_after_close,
+        "fact": "；".join(dict.fromkeys(row["title"] for row in rows))[:300],
+        "sources": sources[:8],
+        "impact": (
+            f"同题材在 {len(codes)} 只个股快讯中出现（{'、'.join(codes[:8])}），属于当日热度聚集；"
+            "这类消息即使未最终证实，也可能被短线资金借题发挥；但只能按题材热度看，"
+            "上市/估值/合作等关键事实仍需原文或公告确认，不能据此认定个股受益。"
+        ),
+        "checkpoints": [
+            "核对原始报道与公司公告，确认上市/估值/合作等关键事实。",
+            "区分题材映射与公司主营，避免把概念当业绩。",
+        ],
+        "risk": "纯消息/传闻驱动，兑现不确定；题材退潮时回撤快。",
+        "direction": direction, "event_type": "hot_theme",
+        "major_tier": 1, "major_score": group["score"],
+        "fact_status": "reported", "fact_status_label": "题材传闻",
+        "listing_status": None, "listing_status_label": "",
+        "group_evidence": "", "listing_evidence": "",
+        "stock_clues": clues, "market": market_context,
+        "observation": observation, "theme": theme,
+    }
+
+
+def _build_hot_themes(
+    as_of: str, review: dict, watch_codes: Sequence[str], *, limit: int = HOT_THEME_LIMIT,
+) -> tuple[List[dict], str]:
+    groups = _hot_theme_groups(as_of)
+    if not groups:
+        note = (
+            "个股快讯缓存未覆盖，题材热点为空。"
+            if not COMPANY_NEWS_DIR.is_dir()
+            else "当日个股快讯里没有可聚合的题材热点。"
+        )
+        return [], note
+    cards = [_hot_theme_card(group, as_of, review, watch_codes) for group in groups[:max(0, limit)]]
+    return cards, "同题材个股快讯聚合；消息/传闻只作炒作线索，不构成受益确认。"
+
+
 def _archive_path(as_of: str) -> Path:
     return EVENT_ARCHIVE_DIR / f"events_{as_of.replace('-', '')}.json"
 
@@ -966,13 +1184,17 @@ def build_market_events(as_of: str, *, review: dict, watch_codes: Sequence[str] 
         })
     items = _merge_archived_items(items, as_of, limit)
     _archive_events(as_of, items, persist=persist)
+    hot_themes, hot_theme_note = _build_hot_themes(as_of, review, watch_codes)
+    major_titles = {normalize_title(item.get("title", "")) for item in items}
+    hot_themes = [item for item in hot_themes if normalize_title(item["title"]) not in major_titles]
     coverage = [flash_coverage, market_coverage]
     available = any(source["status"] in ("ok", "limited") for source in coverage)
     status = "ok" if all(source["status"] == "ok" for source in coverage) else "limited" if available else "pending"
     reason = "；".join(f"{source['label']}：{source['reason']}" for source in coverage if source.get("reason"))
     return {
         "as_of": as_of, "status": status, "reason": reason or None, "coverage": coverage,
-        "total": max(len(ranked), len(items)), "items": items,
+        "total": max(len(ranked), len(items)) + len(hot_themes), "items": items,
+        "hot_themes": hot_themes, "hot_theme_note": hot_theme_note,
         "limitations": ["仅覆盖本机已采集的当日新闻，不代表全市场无遗漏。",
                         "影响链为核验路径，模型个股是待核线索；不提供历史胜率、评分或买卖结论。"],
     }

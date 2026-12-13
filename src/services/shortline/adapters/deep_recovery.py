@@ -7,9 +7,20 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 from src.services.shortline import base
+
+
+def _high120_age(bars, code: str, recent_dates) -> Tuple[Optional[str], Optional[int]]:
+    """120 日最高价的日期与距今交易日数（按最近 120 个交易日，与 metrics.high120 同窗口）。"""
+    if bars is None or bars.empty:
+        return None, None
+    frame = bars[(bars["code"] == code) & (bars["date"].isin(recent_dates))].reset_index(drop=True)
+    if frame.empty:
+        return None, None
+    pos = int(frame["high"].astype(float).idxmax())
+    return str(frame["date"].iloc[pos]), len(frame) - 1 - pos
 
 
 def discover(as_of: str, method: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -22,7 +33,7 @@ def discover(as_of: str, method: Dict[str, Any]) -> List[Dict[str, Any]]:
     min_ret5 = float(params.get("min_ret5", 0.02))
     min_amt = float(params.get("min_avg_amount_wan", 10000))
 
-    picks: List[Dict[str, Any]] = []
+    passed = []
     for code, row in table.iterrows():
         if float(row["drawdown_high120"]) > min_drawdown:
             continue
@@ -33,8 +44,20 @@ def discover(as_of: str, method: Dict[str, Any]) -> List[Dict[str, Any]]:
             continue
         if float(row["amt20_wan"]) < min_amt:
             continue
+        passed.append((code, row))
+
+    bars = base.load_bars(as_of) if passed else None
+    recent_dates = set(sorted(bars["date"].unique())[-120:]) if bars is not None else set()
+    picks: List[Dict[str, Any]] = []
+    for code, row in passed:
+        # 用户口径（2026-12-09）：长期超跌也要说清「从哪个高点、多久前、跌了多少」。
+        high_date, high_age = _high120_age(bars, code, recent_dates)
+        range_text = f"距 120 日高 {base.fmt_pct(float(row['drawdown_high120']))}（超跌区间"
+        if high_date and high_age is not None:
+            range_text += f"；高点 {high_date}，{high_age} 个交易日前"
+        range_text += "）"
         why = [
-            f"距 120 日高 {base.fmt_pct(float(row['drawdown_high120']))}（超跌区间）",
+            range_text,
             f"已站上 MA20（收盘 {float(row['close']):.2f} vs MA20 {float(row['ma20']):.2f}）",
             f"近 5 日 {base.fmt_pct(ret5)}，出现承接",
             f"20 日 {base.fmt_pct(float(row['ret20']))}，相对全市场竞争 {float(row['excess20_pp']):+.1f}pp",

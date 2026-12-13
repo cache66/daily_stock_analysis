@@ -224,6 +224,15 @@ def _detail_path(code: str) -> Path:
     return OUT / f"gdhs_detail_{code}.csv"
 
 
+# 东财户数明细只支持 A 股：B 股（沪 900xxx / 深 200xxx）返回空响应并在 akshare
+# 内部抛 TypeError（'NoneType' object is not subscriptable），按「不支持」跳过而不是失败。
+B_SHARE_PREFIXES = ("900", "200")
+
+
+def _is_b_share(code: str) -> bool:
+    return str(code or "").startswith(B_SHARE_PREFIXES)
+
+
 def _detail_is_fresh(path: Path, max_age_days: int) -> bool:
     if not path.exists() or path.stat().st_size == 0:
         return False
@@ -242,6 +251,9 @@ def fetch_gdhs_detail_codes(
     code_total = len(codes)
     failed = []
     for idx, code in enumerate(codes, 1):
+        if _is_b_share(code):
+            log(f"[SKIP] gdhs detail {code}: B 股无东财户数明细")
+            continue
         path = _detail_path(code)
         if not force and _detail_is_fresh(path, max_age_days):
             continue

@@ -8,7 +8,8 @@
 为什么不是再造一个方法：现有的「按方法」清单各自只回答一半问题——
 `hotspot` 只看日线结构（会给出青岛啤酒这种 20 日超额但今天没人看的票），
 `lhb_seat` 只看席位（天天都有票命中，噪音大），热榜只看注意力（涨跌都有可能）。
-用户要的是「今天到底该盯哪十几只」，所以这里做**交集而非并集**：
+用户要的是「今天到底该盯哪十几只」，所以这里把三条线合成一个加权分数：
+**任一维度命中即可入围，多维度命中排前**（不是三线同时满足的交集）。
 
 1. **注意力**（权重最高）：东财人气榜 / 飙升榜命中，或热度关键词与今天的主线概念重合；
 2. **资金**：龙虎榜有净买 / 涨停主动性分数高；
@@ -123,8 +124,9 @@ def build_focus_pool(
     size: int = DEFAULT_SIZE,
     concept_min_count: int = 2,
 ) -> Dict[str, Any]:
-    """三条线取交集打分。所有入参都是已落盘的只读数据，本函数不联网。
+    """三条线加权排序。所有入参都是已落盘的只读数据，本函数不联网。
 
+    **任一来源命中即可入围**（并集），再按权重加权排序；不是三线同时满足的交集。
     ``structure`` 是「结构候选」（可来自 ``hotspot`` 等方法的 candidates），
     用来给不在热榜但结构好的票兜底；没有就只靠热榜 + 资金。
     """
@@ -195,9 +197,18 @@ def build_focus_pool(
 
         excess = _f(struct_row.get("excess20_pp"))
         dist = _f(struct_row.get("dist_ma20"))
-        if excess is not None and excess > 0 and (dist is None or dist >= 0):
-            score += WEIGHTS["structure"]
-            reasons.append(f"20 日超额 +{excess:.1f}pp，站稳 MA20")
+        structure_confirmed = False
+        structure_missing_ma20 = False
+        if excess is not None and excess > 0:
+            if dist is not None and dist >= 0:
+                # 只有「跑赢 + 站上 MA20」同时成立才给结构分
+                score += WEIGHTS["structure"]
+                reasons.append(f"20 日超额 +{excess:.1f}pp，站稳 MA20")
+                structure_confirmed = True
+            elif dist is None:
+                # MA20 缺失：超额如实展示，但不能下「站稳」结论，也不加分（2026-12-07）
+                structure_missing_ma20 = True
+                reasons.append(f"20 日超额 +{excess:.1f}pp（MA20 数据缺失，结构未确认）")
 
         if not reasons:
             continue
@@ -220,6 +231,9 @@ def build_focus_pool(
                 "in_hot": bool(hot_row),
                 "in_lhb": bool(lhb_row),
                 "in_limit_up": bool(limit_row),
+                # 结构是否被确认（跑赢 + 站上 MA20）；MA20 缺失时另标，界面要按维度展示证据
+                "in_structure": structure_confirmed,
+                "structure_missing_ma20": structure_missing_ma20,
             }
         )
 

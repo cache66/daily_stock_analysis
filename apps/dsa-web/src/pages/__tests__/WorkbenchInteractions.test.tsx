@@ -59,6 +59,112 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
+async function openSection(title: string) {
+  const summary = (await screen.findByText(title)).closest('summary')!;
+  if (!summary.closest('details')!.open) fireEvent.click(summary);
+  await waitFor(() => expect(summary.nextElementSibling).toBeInTheDocument());
+}
+
+describe('每日复盘优先核查', () => {
+  const focus = {
+    status: 'ok', as_of: '2026-11-30',
+    rows: Array.from({ length: 4 }, (_, i) => ({ code: `60000${i}`, name: `聚焦样本${i}`, score: 50, reasons: ['涨停'] })),
+  };
+
+  it('只显示 AI 选中的原始依据和风险，保留双日期；聚焦池和账本可按需打开', async () => {
+    const payload = home();
+    payload.sections.focus_pool = focus;
+    payload.sections.review_ledger = { status: 'ok', as_of: focus.as_of, window: 30 };
+    payload.sections.review_shortlist = {
+      as_of: focus.as_of, mode: 'ai', candidate_count: 5,
+      rows: [{ code: '000012', name: '策略样本', sources: ['strategy_picks'], evidence: ['新高'], risks: ['单策略孤证'] }],
+    };
+    api.getHome.mockResolvedValue(payload);
+    renderPage(<WorkbenchPage />, '/workbench');
+    expect(await screen.findByText(/AI 初筛 · 同日候选去重后 5 只，保留 1 只/)).toBeVisible();
+    expect(screen.getByRole('link', { name: /策略样本/ })).toHaveAttribute('href', '/workbench/stock/000012?as_of=2026-11-27&date=2026-11-30');
+    expect(screen.getByText('新高')).toBeVisible();
+    expect(screen.getByText('留意：单策略孤证')).toBeVisible();
+    expect(screen.queryByText(/聚焦样本/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/实盘前向/)).not.toBeInTheDocument();
+    await openSection('复盘账本');
+    expect(screen.getByText(/实盘前向/)).toBeVisible();
+    fireEvent.click(screen.getByRole('link', { name: /查看聚焦池/ }));
+    expect(await screen.findByRole('link', { name: '聚焦样本3' })).toBeVisible();
+    expect(api.getHome).toHaveBeenCalledTimes(1);
+  });
+
+  it('AI 明确弃选时不拿规则名单补位', async () => {
+    const payload = home();
+    payload.sections.focus_pool = focus;
+    payload.sections.review_shortlist = { as_of: focus.as_of, mode: 'ai', candidate_count: 4, rows: [] };
+    api.getHome.mockResolvedValue(payload);
+    renderPage(<WorkbenchPage />, '/workbench');
+    expect(await screen.findByText(/本次没有需要优先核查/)).toBeVisible();
+    expect(screen.queryByText(/聚焦样本/)).not.toBeInTheDocument();
+  });
+
+  it.each([false, true])('旧接口最多预览同日聚焦池前三只，过期时不沿用（stale=%s）', async (stale) => {
+    const payload = home();
+    payload.sections.focus_pool = { ...focus, stale };
+    api.getHome.mockResolvedValue(payload);
+    renderPage(<WorkbenchPage />, '/workbench');
+    expect(await screen.findByText(/规则预览/)).toBeVisible();
+    expect(screen.queryAllByRole('link', { name: /聚焦样本/ })).toHaveLength(stale ? 0 : 3);
+  });
+});
+
+describe('⑩ 今日触发扫描', () => {
+  it('显示同段跌幅、交易日、跌速和首尾，前五只沿用扫描顺序，展开可读完整理由', async () => {
+    const payload = home();
+    const move = { start_date: '2026-11-23', end_date: '2026-11-25', trading_days: 2, change_pct: -22, pct_per_day: -11 };
+    const rows = Array.from({ length: 6 }, (_, i) => ({
+      code: String(600106 - i), board: 'main', move, drop_pct: -18, why: `触发证据 ${i + 1}`,
+    }));
+    payload.sections.trigger_scan = { status: 'ok', as_of: '2026-11-27', counts: { sharp_drop: 12 }, items: { sharp_drop: rows } };
+    api.getHome.mockResolvedValue(payload);
+    renderPage(<WorkbenchPage />, '/workbench');
+    await openSection('⑩ 今日触发扫描');
+    expect(await screen.findByText(/短期急跌榜 · 跌速优先/)).toBeInTheDocument();
+    const row = screen.getByRole('link', { name: '600106' }).closest('li')!;
+    const summary = row.querySelector('summary')!;
+    expect(summary).toHaveTextContent('-22.00% / 2 个交易日 · 跌速 11.00%/日');
+    expect(summary).toHaveTextContent('2026-11-23 至 2026-11-25；截至扫描日 -18.00%');
+    expect(row.querySelector('details')).not.toHaveAttribute('open');
+    fireEvent.click(summary);
+    expect(row.querySelector('details')).toHaveAttribute('open');
+    expect(screen.getByText('触发证据 1')).toBeVisible();
+    expect(screen.queryByRole('link', { name: '600101' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '显示全部 6 只' }));
+    expect(screen.getByRole('link', { name: '600101' })).toBeVisible();
+    expect(screen.getByText(/显示 6 只 · 扫描命中 12 只/)).toBeVisible();
+  });
+
+  it('横盘区分净涨跌、振幅和命中总数；旧版慢涨保留证据但不虚构区间', async () => {
+    const payload = home();
+    payload.sections.trigger_scan = { status: 'ok', counts: { stall: 30, slow_climb: 1 }, items: {
+      stall: [{ code: '600111', board: 'main', range_pct: 4, move: {
+        start_date: '2026-11-16', end_date: '2026-11-27', trading_days: 9, change_pct: 1, pct_per_day: 0.11,
+      } }],
+      slow_climb: [{ code: '600112', board: 'main', why: '旧版观察理由', stage: 'mid', grade: 'B' }],
+    } };
+    api.getHome.mockResolvedValue(payload);
+    renderPage(<WorkbenchPage />, '/workbench');
+    await openSection('⑩ 今日触发扫描');
+    const stall = await screen.findByText(/横盘跌不动 · 当日涨停、异动优先 · 命中 30 只，名单保留 1 只/);
+    expect(stall.closest('details')).not.toHaveAttribute('open');
+    const link = screen.getByRole('link', { name: '横盘跌不动 30' });
+    expect(link).toHaveAttribute('href', '#trigger-stall');
+    fireEvent.click(link);
+    expect(stall.closest('details')).toHaveAttribute('open');
+    expect(screen.getByRole('link', { name: '600111' }).closest('li')).toHaveTextContent('+1.00% / 9 个交易日 · 振幅 4.00%');
+    expect(screen.getByText('小涨连绵 · 按历史快照原序')).toBeVisible();
+    const legacy = screen.getByRole('link', { name: '600112' }).closest('li')!;
+    expect(legacy).toHaveTextContent('旧版观察理由 · 中段 · B 档');
+    expect(legacy).not.toHaveTextContent('日期缺失');
+  });
+});
+
 describe('每日复盘日期与快讯', () => {
   it('最新视图回填复盘日但不自动固定URL；手动日期写入URL并保留其它参数', async () => {
     renderPage(<WorkbenchPage />, '/workbench?source=test');
@@ -79,6 +185,7 @@ describe('每日复盘日期与快讯', () => {
   it('pending空状态可刷新，失败原因不被加载清掉，重试成功才消除', async () => {
     api.refreshStockNews.mockResolvedValueOnce({ ok: false, reason: '上游超时' }).mockResolvedValueOnce({ ok: true });
     renderPage(<WorkbenchPage />, '/workbench?date=2026-11-30');
+    await openSection('个股快讯');
     fireEvent.click(await screen.findByRole('button', { name: '刷新快讯' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('快讯刷新失败：上游超时');
     expect(api.getHome).toHaveBeenCalledTimes(1);
@@ -96,11 +203,13 @@ describe('每日复盘日期与快讯', () => {
     payload.sections.stock_news = { status: 'ok', items: [], market_total: 100 };
     api.getHome.mockResolvedValueOnce(payload);
     const view = renderPage(<WorkbenchPage />, '/workbench');
+    await openSection('个股快讯');
     expect(await screen.findByRole('button', { name: '刷新快讯' })).toBeEnabled();
     view.unmount();
     payload.sections.stock_news = { status: 'no_watchlist', items: [] };
     api.getHome.mockResolvedValueOnce(payload);
     renderPage(<WorkbenchPage />, '/workbench');
+    await openSection('个股快讯');
     expect(await screen.findByRole('button', { name: '刷新快讯' })).toBeDisabled();
     expect(screen.getByText(/当前没有关注对象/)).toBeInTheDocument();
   });
@@ -113,6 +222,7 @@ describe('每日复盘日期与快讯', () => {
     }] };
     api.getHome.mockResolvedValue(payload);
     renderPage(<WorkbenchPage />, '/workbench');
+    await openSection('⑦ 长线变化');
     fireEvent.click(await screen.findByRole('button', { name: '确认跟踪' }));
     await waitFor(() => expect(api.reviewTrack).toHaveBeenCalledWith(track, 'continue', undefined, undefined));
     expect(screen.getByRole('link', { name: '600519' })).toHaveAttribute(
@@ -139,6 +249,7 @@ describe('热榜刷新反馈', () => {
     api.getHome.mockResolvedValue(hotHome());
     api.refreshHotBoard.mockResolvedValue(result);
     renderPage(<WorkbenchPage />, '/workbench?date=2026-12-01');
+    await openSection('今日热榜');
     fireEvent.click(await screen.findByRole('button', { name: '刷新热榜' }));
     expect(await screen.findByRole('alert')).toHaveTextContent(`热榜刷新失败：${message}`);
     expect(screen.getByText('保留的热榜')).toBeInTheDocument();
@@ -153,6 +264,7 @@ describe('热榜刷新反馈', () => {
     api.getHome.mockResolvedValueOnce(hotHome()).mockResolvedValueOnce(refreshed);
     api.refreshHotBoard.mockRejectedValueOnce(new Error('连接超时')).mockResolvedValueOnce({ ok: true });
     renderPage(<WorkbenchPage />, '/workbench');
+    await openSection('今日热榜');
     fireEvent.click(await screen.findByRole('button', { name: '刷新热榜' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('热榜刷新失败：连接超时');
     expect(api.getHome).toHaveBeenCalledTimes(1);
@@ -168,6 +280,7 @@ describe('热榜刷新反馈', () => {
     api.getHome.mockResolvedValue(hotHome());
     api.refreshHotBoard.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
     renderPage(<WorkbenchPage />, '/workbench');
+    await openSection('今日热榜');
     fireEvent.click(await screen.findByRole('button', { name: '刷新热榜' }));
     const button = await screen.findByRole('button', { name: /刷新中/ });
     expect(button).toBeDisabled();
@@ -189,6 +302,7 @@ describe('⑦披露状态不把缺数当没有公告', () => {
     }] };
     api.getHome.mockResolvedValue(payload);
     renderPage(<WorkbenchPage />, '/workbench');
+    await openSection('⑦ 长线变化');
     expect(await screen.findByText('数据待更新')).toBeInTheDocument();
     expect(screen.getByText(/业绩报告期 2026-09-30；机构报告期缺失，待更新/)).toBeInTheDocument();
     expect(screen.queryByText(/无新披露/)).not.toBeInTheDocument();
@@ -203,6 +317,7 @@ describe('⑦披露状态不把缺数当没有公告', () => {
     }] };
     api.getHome.mockResolvedValue(payload);
     renderPage(<WorkbenchPage />, '/workbench');
+    await openSection('⑦ 长线变化');
     expect(await screen.findByText('最近核验 2026-11-29 · 本地披露记录未变化')).toBeInTheDocument();
     expect(screen.queryByText(/无新披露/)).not.toBeInTheDocument();
   });
@@ -322,6 +437,8 @@ describe('热榜与涨停共用公司线索', () => {
     payload.sections.hot_board = { status: 'ok', as_of: '2026-11-30', rows: [{ ...row, rank: 1 }], up_rows: [{ ...row, rank_jump: 100 }], hot_concepts: [] };
     api.getHome.mockResolvedValue(payload);
     renderPage(<WorkbenchPage />, '/workbench?date=2026-11-30');
+    await openSection('④ 涨停');
+    await openSection('今日热榜');
     expect(await screen.findAllByText(/线路板与覆铜板/)).toHaveLength(2); // ④ 涨停 + 人气榜；飙升榜只留排名/涨幅/跃迁
     expect(screen.getAllByRole('link', { name: '样本电子：尚未向某客户供货' })).toHaveLength(2);
     expect(screen.getAllByText(/营收同比 18.1% \/ 净利同比 26.2%/)).toHaveLength(2);

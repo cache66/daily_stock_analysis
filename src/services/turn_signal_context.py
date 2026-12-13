@@ -40,8 +40,8 @@ def load_review_summary(as_of: str) -> Optional[Dict[str, Any]]:
     return summary if isinstance(summary, dict) else None
 
 
-def load_prev_summary(as_of: str) -> Optional[Dict[str, Any]]:
-    """上一交易日（按本地日线日期轴）的复盘 summary。"""
+def prev_trade_date(as_of: str) -> Optional[str]:
+    """``as_of`` 之前最近一个本地日线交易日（用于环比取数）。"""
     con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
     try:
         rows = con.execute(
@@ -49,9 +49,13 @@ def load_prev_summary(as_of: str) -> Optional[Dict[str, Any]]:
         ).fetchall()
     finally:
         con.close()
-    if not rows:
-        return None
-    return load_review_summary(str(rows[0][0])[:10])
+    return str(rows[0][0])[:10] if rows else None
+
+
+def load_prev_summary(as_of: str) -> Optional[Dict[str, Any]]:
+    """上一交易日（按本地日线日期轴）的复盘 summary。"""
+    prev = prev_trade_date(as_of)
+    return load_review_summary(prev) if prev else None
 
 
 def above_ma20_ratio(as_of: str) -> Optional[float]:

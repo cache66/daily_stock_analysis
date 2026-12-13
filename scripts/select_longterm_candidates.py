@@ -56,8 +56,9 @@ from scripts.watch_earnings_divergence import (  # noqa: E402
 HYPOTHESIS_KEY = "earnings_improve"
 REVIEW_DAYS = 90
 ST_MARKERS = ("ST", "退")
-# 北交所（8xxxxx / 920xxx）与老三板（4xxxxx）：流动性差，不进长线候选（与 ⑧ 强势票同口径）
-BSE_PREFIXES = ("4", "8", "920")
+# 北交所（8xxxxx / 920xxx）、老三板（4xxxxx）与 B 股（沪 900xxx / 深 200xxx）：
+# 流动性差或行情/户数接口不支持，不进长线候选（与 ⑧ 强势票同口径）
+EXCLUDED_BOARD_PREFIXES = ("4", "8", "920", "900", "200")
 
 
 def _is_st(name: str) -> bool:
@@ -65,8 +66,8 @@ def _is_st(name: str) -> bool:
     return any(marker in text for marker in ST_MARKERS)
 
 
-def _is_bse(code: str) -> bool:
-    return str(code or "").startswith(BSE_PREFIXES)
+def _is_excluded_board(code: str) -> bool:
+    return str(code or "").startswith(EXCLUDED_BOARD_PREFIXES)
 
 
 def screen(
@@ -113,7 +114,7 @@ def screen(
         }
 
     sel = sel[~sel["股票简称"].map(_is_st)]
-    sel = sel[~sel["股票代码"].map(_is_bse)]
+    sel = sel[~sel["股票代码"].map(_is_excluded_board)]
     codes = sel["股票代码"].tolist()
     prices = price_metrics(db_path, codes)
     if not prices.empty:

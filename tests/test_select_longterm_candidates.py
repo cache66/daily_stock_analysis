@@ -61,12 +61,15 @@ def fake_frames(monkeypatch: pytest.MonkeyPatch) -> Dict[str, pd.DataFrame]:
     return frames
 
 
-def test_is_st_and_bse_filters() -> None:
+def test_is_st_and_excluded_board_filters() -> None:
     assert sc._is_st("*ST康得") is True
     assert sc._is_st("生益科技") is False
-    assert sc._is_bse("920045") is True
-    assert sc._is_bse("830799") is True
-    assert sc._is_bse("600183") is False
+    assert sc._is_excluded_board("920045") is True
+    assert sc._is_excluded_board("830799") is True
+    # B 股不进长线候选（2026-12-07 建过 900937，户数接口不支持导致证据步骤失败）
+    assert sc._is_excluded_board("900937") is True
+    assert sc._is_excluded_board("200002") is True
+    assert sc._is_excluded_board("600183") is False
 
 
 def test_screen_keeps_only_three_quarter_improvement(fake_frames: Dict[str, pd.DataFrame]) -> None:

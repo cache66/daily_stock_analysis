@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-02.2",
+  "version": "2026-12-09.1",
   "_comment": "触发规则（主方案 §8.6.2）。超跌拆成两类 10 日级口径，不再用「40/60 日一路跌多少」：①crash_stall=短线急涨后急跌并止跌（先涨≥30%、峰后跌≥25%且≤10 日、最后一根小红/小跌不破谷底）；②slide_stall=长期跌太多后跌不动（40 日回撤≤-45%、20 日阴跌、且当日小K线止跌）。两类都要求流通市值小、换手活跃（机构股/大票反弹不动），市值缺失时整类跳过。",
   "output": {
     "_comment": "工作台 ⑩ 的输出控制（用户口径 2026-11-28：「走强没什么价值」「只看热榜这不到 100 只就够」）。skip 里的触发仍会统计到 counts，但不进清单；limit 控制单组最多展示多少只。ST/退市整理股在扫描阶段整组剔除，不受这里影响。",
@@ -110,6 +110,34 @@
       "min_volume_ratio": 0.8,
       "min_lhb_net_wan": 3000.0
     }
+  },
+  "sharp_drop": {
+    "_comment": "短期急跌榜（2026-12-10 简化版）：剔除 ST 和科创板；从当前下跌段最近局部高点算，当前至少跌 10%；5 个交易日内跌破 20% 即进榜（不再设 3/4/5 天 25%/30%/35% 阶梯）；按跌速（跌破 20% 当天的跌幅 ÷ 天数）从快到慢排序，同速时快速拉升优先；展示 1~5 日逐日跌幅。不等止跌、不判反弹。",
+    "lookback_days": 10,
+    "current_drop_pct_min": 10.0,
+    "crash_window_days": 5,
+    "min_drop_pct": 20.0,
+    "exclude_boards": ["star"],
+    "run_up_lookback_days": 15,
+    "fast_rise_pct_min": 30.0
+  },
+  "quick_pullback": {
+    "_comment": "急涨后短回踩再涨（纯观察，2026-12-13 用户口径）：底部→波段高涨幅 15%~80%、用时 ≤10 个交易日；随后回调 2~3 个交易日、幅度 -15%~-2%，低点不破底部 5%；回调低点后 1~3 个交易日内今天重新上涨 ≥2% 且站上 MA10；回踩均量不高于拉升末 5 日均量。只描述图形，不判断后续。",
+    "swing_window_days": 12,
+    "swing_age_min_days": 2,
+    "swing_age_max_days": 8,
+    "base_lookback_days": 10,
+    "rally_gain_pct_min": 15.0,
+    "rally_gain_pct_max": 80.0,
+    "rally_days_max": 10,
+    "pullback_days_min": 2,
+    "pullback_days_max": 3,
+    "pullback_pct_min": -15.0,
+    "pullback_pct_max": -2.0,
+    "resume_pct_min": 2.0,
+    "resume_delay_max_days": 3,
+    "volume_shrink_max": 1.0,
+    "hold_ma10": true
   },
   "crash_stall": {
     "_comment": "短线急涨→急跌→止跌：用户口径「短期大涨再急跌，接着小红盘/小跌表示止跌」；上涨必须是快速拉升：起涨段内至少 2 连板，或 5 日涨幅 ≥25%，慢涨 30% 不算（2026-12-02 天下秀反例）",

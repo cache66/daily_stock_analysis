@@ -10,6 +10,8 @@ interface CardProps {
   variant?: 'default' | 'bordered' | 'gradient';
   hoverable?: boolean;
   padding?: 'none' | 'sm' | 'md' | 'lg';
+  /** 锚点 id（如首屏摘要「看完整聚焦池 ↓」跳转） */
+  id?: string;
 }
 
 /**
@@ -24,6 +26,7 @@ export const Card: React.FC<CardProps> = ({
   variant = 'default',
   hoverable = false,
   padding = 'md',
+  id,
 }) => {
   const paddingStyles = {
     none: '',
@@ -42,7 +45,7 @@ export const Card: React.FC<CardProps> = ({
 
   if (variant === 'gradient') {
     return (
-      <div className={cn(variantStyles.gradient, className)} style={style}>
+      <div id={id} className={cn(variantStyles.gradient, className)} style={style}>
         <div className={cn('gradient-border-card-inner', paddingStyles[padding])}>
           {(title || subtitle) && (
             <div className="mb-3">
@@ -58,6 +61,7 @@ export const Card: React.FC<CardProps> = ({
 
   return (
     <div
+      id={id}
       style={style}
       className={cn('rounded-2xl', variantStyles[variant], hoverStyles, paddingStyles[padding], className)}
     >

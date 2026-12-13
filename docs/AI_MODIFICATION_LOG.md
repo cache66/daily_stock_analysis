@@ -2,6 +2,91 @@
 
 本文件保留已有工作台变更记录；个人策略的详细变更记在 `个人策略文档/个人策略修改记录.md`，不再复述旧规划的阅读顺序与施工状态。
 
+## 2026-12-13 每日复盘短名单与按需展开
+
+- `review_shortlist_service` 在首页统一剔除北交所后合并三份同日观察名单；`sections.review_shortlist` 只使用本地依据、风险及经过校验的编号。夜间最终 `home` 可生成 AI 结果；页面重算只复用同日、相同输入的快照，否则按聚焦池原顺序预览。原始候选和事后验证不回写。
+- 工作台长名单与账本默认收起，支持从摘要跳转聚焦池及从个股页返回。2026-12-11 快照在 1440px 桌面默认可见个股去重后从 99 只降至 3 只（规则预览）；390px 手机展开主要表格未导致页面横向溢出。
+- 验证：后端相关离线测试 205 项、Web 相关测试 38 项通过，Web lint 和构建通过。真实模型未调用，离线覆盖合法弃选、异常降级、输入变化失效、刷新复用；全仓 flake8 曾发现既有 `scripts/track_from_board.py:45` 缺少 `Optional` 导入（本次一并补齐），补齐后 flake8 0 错误。
+
+## 2026-12-11 每日触发扫描按行情区间阅读
+
+- 工作台⑩从新扫描快照读取 `move`，不在页面猜日期、算交易日或重排旧快照；下跌组先按跌速再按原有形态证据裁剪名单。修正 `flow_dip` 峰谷耗时；入围窗口和次日复核不变。
+- 单日扫描 `--write --out-dir` 现在与回补一样尊重指定输出目录，便于隔离验收。测试覆盖窗口、排序、快照保存及页面折叠。
+- 验收：12 月 10 日 5,215 只行情复跑，核对日期边界与组内顺序；相关后端 87 项通过，前端构建通过。全量 Web 测试有 4 项失败，在未修改的 HEAD 也能复现。
+
+## 2026-12-13 ⑩ 新增「急涨短回踩再涨」观察组
+
+- 需求：用户要在今日触发扫描里单独看「突然开始上涨 → 只回调 2~3 天、幅度不大 → 立即又开始上涨」的票，典型如浙大网新；热榜的底部回踩筛选保留。
+- 实现：`scripts/scan_triggers.py` 新增 `detect_quick_pullback()` 和 `quick_pullback` 触发；`config/triggers.json` 增加参数块（波段高点取近 12 日、距今天数 2~8；启动低点在前 10 日；拉升 15%~80%、≤10 日；回调 2~3 日、-15%~-2%；回踩低点不破启动低点 5%；今日 +≥2% 且收盘 ≥MA10；回踩均量不高于拉升末 5 日均量）。`evaluate()` 在 `sharp_drop` 后追加该触发，排序按「前面涨势优先、再看今日反弹」，理由写启动/波段/回调/再涨与缩量。
+- 前端：`WorkbenchTriggerItem` 增加 `base_low/base_date/swing_high/swing_date/swing_age_days/rally_days/rally_gain_pct/pullback_low/pullback_date/pullback_days/pullback_pct/resume_delay_days/resume_pct/volume_shrink`；`WorkbenchPage.tsx` 增加「急涨短回踩再涨」组与⑩标题。
+- 验证：`pytest tests/test_scan_triggers.py -q` 67 passed；12-11 全市场扫描命中 60 只，浙大网新第 4（`近 8 日 5.27（11-23） → 7.46（+41.56%，12-03）；回调 3 日 -14.34%（6.39，12-08）；今 +10.01% 再涨；回踩缩量 0.95x；MA10 6.94`）；首页缓存重建后 API 与页面均显示 60 只、前 5 只与 600797 一致；Web lint 0 error（2 条既有 warning）、build 通过。
+- 限制：只用本地日线，不识别题材、不预测第二波；60 只说明这是宽观察池，页面默认只展示前 5 只；科创板未在该组排除，若要只看主板需另行配置。
+
+## 2026-12-13 热榜「底部回踩再涨」图形筛选
+
+- 需求：用户要在今日热榜里筛出「类似浙大网新：底部涨起来 → 回调幅度不大 → 继续涨，同时有概念支撑」的票。
+- 实现：`hot_board_service` 新增 `_load_recent_bars()` / `_base_pullback_pattern()` / `annotate_hot_patterns()`；`build_hot_board()` 给每行写 `pattern`（底部低点、波段高点、底部涨幅、回踩低点/幅度/天数、MA20、概念数、分数）。条件：底部→波段高涨幅 20%~80%；回踩 3%~15%、2~8 个交易日；回踩低点不低于底部 5%；今日收盘站上 MA20 且重新走强；至少 2 个东财概念标签。
+- 前端：`WorkbenchHotBoardRow` 增加 `pattern`；热榜卡顶部加「全部 / 底部回踩再涨 N」筛选，命中行加标签，悬停显示完整底部→高点→回踩→再涨路径。
+- 验证：`pytest tests/test_hot_board_patterns.py` 4 passed；热榜相关测试共 61 passed；12-13 快照命中 5 只：浙大网新（底部 5.27 → 高 7.46 +41.6% → 回踩 6.39 -14.3%/3 日 → 今 8.13）、九安医疗、杭钢股份、航锦科技、每日互动；页面已点击筛选验证。
+- 限制：只做图形事实，不判断后续；概念数来自东财标签，概念多不等于受益。
+
+## 2026-12-13 热榜题材标签补东财 F10
+
+- 现象：用户指出热榜 AI 分析「感觉不是东财的」——浙大网新当日明明有华为、DeepSeek，AI 只写算力/东数西算。排查发现 `stock_hot_keyword_em` 只取前 2 个热度关键词，且该接口本身不含 DeepSeek；东财 F10 `CoreConception` 的 `ssbk` 里同时有「华为鲲鹏」「DeepSeek概念」。
+- 修复：`hot_board_service` 新增 `load_em_concept_boards()`（F10 单次请求，过滤行业/地域/昨日涨停/融资融券/龙虎榜等状态词，只留题材词）；`collect_evidence()` 合并公司新闻标题与 F10 标签，排序为「新闻命中题材 > 华为 > 热度关键词 > 其余 F10」；`build_ai_prompt()` 的概念标签同样合并 F10；`REASON_PROMPT`/`AI_PROMPT` 要求优先写 DeepSeek/华为/算力这类区分度高的题材。
+- 验证：`pytest tests/test_hot_board_reasons.py tests/test_hot_board_focus.py tests/test_workbench_hot_board_refresh.py tests/test_hot_board_fetch_retry.py -q` 57 passed；12-13 真实快照：浙大网新逐只 why=`涨停2连板，龙虎榜净买2.05亿；DeepSeek、华为鲲鹏、算力租赁`，总述=`浙大网新（人气榜第1，华为鲲鹏/算力租赁/DeepSeek/信创…）`；页面已刷新确认。
+- 限制：F10 是增强项，单次请求失败只少几个标签，不影响榜单；热度关键词仍保留热度值，F10 标签不带热度。
+
+## 2026-12-11 今日重要事件：个股快讯题材热点
+
+- 需求：用户指出只看官方/供需重大事件会漏掉「DeepSeek 上市/估值」这类未证实但可被资金炒作的题材，需要把同题材多票报道聚合成线索，同时明确不是受益确认。
+- 实现：`src/services/market_event_service.py` 新增 `COMPANY_NEWS_DIR` 读取 `data/cache/company_news/` 当日个股快讯；`_theme_identity()` 把「DeepSeek 概念早盘拉升」与「DeepSeek 冲刺万亿估值」归为同一题材；`_hot_theme_groups()` 只保留同题材 ≥2 只或强热度词的分组，过滤板块涨跌幅/资金流向/龙虎榜/复盘稿；`_build_hot_themes()` 生成 `hot_themes`，方向写「短线题材偏利好（待核）」并明确「可能被短线资金借题发挥」。
+- 前端：`apps/dsa-web/src/api/workbench.ts` 增加 `hot_themes`/`hot_theme_note`；`ImportantEvents.tsx` 在重大事件下单列「题材热点（消息驱动，待核）」，可展开方向、盘面、题材线索与来源。
+- 验证：`pytest tests/test_market_event_service.py -q` 21 passed（新增题材聚合/例行稿过滤用例）；`pytest tests/test_workbench_contracts.py tests/test_workbench_regressions.py tests/test_workbench_trigger_scan.py -q` 64 passed；真实 12-11 数据产出 2 条：DeepSeek（5 只个股快讯）与量子科技；页面已确认显示，Web lint 0 error、build 通过。
+- 限制：只覆盖本机已采集的 `company_news`，不是全市场；题材映射是热度线索，不证明上市/估值/合作等事实，也不构成个股受益或买卖建议。
+
+## 2026-12-09 个股快讯否认语义修正
+
+- 现象：`000555 神州信息` 的「抗量子密码等领域无在手订单及技术储备」被个股快讯标成「利好」，实际是异动公告里的辟谣/清零，属利空。
+- 根因：`_news_polarity` 先匹配利好词「订单」，没有处理「无/没有/不涉及/澄清」等否定语义；另一条拆分标题「没有……在手订单」也没有命中连续短语。
+- 修复：`api/v1/endpoints/workbench.py` 新增 `_DENIAL_WORDS` + `_DENIAL_RE`（否定词 + 0~30 字 + 利好宾语），否认语义优先判利空；补 `tests/test_workbench_stock_news.py` 用例（含拆分写法）。
+- 验证：`pytest tests/test_workbench_stock_news.py tests/test_stock_news_filter.py -q` 10 passed；重启 `main.py --webui-only` 后重算首页，页面两条神州信息均显示「利空」。
+
+## 2026-12-09 市场风险扫描与短期急跌口径
+
+- 需求：查 A 股大股东质押情况、估算「再跌多少触及平仓线」；整理近期政策密度与政策关心股票；把查找过程留档；短期超跌只按「近 N 日最高收盘 → 今」算跌幅和交易日数。
+- 数据源：AkShare `stock_gpzy_pledge_ratio_em`（周频全市场比例）、`stock_gpzy_individual_pledge_ratio_detail_em`（逐笔明细，含预估平仓线）；本机 `news_flash` 缓存（每条带 LLM 的 category/strength/sectors/stocks）。
+- 新增：`scripts/pledge_risk_scan.py`（全市场质押市值分布 + 高质押股明细，输出 `data/pledge/`）；`scripts/policy_density_scan.py`（政策事件去重、密度、部委/关键词、方向/个股，输出 `data/policy/`）；`docs/market-risk-scan.md` 记录口径、脚本、快照与限制，并登记到 `docs/INDEX.md`。
+- 短期急跌（2026-12-10 简化口径）：剔除 ST；从当前下跌段最近局部高点算，当前至少跌 10%；5 个交易日内跌破 20% 即入榜，去掉 3/4/5 天 25%/30%/35% 阶梯；按跌速（跌破 20% 当天的跌幅 ÷ 天数）排序，快速拉升只作同速时的次序；展示第几天跌破 20%、跌速和 1~5 日逐日跌幅；上市 5~24 根 K 线的新股只跑该榜；`WorkbenchPage.tsx` 文案同步；`tests/test_scan_triggers.py` 覆盖 2 天 20%、3 天 25%、慢跌排除、短历史、峰值口径与跌速排序。
+- 短期急跌板块过滤（2026-12-10）：用户口径「先不展示科创板」；`config/triggers.json` 新增 `sharp_drop.exclude_boards=["star"]`，`detect_sharp_drop()` 按 board 直接返回 None，普通与短历史两条调用链都传 board；补 `test_sharp_drop_excludes_star_board`，12-09/12-10 快照重跑后 0 只 688/689，12-10 由 63 条降到 53 条。
+- 口径限制：东财「预估平仓线」恒为质押日收盘价 × 0.56（非合同真实值），老质押未复权会失真；政策密度只覆盖本机约 13 天缓存，不能回答历史年度密度；LLM 关联个股只是线索。
+- 验证：`py_compile` 通过；`pytest tests/test_scan_triggers.py -q` 59 passed；`npm run lint` 0 error（2 个既有 warning）、`npm run build` 通过；两个扫描脚本均实际跑通（质押 20261204、政策 20261127~20261209）。
+- 回滚：删除两个新脚本与 `docs/market-risk-scan.md`，撤销 `scan_triggers.py` / `WorkbenchPage.tsx` / `tests/test_scan_triggers.py` / `docs/CHANGELOG.md` / `docs/INDEX.md` 的对应改动即可，无数据迁移。
+
+## 2026-12-09 夜间后处理失败排查与修复（admission / longterm_evidence / home 回执）
+
+- 现象：首页首屏告警「步骤 admission 失败（failed，exit 1）；步骤 longterm_evidence 失败（failed，exit 1）；缺少步骤回执：home」。
+- 根因：
+  1. admission：`scripts/track_from_board.py` 固定请求 `信号日+30天`；exchange-calendars 4.13.x 的 XSHG 数据止于 2026-12-31（实测 4.13.4 相同），12-02 起 `DateOutOfBounds`，连续 6 个交易日没有自动建案。
+  2. longterm_evidence：12-07 候选扫描建入 B 股 900937（`auto_screen/earnings_improve`）；东财户数明细对 B 股返回空响应，akshare 内部 `TypeError: 'NoneType' object is not subscriptable`，`--refresh-sources` 单票失败按设计返回 1。
+  3. home 回执：`EXPECTED_STEPS` 含 home，但 home 回执在首页载荷生成并缓存之后才写，载荷里的 `missing_steps` 必然含 home；30 分钟后的后台重算自动消失，属自引用误报。
+- 修复：`src/core/trading_calendar.py` 新增 `calendar_bounds()`；`track_from_board._review_at()` 截断窗口 + 末段回退 + 越界提示升级；`fetch_sub_new_holders.fetch_gdhs_detail_codes` 跳过 900/200 B 股；`select_longterm_candidates` 排除 B 股（`_is_excluded_board`）；`EXPECTED_STEPS` 移除 home。
+- 验证：相关 pytest 49 + 57 passed；手动重跑 2026-12-09 admission（exit 0；当日额度已被 LHB 账本 track 占用，新建 0）与 longterm_evidence（exit 0，日志 `[SKIP] gdhs detail 900937: B 股无东财户数明细`）；重建首页缓存后 `failed=[] missing=[]`，页面首屏告警消失。
+- 遗留观察：`count_signal_tracks_for_date` 把同日 LHB 账本 track 也计入 30 条建案额度——正常夜间顺序（admission 先于 lhb_daily_review）不受影响，但事后手工重跑 admission 会因额度为 0 不建案；是否按来源拆分额度待定。
+
+## 2026-12-07 复盘评审修复（账本日期边界 / 聚焦池 MA20 / 首屏摘要）
+
+- 需求（用户评审结论）：先修会误导判断的地方，再改首屏布局；不调选股权重、不改市场转折阈值、不换主题。
+- 根因与修复：
+  1. **账本读到未来**（`workbench.py:_review_ledger`）：找不到当日文件时取目录最新一份 → 11-19 页面显示 12-04 数字。改为只取 `<= 复盘日` 的最新快照并标 `stale`，页面显示实际截止日；无快照返回 pending。
+  2. **MA20 缺值仍加分**（`focus_pool_service.py`）：`dist is None` 时仍计结构分并写「站稳 MA20」。改为只有「超额 > 0 且 dist >= 0」才计分；缺失时如实显示超额并标「结构未确认」；行内新增 `in_structure` / `structure_missing_ma20`。
+  3. **回溯摘要像策略建议**（`WorkbenchPage.tsx:LedgerSpread`）：只吃 replay，且写「优先跟好的一档」。改为「补录回溯」口径：标 `matured/n` 到期数、与前向档位对照判断，不再下策略结论。
+  4. **跨日徽标**：热榜卡「⑥ 聚焦 / ⑧ 强势 / ⑧ 领涨」只比 code。现在比对 `as_of`，不同日显示「MM-DD 曾入池/曾强势/曾领涨」，页头写「复盘 X｜热榜 Y｜横截面 Z」。
+  5. **首屏**：新增「先看这里：今天变了什么」卡（日期条、`market.deltas` 环比、失败步骤/未就绪模块、聚焦池前 3 只预览＋缺失证据、锚点跳完整池）；涨跌色统一 `changeTone`（红涨绿跌）；聚焦池手机端卡片列表。
+- 后端新增 `market.deltas`：跌停/涨停/炸板/封板率/站上 MA20 与上一交易日对比，MA20 两侧都用 `turn_signal_context`（新增 `prev_trade_date`），只展示、不参与判定。
+- 验证：新增 `tests/test_workbench_review_ledger.py`（3 条）+ 聚焦池 2 条边界用例，相关 27 passed；工作台既有测试 21 passed；`py_compile` 通过；真实数据：11-19 账本 pending、12-04 环比「跌停 15→57、站上 MA20 50.1%→25.0%、涨停 87→37」；Web lint 0 error / build 通过。
+- 回滚：撤上述文件改动即可，无数据迁移；不改账本产物与评分权重。
+
 ## 2026-12-04 工作台短线视图收敛（热榜 / 涨停 / 龙虎榜 / 折叠）
 
 - 需求（用户评审结论）：A 股短线为主，短线原料不再折叠；长线可以收起。龙虎榜现在只是辅助证据，不该铺金额和席位；「每日决策卡 + 次日回显」当前难做，本轮不做。
@@ -21,6 +106,13 @@
   3. 新增 `hooks/useWorkbenchBack.ts`：页内「返回每日复盘 / 返回工作台」在有历史记录时走 `navigate(-1)`（变成 POP），直接打开子页面或带 Ctrl/⌘/Shift 时保留原 href；已接到 ⑤ 炸板跟踪、研究跟踪、短线方法、个股页四个入口。
   4. 新增 2 项测试（POP 恢复、卸载保存），并把「热榜与涨停共用公司线索」的计数从 3 改为 2（飙升榜不再渲染公司线索）；`WorkbenchInteractions` 22 项、lint、build 通过；浏览器实测 ⑤ 返回 4989.5→4989.5、研究页 7531.5→7531.5、个股页 6385→6385。
 - 回滚：撤 `workbenchDisplay.ts`、`workbenchDisplay.test.ts` 与 `WorkbenchPage.tsx` 本轮展示改动即可，无数据迁移。
+
+## 2026-12-07 股票分组扫描脚本
+
+- 需求：把讨论过的中谷物流/东阿阿胶/伊利股份/银行等标的固定分组，并把「有业绩、低波、跌幅小、连续阳线、股息率」的查找过程固化成脚本。
+- 实现：`config/stock_watch_groups.json` 维护分组与 6 位代码；`scripts/scan_stock_groups.py` 复用本地 `stock_analysis.db`、`watch_earnings_divergence.load_earnings` 的 Q3 缓存、`stock_fhps_em` 分红缓存，计算收益/回撤/波动/振幅/成交额/连阳/股息率，输出 Markdown/JSON；`--screen steady|dividend|upstreak` 支持全市场复用同一套门槛。
+- 稳健性：默认剔除金融股；`local_data_suspect`（周末行/近似直线）不参与筛选；分红缓存独立；不接入页面、不改现有工作台逻辑。
+- 验证：`tests/test_scan_stock_groups.py` 3 项通过；分组输出 55 行、`steady` 23 行、`dividend` 25 行、`upstreak` 8 行；`docs/stock-group-scan.md` 已补使用口径。
 
 ## 2026-12-03 每日复盘「今日重要事件」（P0）
 

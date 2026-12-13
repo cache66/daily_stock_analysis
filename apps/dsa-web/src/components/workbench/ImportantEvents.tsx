@@ -41,13 +41,14 @@ function marketText(event: WorkbenchMarketEvent): string {
 
 export function ImportantEvents({ events, asOf }: { events?: WorkbenchMarketEvents; asOf: string }) {
   const items = events?.items ?? [];
+  const hotThemes = events?.hot_themes ?? [];
   return (
     <section aria-label="今日重要事件">
       <Card>
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h3 className="text-lg font-semibold text-foreground">今日重要事件</h3>
           <span className="text-xs text-muted-foreground">
-            {events?.as_of ?? asOf} · 只列重大事件 · 点标题展开
+            {events?.as_of ?? asOf} · 重大事件 + 题材热点（传闻只作线索） · 点标题展开
           </span>
         </div>
         {events?.reason ? <p className="mt-2 text-sm text-amber-700 dark:text-amber-400">数据覆盖受限：{events.reason}</p> : null}
@@ -156,8 +157,68 @@ export function ImportantEvents({ events, asOf }: { events?: WorkbenchMarketEven
             ))}
           </div>
         )}
+        {hotThemes.length ? (
+          <div className="mt-4 border-t border-border pt-3">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <h4 className="text-sm font-semibold text-foreground">题材热点（消息驱动，待核）</h4>
+              <span className="text-[11px] text-muted-foreground">同题材覆盖个股越多越靠前 · 只作炒作线索</span>
+            </div>
+            {events?.hot_theme_note ? (
+              <p className="mt-1 text-xs text-muted-foreground">{events.hot_theme_note}</p>
+            ) : null}
+            <div className="mt-2 space-y-2">
+              {hotThemes.map((event) => (
+                <details key={event.id} className="rounded border border-border/60 p-2">
+                  <summary className="cursor-pointer break-words">
+                    <span className="text-sm font-medium leading-relaxed text-foreground">{event.title}</span>
+                    <span className="ml-2 inline-flex flex-wrap items-baseline gap-x-2 text-[11px] leading-relaxed text-muted-foreground">
+                      <span>{event.category}</span>
+                      {event.fact_status_label ? <span>{event.fact_status_label}</span> : null}
+                      <span>{event.first_published_at}</span>
+                      {timingText(event) ? <span>{timingText(event)}</span> : null}
+                    </span>
+                  </summary>
+                  <div className="mt-2 space-y-1.5 text-sm leading-relaxed">
+                    {event.direction ? (
+                      <p>
+                        <span className="font-medium text-foreground">方向：</span>
+                        <span className="text-foreground">{event.direction.summary}</span>
+                      </p>
+                    ) : null}
+                    <p className="text-muted-foreground">{event.impact}</p>
+                    {event.fact ? (
+                      <p className="text-xs text-muted-foreground">报道：{event.fact}</p>
+                    ) : null}
+                    {event.stock_clues.length ? (
+                      <p className="text-xs text-muted-foreground">
+                        题材线索：{event.stock_clues.map((stock) => `${stock.name}（${stock.code}）`).join('、')}
+                      </p>
+                    ) : null}
+                    <p className="text-xs text-muted-foreground">盘面：{marketText(event)}</p>
+                    <p className="text-xs text-muted-foreground">{event.observation}</p>
+                    <details className="text-xs">
+                      <summary className="cursor-pointer text-foreground underline-offset-4 hover:underline">
+                        来源（{event.sources.length} 条）
+                      </summary>
+                      <ul className="mt-1 space-y-1 text-muted-foreground">
+                        {event.sources.map((source, index) => (
+                          <li key={`${source.published_at}-${index}`}>
+                            <span className="mr-2">{source.published_at} · {source.source_label}</span>
+                            {safeUrl(source.url) ? (
+                              <a className="text-foreground underline underline-offset-4" href={safeUrl(source.url)} target="_blank" rel="noopener noreferrer">{source.title}</a>
+                            ) : <span>{source.title}</span>}
+                          </li>
+                        ))}
+                      </ul>
+                    </details>
+                  </div>
+                </details>
+              ))}
+            </div>
+          </div>
+        ) : null}
         <p className="mt-4 text-xs leading-relaxed text-muted-foreground">
-          方向是事件影响分析，盘面同时出现不代表因果，不构成买卖建议。
+          方向是事件影响分析，盘面同时出现不代表因果，不构成买卖建议；题材热点是消息/传闻聚合，只作线索。
         </p>
       </Card>
     </section>

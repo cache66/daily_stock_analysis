@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from datetime import date, datetime, timedelta
@@ -52,7 +53,8 @@ EXPECTED_STEPS = (
     "confirm_breakout",
     "stats",
     "board",
-    "home",
+    # 不列 home：home 的回执在它生成首页载荷之后才写（自引用），
+    # 会在夜间缓存里误报「缺少步骤回执：home」；home 失败仍会经 failed 上报。
 )
 HOME_CACHE_DIR = PROJECT_ROOT / "data" / "cache" / "workbench"
 HOME_MEMO_TTL = 300  # 进程内缓存秒数：同一 as_of 的首页在 5 分钟内不重算
@@ -79,7 +81,9 @@ HOME_REBUILD_MIN_INTERVAL = 60  # 同一 key 60s 内只排一次后台重建，�
 # 20：重要事件补事实状态、盘前/交易/盘后时段、精确行业行情与首次留档
 # 21：集团/上市关系分开、午休时段、严格行业匹配、坏数据隔离
 # 22：重要事件只留重大门槛、补方向字段、当天归档兜底
-HOME_CACHE_SCHEMA = 22
+# 23：重要事件补题材热点（个股快讯同题材聚合）
+# 24：复盘短名单（仅夜间终版生成，页面重算只读同日同输入快照）
+HOME_CACHE_SCHEMA = 24
 _HOME_MEMO: Dict[str, Any] = {}
 _HOME_REBUILD_LOCK = threading.Lock()
 _HOME_REBUILD_AT: Dict[str, float] = {}
@@ -1031,7 +1035,9 @@ def _is_latest_view(date_str: Optional[str]) -> bool:
     return _latest_trade_date(date_str) >= _latest_trade_date()
 
 
-def _build_home_payload(date_str: Optional[str] = None, *, refresh_companies: bool = False) -> Dict[str, Any]:
+def _build_home_payload(
+    date_str: Optional[str] = None, *, refresh_companies: bool = False, ai_shortlist: bool = False,
+) -> Dict[str, Any]:
     review_date, fallback_note = _home_review_date(date_str)
     as_of = _complete_trade_date(review_date)
     hot_anchor = _hot_board_anchor(date_str)
@@ -1134,7 +1140,12 @@ def _build_home_payload(date_str: Optional[str] = None, *, refresh_companies: bo
     # 统一口径：复盘页不显示北交所（涨停/炸板的家数已由 market_review_service 在建池时
     # 剔除，这里负责热榜/聚焦池/强势票/策略精选等由各自产物文件来的行）。
     payload["sections"] = _drop_bse_stocks(payload["sections"])
+    from src.services.review_shortlist_service import build_review_shortlist
     from src.services.stock_discovery_service import attach_company_clues, refresh_company_sources
+
+    payload["sections"]["review_shortlist"] = build_review_shortlist(
+        review_date, payload["sections"], HOME_CACHE_DIR, generate=ai_shortlist,
+    )
 
     # 首页新增批量补资料仅夜间 CLI 显式开启；API 后台组合仍只读本地缓存。
     if refresh_companies:
@@ -1285,6 +1296,21 @@ _BEARISH_WORDS = (
     "立案", "处罚", "警示函", "预亏", "亏损", "停产", "减持", "违规", "诉讼", "冻结",
     "终止", "下修", "商誉减值", "退市", "被调查", "失效", "解除一致行动",
 )
+# 否认/清零语义：标题里的「订单」「技术」等利好词可能是「无在手订单」「不涉及」
+# 「未开展」的宾语，必须先判利空，不能把辟谣读成利好。
+_DENIAL_WORDS = (
+    "澄清", "不实", "否认", "辟谣",
+    "无在手订单", "无订单", "暂无订单", "未中标",
+    "无技术储备", "无相关技术", "不涉及", "未涉及", "未开展", "未参与",
+    "无相关业务", "无实质", "无相关", "暂无相关", "没有相关",
+)
+# 标题里的否认常被拆开写：「没有“抗量子密码”等领域的在手订单」。
+# 用正则覆盖「否定词 + 0~30 字 + 利好宾语」，避免只匹配连续短语漏掉。
+_DENIAL_RE = re.compile(
+    r"(澄清|不实|否认|辟谣|不涉及|未涉及|未开展|未参与)"
+    r"|(没有|并无|无|暂无|尚无|未|并未)[^。；，]{0,30}"
+    r"(在手订单|订单|技术储备|相关技术|相关业务|营业收入|利润|相关收入|相关产品|业务)"
+)
 
 # 个股事件词：命中说明这条消息「挂在公司身上」，有交易价值（业绩/订单/股东/监管）
 _STOCK_EVENT_WORDS = (
@@ -1336,6 +1362,9 @@ def _watch_codes(todos: Any, observe: Any, scan: Any, limit: int = 400) -> List[
 
 def _news_polarity(title: str) -> str:
     """利好 / 利空 / 中性（只看标题，给个股快讯分类，不做买卖结论）。"""
+    denial = next((word for word in _DENIAL_WORDS if word in title), None)
+    if denial or _DENIAL_RE.search(title):
+        return "利空"
     bull = next((word for word in _BULLISH_WORDS if word in title), None)
     bear = next((word for word in _BEARISH_WORDS if word in title), None)
     if bull and not bear:
@@ -1583,19 +1612,35 @@ def _lhb(review_date: str) -> Dict[str, Any]:
 
 
 def _review_ledger(review_date: str, limit: int = 12) -> Dict[str, Any]:
-    """复盘验证账本（观察档命中率 + 情绪分层），读 ``build_review_ledger.py`` 产物。"""
+    """复盘验证账本（观察档命中率 + 情绪分层），读 ``build_review_ledger.py`` 产物。
+
+    只读快照：没有当日文件时退到「不晚于复盘日」的最近一份并标 ``stale``，
+    历史页面绝不能读到之后才生成的账本（否则会把后来的结果当成当天依据）。
+    """
     ledger_dir = PROJECT_ROOT / "data" / "strategy_review" / "ledger"
     stamp = review_date.replace("-", "")
     path = ledger_dir / f"review_ledger_{stamp}.json"
+    stale = False
     if not path.is_file():
-        candidates = sorted(ledger_dir.glob("review_ledger_*.json"))
+        # 只回退到「不晚于复盘日」的最近账本（与 _trigger_scan 同一规则）
+        candidates = sorted(
+            item
+            for item in ledger_dir.glob("review_ledger_*.json")
+            if item.stem.replace("review_ledger_", "") <= stamp
+        )
         if not candidates:
             return {
                 "status": "pending",
-                "reason": "还没有账本（运行 scripts/build_review_ledger.py）",
+                "as_of": None,
+                "stale": False,
+                "reason": (
+                    f"截至 {review_date} 还没有账本（不会读取之后的账本；"
+                    "运行 scripts/build_review_ledger.py）"
+                ),
                 "rows": [],
             }
         path = candidates[-1]
+        stale = True
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -1641,6 +1686,7 @@ def _review_ledger(review_date: str, limit: int = 12) -> Dict[str, Any]:
     return {
         "status": "ok",
         "as_of": payload.get("as_of"),
+        "stale": stale,
         "window": payload.get("window"),
         "coverage": payload.get("coverage") or {},
         "forward": [_compact(row) for row in short_rows[:limit]],
@@ -1655,6 +1701,35 @@ def _review_ledger(review_date: str, limit: int = 12) -> Dict[str, Any]:
     }
 
 
+def _market_deltas(
+    as_of: str,
+    summary: Optional[Dict[str, Any]],
+    prev_summary: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """对比上一交易日的关键市场宽度（只做展示，不参与任何判定阈值）。
+
+    MA20 占比两侧都用 ``turn_signal_context`` 同一算法（本地日线直算），
+    避免拿 ``base.metrics`` 的当日值和另一口径的昨日值相减。
+    """
+    if not summary or not prev_summary:
+        return None
+    from src.services.turn_signal_context import above_ma20_ratio, prev_trade_date
+
+    prev_date = prev_trade_date(as_of)
+    items: Dict[str, Dict[str, Any]] = {}
+    for key in ("limit_down", "limit_up", "broken", "seal_rate"):
+        now, prev = summary.get(key), prev_summary.get(key)
+        if now is not None and prev is not None:
+            items[key] = {"now": now, "prev": prev}
+    now_ratio = above_ma20_ratio(as_of)
+    prev_ratio = above_ma20_ratio(prev_date) if prev_date else None
+    if now_ratio is not None and prev_ratio is not None:
+        items["above_ma20_ratio"] = {"now": round(now_ratio, 4), "prev": round(prev_ratio, 4)}
+    if not items:
+        return None
+    return {"prev_date": prev_date, "items": items}
+
+
 def _market_snapshot(as_of: str, review: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """市场环境 + 全市场中位数 + 转折确认信号，供首页顶栏使用。
 
@@ -1667,9 +1742,16 @@ def _market_snapshot(as_of: str, review: Optional[Dict[str, Any]] = None) -> Dic
     table = base.metrics(as_of)
     summary = (review or {}).get("summary") if isinstance(review, dict) else None
     prev_summary = _previous_review_summary(as_of) if summary else None
+    deltas = _market_deltas(as_of, summary, prev_summary)
     if table.empty:
         turn = evaluate_turn(summary, {}, prev_summary)
-        return {"status": "pending", "reason": "无行情", "as_of": as_of, "turn_signal": turn}
+        return {
+            "status": "pending",
+            "reason": "无行情",
+            "as_of": as_of,
+            "turn_signal": turn,
+            "deltas": deltas,
+        }
     median_ret20 = float(table["market_median_ret20"].iloc[0])
     above_ma20 = float((table["close"] >= table["ma20"]).mean())
     turn = evaluate_turn(
@@ -1685,6 +1767,7 @@ def _market_snapshot(as_of: str, review: Optional[Dict[str, Any]] = None) -> Dic
         "above_ma20_ratio": round(above_ma20, 4),
         "evidence": f"全市场 20 日收益中位 {median_ret20 * 100:+.1f}%，站上 MA20 占比 {above_ma20 * 100:.0f}%",
         "turn_signal": turn,
+        "deltas": deltas,
     }
 
 

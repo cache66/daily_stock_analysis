@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import date, datetime
 
 import pandas as pd
 import pytest
@@ -42,6 +42,30 @@ def workspace(tmp_path, monkeypatch):
 
 def _cand(code: str, source: str) -> Candidate:
     return Candidate(source=source, code=code, name=code, reason="fixture", batch_ready=True)
+
+
+def test_review_at_falls_back_when_calendar_horizon_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    """日历数据只到年末时，复核日退到最后一个已知交易日而不是整步失败（2026-12-07）。"""
+    monkeypatch.setattr(importer, "calendar_bounds", lambda market: (date(2006, 12, 11), date(2026, 12, 31)))
+    monkeypatch.setattr(importer, "get_trading_sessions", lambda market, start, end: [date(2026, 12, 31)])
+    review_at, note = importer._review_at(date(2026, 12, 31))
+    assert review_at.date() == date(2026, 12, 31)
+    assert note and "2026-12-31" in note
+
+
+def test_review_at_rejects_signal_day_outside_calendar(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(importer, "calendar_bounds", lambda market: (date(2006, 12, 11), date(2026, 12, 31)))
+    with pytest.raises(SystemExit, match="exchange-calendars"):
+        importer._review_at(date(2027, 1, 4))
+
+
+def test_review_at_uses_normal_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    sessions = [date(2026, 12, 9), date(2026, 12, 10), date(2026, 12, 11), date(2026, 12, 14), date(2026, 12, 15)]
+    monkeypatch.setattr(importer, "calendar_bounds", lambda market: (date(2006, 12, 11), date(2026, 12, 31)))
+    monkeypatch.setattr(importer, "get_trading_sessions", lambda market, start, end: sessions)
+    review_at, note = importer._review_at(date(2026, 12, 9))
+    assert review_at.date() == date(2026, 12, 14)  # REVIEW_AFTER_DAYS = 3
+    assert note is None
 
 
 def _tune(tmp_path, families) -> object:

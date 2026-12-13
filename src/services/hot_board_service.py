@@ -34,9 +34,32 @@ logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CACHE_DIR = PROJECT_ROOT / "data" / "cache" / "hot_board"
-SCHEMA = 1
+COMPANY_NEWS_DIR = PROJECT_ROOT / "data" / "cache" / "company_news"
+SCHEMA = 2
 DEFAULT_TOP = 15
 KEYWORD_TOP = 2
+EM_F10_CONCEPT_URL = "https://emweb.securities.eastmoney.com/PC_HSF10/CoreConception/PageAjax"
+# 热度关键词只给「最热」的几个（常是算力/东数西算），会漏掉华为、DeepSeek 这类
+# 东财核心题材里的标签；再读一次 F10 的所属板块，只保留题材词，去掉行业/地域/状态。
+EM_THEME_HINTS = (
+    "概念", "华为", "昇腾", "鲲鹏", "鸿蒙", "算力", "AI", "人工智能", "智能",
+    "DeepSeek", "ChatGPT", "信创", "数据", "网络安全", "软件", "云", "大数据",
+    "物联网", "区块链", "支付", "机器人", "芯片", "半导体", "存储", "光通信",
+    "卫星", "军工", "军民融合", "新能源", "燃料电池", "氢能", "电池", "光伏",
+    "储能", "电力", "虚拟电厂", "电网", "国企改革", "央企改革", "创投",
+    "工业互联网", "元宇宙", "空间计算", "字节", "快手", "拼多多", "小红书",
+    "百度", "阿里", "腾讯", "英伟达", "5G", "6G", "通信", "CPO", "PCB",
+    "光模块", "液冷", "数据中心", "IDC", "智算", "AIGC", "智能体", "数字经济",
+    "国产软件", "智慧城市", "移动支付", "AIDC",
+)
+EM_GENERIC_BOARD_WORDS = (
+    "板块", "昨日", "今日", "近期", "百日新高", "破增发价", "连续亏损",
+    "股权分散", "题材股", "融资融券", "沪股通", "深股通", "标准普尔", "富时罗素",
+    "预增", "预减", "减持", "高送转", "小盘股", "大盘股", "微盘股", "高市盈率",
+    "低市盈率", "破净", "次新股", "创业板综", "深成500", "中证", "上证", "沪深",
+    "证金", "汇金", "社保", "QFII", "基金重仓", "机构重仓", "龙虎榜", "高换手",
+    "振幅", "涨停", "连板", "首板", "st", "退市",
+)
 
 # 东财热榜分两步取数，两步的稳定性完全不同：
 # - 榜单：App 接口 emappdata（只回代码 + 排名），实测稳定；
@@ -459,6 +482,184 @@ def load_hot_keywords(code: str, *, top: int = KEYWORD_TOP) -> List[Dict[str, An
 # ---------------------------------------------------------------- 组装
 
 
+def load_em_concept_boards(code: str, *, top: int = 10) -> List[str]:
+    """东财 F10「所属板块」里的题材标签（含热度关键词漏掉的 DeepSeek/华为等）。
+
+    只保留 EM_THEME_HINTS 命中的题材词，去掉行业、地域、昨日涨停、融资融券
+    这类状态标签；失败返回空，不影响热榜主流程。
+    """
+    market = "SH" if code.startswith(("6", "9")) else ("BJ" if code.startswith(("4", "8")) else "SZ")
+    try:
+        # 题材标签是增强项：单次请求即可，失败就少几个标签，不拖慢整张榜。
+        response = _http_request(
+            "GET", EM_F10_CONCEPT_URL,
+            params={"code": f"{market}{code}"},
+        )
+        payload = response.json()
+    except Exception:  # noqa: BLE001 - 单只失败不影响整张榜
+        return []
+    if not isinstance(payload, dict):
+        return []
+    result: List[str] = []
+    for row in payload.get("ssbk") or []:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("BOARD_NAME") or "").strip()
+        if not name or name in result:
+            continue
+        lowered = name.lower()
+        if any(word.lower() in lowered for word in EM_GENERIC_BOARD_WORDS):
+            continue
+        if not any(word.lower() in lowered for word in EM_THEME_HINTS):
+            continue
+        result.append(name)
+        if len(result) >= max(1, top):
+            break
+    return result
+
+
+BASE_PULLBACK_KEY = "base_pullback"
+BASE_PULLBACK_LABEL = "底部回踩再涨"
+
+
+def _load_recent_bars(as_of: str, codes: Sequence[str], *, days: int = 70) -> Dict[str, List[dict]]:
+    """热榜形态用：只查这几只票的近 N 根日线，读不到返回空。"""
+    if not codes:
+        return {}
+    import sqlite3
+
+    db_path = PROJECT_ROOT / "data" / "stock_analysis.db"
+    if not db_path.is_file():
+        return {}
+    placeholders = ",".join("?" for _ in codes)
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return {}
+    try:
+        rows = conn.execute(
+            f"""
+            with ranked as (
+              select code, date, high, low, close, volume,
+                     row_number() over (partition by code order by date desc) as rn
+              from stock_daily
+              where date <= ? and code in ({placeholders})
+            )
+            select code, date, high, low, close, volume
+            from ranked where rn <= ? order by code, date
+            """,
+            (as_of, *codes, max(25, days)),
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    finally:
+        conn.close()
+    result: Dict[str, List[dict]] = {}
+    for code, date, high, low, close, volume in rows:
+        result.setdefault(str(code), []).append({
+            "date": date, "high": high, "low": low, "close": close, "volume": volume,
+        })
+    return result
+
+
+def _base_pullback_pattern(bars: Sequence[dict], change_pct: Optional[float]) -> Optional[dict]:
+    """底部涨起来 → 小幅回调 → 今天继续涨（用户 2026-12-13 口径）。
+
+    只描述图形，不判断后续；概念支撑由调用方按东财标签另行要求。
+    """
+    if len(bars) < 25:
+        return None
+    if any(
+        row.get("close") is None or row.get("high") is None or row.get("low") is None
+        for row in bars
+    ):
+        return None
+    closes = [float(row["close"]) for row in bars]
+    highs = [float(row["high"]) for row in bars]
+    lows = [float(row["low"]) for row in bars]
+    ma20 = sum(closes[-20:]) / 20
+    base_window = bars[-60:-10] if len(bars) >= 60 else bars[:-10]
+    if len(base_window) < 15:
+        return None
+    base_low = min(float(row["low"]) for row in base_window if row.get("low") is not None)
+    swing_slice = bars[-15:-2]
+    if len(swing_slice) < 5:
+        return None
+    swing_high = max(float(row["high"]) for row in swing_slice if row.get("high") is not None)
+    swing_offset = max(
+        range(len(swing_slice)),
+        key=lambda index: float(swing_slice[index].get("high") or 0.0),
+    )
+    swing_index = len(bars) - 15 + swing_offset
+    pull_slice = bars[swing_index + 1:-1]
+    if len(pull_slice) < 2:
+        return None
+    pull_low = min(float(row["low"]) for row in pull_slice if row.get("low") is not None)
+    pull_offset = min(
+        range(len(pull_slice)),
+        key=lambda index: float(pull_slice[index].get("low") or 0.0),
+    )
+    pull_days = (swing_index + 1 + pull_offset) - swing_index
+    if base_low <= 0 or swing_high <= 0 or pull_low <= 0:
+        return None
+    base_gain_pct = (swing_high / base_low - 1.0) * 100.0
+    pullback_pct = (pull_low / swing_high - 1.0) * 100.0
+    close = closes[-1]
+    change = float(change_pct) if change_pct is not None else (close / closes[-2] - 1.0) * 100.0
+    resume = close > swing_high or (change >= 3.0 and close > ma20)
+    if not (20.0 <= base_gain_pct <= 80.0):
+        return None
+    if not (-15.0 <= pullback_pct <= -3.0):
+        return None
+    if not (2 <= pull_days <= 8):
+        return None
+    if pull_low < base_low * 1.05:
+        return None
+    if close < ma20 or not resume:
+        return None
+    return {
+        "key": BASE_PULLBACK_KEY,
+        "label": BASE_PULLBACK_LABEL,
+        "base_low": round(base_low, 2),
+        "swing_high": round(swing_high, 2),
+        "pullback_low": round(pull_low, 2),
+        "base_gain_pct": round(base_gain_pct, 1),
+        "pullback_pct": round(pullback_pct, 1),
+        "pullback_days": int(pull_days),
+        "close": round(close, 2),
+        "ma20": round(ma20, 2),
+        "resume": True,
+    }
+
+
+def annotate_hot_patterns(rows: Sequence[Dict[str, Any]], *, quote_date: str) -> None:
+    """给热榜行打形态标签；概念数为 0 的不算「有概念支撑」。"""
+    codes = [str(row.get("code")) for row in rows if row.get("code")]
+    bars_by_code = _load_recent_bars(quote_date, codes)
+    for row in rows:
+        pattern = _base_pullback_pattern(
+            bars_by_code.get(str(row.get("code"))) or [],
+            _num(row.get("change_pct")),
+        )
+        if not pattern:
+            continue
+        concepts = {
+            str(item.get("concept") or "").strip()
+            for item in row.get("keywords") or [] if isinstance(item, dict)
+        }
+        concepts |= {str(item).strip() for item in row.get("concept_boards") or []}
+        concepts.discard("")
+        if len(concepts) < 2:
+            continue
+        pattern["concept_count"] = len(concepts)
+        pattern["score"] = round(
+            pattern["base_gain_pct"] + abs(pattern["pullback_pct"]) * 2
+            + len(concepts) * 2 + (10 if pattern["close"] > pattern["swing_high"] else 0),
+            1,
+        )
+        row["pattern"] = pattern
+
+
 def build_hot_board(
     as_of: str,
     *,
@@ -550,6 +751,7 @@ def build_hot_board(
                 **row,
                 "board": "rank",
                 "keywords": load_hot_keywords(row["code"], top=keyword_top) if fetch_keywords else [],
+                "concept_boards": load_em_concept_boards(row["code"]) if fetch_keywords else [],
                 "business": business_of(row["code"]),
             }
         )
@@ -567,15 +769,20 @@ def build_hot_board(
                 "both": bool(base),
                 "board": "up",
                 "keywords": load_hot_keywords(row["code"], top=keyword_top) if fetch_keywords else [],
+                "concept_boards": load_em_concept_boards(row["code"]) if fetch_keywords else [],
                 "business": business_of(row["code"]),
             }
         )
+
+    annotate_hot_patterns(picked + up_list, quote_date=resolve_quote_date(as_of))
 
     # 概念集中度：两榜合计指向同一概念的次数越多 → 越是今天的真主线
     concept_counts: Dict[str, int] = {}
     for row in picked + up_list:
         for keyword in row.get("keywords") or []:
             concept = keyword["concept"]
+            concept_counts[concept] = concept_counts.get(concept, 0) + 3
+        for concept in row.get("concept_boards") or []:
             concept_counts[concept] = concept_counts.get(concept, 0) + 1
     hot_concepts = sorted(concept_counts.items(), key=lambda kv: -kv[1])[:8]
 
@@ -673,7 +880,8 @@ def load_hot_board(as_of: str) -> Optional[Dict[str, Any]]:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    if not isinstance(payload, dict) or payload.get("schema") != SCHEMA:
+    # v1 快照没有 concept_boards，字段可缺省；保留历史快照可读，不因新字段整份丢弃。
+    if not isinstance(payload, dict) or payload.get("schema") not in (1, SCHEMA):
         return None
     return payload
 
@@ -714,7 +922,7 @@ AI_PROMPT = """你在帮 A 股短线交易者读今天的东方财富热榜。�
 
 任务：
 1. 用一句话说清今天的主线（哪个概念在两榜合计里出现最多），并说明注意力是集中在人气榜（延续）还是飙升榜（新启动）；
-2. 从两组里挑 3~5 只最值得盯的票，写明它属于哪组、榜内位置，以及概念标签说明什么；
+2. 从两组里挑 3~5 只最值得盯的票，写明它属于哪组、榜内位置，以及概念标签说明什么；优先用能解释今天热度的题材标签（如华为、DeepSeek、算力），不要只复述热度最高的两个；
 3. 指出 1 个反方风险（热度已高、涨幅已大、概念拥挤）。
 
 硬规则：
@@ -726,6 +934,21 @@ AI_PROMPT = """你在帮 A 股短线交易者读今天的东方财富热榜。�
 只输出正文，不要 JSON，不要标题外的寒暄。"""
 
 
+def _row_concept_tags(row: Dict[str, Any]) -> List[str]:
+    """F10 题材标签在前，热度关键词在后；让总述也能看到 DeepSeek/华为。"""
+    tags = [str(name) for name in row.get("concept_boards") or [] if str(name).strip()]
+    for keyword in row.get("keywords") or []:
+        if not isinstance(keyword, dict):
+            continue
+        name = str(keyword.get("concept") or "").strip()
+        if not name:
+            continue
+        label = f"{name}({keyword.get('heat')})"
+        if name not in tags and label not in tags:
+            tags.append(label)
+    return tags
+
+
 def build_ai_prompt(payload: Dict[str, Any], *, limit: int = 12) -> str:
     def pack(row: Dict[str, Any], board: str) -> Dict[str, Any]:
         return {
@@ -735,7 +958,7 @@ def build_ai_prompt(payload: Dict[str, Any], *, limit: int = 12) -> str:
             "涨跌幅": row.get("change_pct"),
             "榜内排名": row.get("rank") if board == "人气榜" else row.get("up_rank"),
             "较昨日排名提升": row.get("rank_jump"),
-            "概念标签": [f"{k['concept']}({k['heat']})" for k in row.get("keywords") or []],
+            "概念标签": _row_concept_tags(row),
         }
 
     rank_rows = [pack(row, "人气榜") for row in (payload.get("rows") or [])[:limit]]
@@ -776,13 +999,14 @@ REASON_PROMPT = """你在给 A 股短线交易者逐只解释「这只票今天�
 
 每句话必须同时包含两块信息：
 1. 【今天的事实】今天最直接的触发：涨停/涨幅、龙虎榜净买、快讯标题、近 5 日涨幅（有哪个写哪个）；
-2. 【概念标签】东财给它绑定的最主要 1~2 个概念，例如「信创」「军民融合」「算力」。
-   用户就是靠这个概念标签理解「为什么热」的（例：常山北明 = 信创/国产软件）。
+2. 【概念标签】东财给它绑定的主要 2~3 个概念，例如「DeepSeek」「华为昇腾」「算力」。
+   用户就是靠这个概念标签理解「为什么热」的（例：浙大网新 = 华为/DeepSeek/算力）。
+   优先用「概念标签」里区分度高的题材，不要只挑热度最高的两个。
 
 硬规则：
 - 只能用我给的事实，禁止编造公告、业绩、订单、政策、机构观点；
 - 没有消息就直接写「暂无消息」，不要用「市场关注」「资金青睐」这类空话；
-- 每只 ≤ 30 个汉字，中文标点；
+- 每只 ≤ 40 个汉字，中文标点；
 - 只输出 JSON 数组，不要解释文字：
 [{"code": "600839", "why": "…"}, …]"""
 
@@ -921,6 +1145,62 @@ def _copy_pool_facts(evidence: Dict[str, Any], row: Dict[str, Any]) -> None:
         evidence["initiative"] = round(score, 1)
 
 
+def _load_company_news_titles(code: str, as_of: str, *, limit: int = 2) -> List[str]:
+    """当日个股快讯标题；东财热点关键词漏掉 DeepSeek 时，用新闻标题补题材。"""
+    path = COMPANY_NEWS_DIR / f"{code}.json"
+    if not path.is_file():
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return []
+    if not isinstance(payload, dict):
+        return []
+    recap_words = ("龙虎榜", "资金流向", "涨幅偏离", "复盘", "涨停股", "收盘", "净流入", "净流出")
+    themed: List[str] = []
+    others: List[str] = []
+    for item in payload.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("date") or "")[:10] != as_of:
+            continue
+        title = str(item.get("title") or "").strip()
+        if not title or title in themed or title in others:
+            continue
+        if any(word in title for word in recap_words):
+            continue
+        if any(word.lower() in title.lower() for word in EM_THEME_HINTS):
+            themed.append(title)
+        else:
+            others.append(title)
+    titles = themed[:max(1, limit)] or others[:max(1, limit)]
+    return titles
+
+
+def _ordered_concepts(
+    boards: Sequence[str], keywords: Sequence[dict], news_text: str,
+) -> List[str]:
+    """新闻命中的题材 > 华为标签 > 热度关键词 > 其余 F10 题材。"""
+    names = [str(name).strip() for name in boards if str(name).strip()]
+    hot = [str(item.get("concept") or "").strip() for item in keywords if isinstance(item, dict)]
+    hot = [name for name in hot if name]
+
+    def rank(pair: tuple[int, str]) -> tuple[int, int, int, int]:
+        index, name = pair
+        core = name.replace("概念", "").strip()
+        news_hit = bool(core and core in news_text)
+        hot_hit = name in hot or any(core and core in item for item in hot)
+        # 用户点名「华为/DeepSeek」这类题材；不能让热度最高的算力把它们挤掉。
+        huawei = "华为" in name
+        return (0 if news_hit else 1, 0 if huawei else 1, 0 if hot_hit else 1, index)
+
+    ordered = [name for _, name in sorted(enumerate(names), key=rank)]
+    for name in hot:
+        if name not in ordered:
+            ordered.append(name)
+    return ordered
+
+
 def collect_evidence(
     rows: List[Dict[str, Any]], *, as_of: str, quote_date: Optional[str] = None
 ) -> None:
@@ -998,24 +1278,36 @@ def collect_evidence(
                 evidence["lhb_reason"] = event["reason"]
             why.append(f"龙虎榜净买 {net / 1e4:+.0f} 万")
 
-        titles: List[str] = []
+        titles = _load_company_news_titles(code, quote, limit=2)
         if name and len(name) >= 2:
             for item in news_items:
                 text = f"{item.get('title') or ''} {item.get('summary') or ''}"
                 if name in text or (code and code in text):
-                    titles.append(str(item.get("title") or "").strip())
-                if len(titles) >= 2:
+                    title = str(item.get("title") or "").strip()
+                    if title and title not in titles:
+                        titles.append(title)
+                if len(titles) >= 3:
                     break
         if titles:
-            evidence["news"] = titles
+            evidence["news"] = titles[:3]
             why.append(f"消息：{titles[0][:24]}")
 
-        keywords = [f"{k['concept']}({k['heat']})" for k in (row.get("keywords") or [])]
-        if keywords:
-            evidence["concepts"] = keywords
+        keywords = row.get("keywords") or []
+        boards = row.get("concept_boards") or []
+        ordered = _ordered_concepts(boards, keywords, " ".join(titles))
+        if ordered:
+            heat_by_name = {
+                str(k.get("concept") or ""): k.get("heat")
+                for k in keywords if isinstance(k, dict)
+            }
+            evidence["concepts"] = [
+                f"{name}({heat_by_name[name]})" if heat_by_name.get(name) is not None else name
+                for name in ordered[:8]
+            ]
             # 概念标签就是「为什么热」的主体证据：常山北明 → 信创/国产软件，
-            # 四川长虹 → 军民融合/信创。始终挂在原因里，不要因为已经有涨幅就省掉。
-            why.append("概念 " + "、".join(keywords[:2]))
+            # 浙大网新 → 华为/DeepSeek/算力。始终挂在原因里，不要因为已经有涨幅就省掉。
+            # 概念放最前：LLM 失败时兜底文案也能先看到「华为/DeepSeek/算力」。
+            why.insert(0, "概念 " + "、".join(ordered[:4]))
         if not why:
             why.append("东财未给概念标签，也没有消息，只说明今天被搜得多")
 

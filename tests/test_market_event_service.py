@@ -343,6 +343,46 @@ def test_unpushed_but_major_policy_is_not_dropped(caches) -> None:
     assert not any("某化工品涨价" in title for title in titles)
 
 
+def test_hot_theme_cluster_surfaces_unconfirmed_rumor(
+    caches, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """用户口径（2026-12-11）：DeepSeek 上市/估值这类消息即使未证实，也值得作为题材线索展示。"""
+    news_dir = tmp_path / "company_news"
+    news_dir.mkdir()
+    title = "DeepSeek冲刺万亿估值、6只概念股涨停，成色几何？"
+    for code in ("600797", "000818", "001230"):
+        _write(news_dir / f"{code}.json", {
+            "code": code, "as_of": "2026-12-02", "status": "ok",
+            "items": [{
+                "title": title,
+                "summary": "消息称DeepSeek拟上市，估值引发市场关注。",
+                "date": "2026-12-02", "published_at": "2026-12-02 13:09:00",
+                "source": "第一财经", "url": "https://example.org/deepseek",
+            }],
+        })
+    _write(news_dir / "600000.json", {
+        "code": "600000", "as_of": "2026-12-02", "status": "ok",
+        "items": [{
+            "title": "存储芯片概念下跌2.49%，27股主力资金净流出超亿元",
+            "summary": "", "date": "2026-12-02", "published_at": "2026-12-02 17:42:00",
+            "source": "证券时报网", "url": None,
+        }],
+    })
+    monkeypatch.setattr(service, "COMPANY_NEWS_DIR", news_dir)
+
+    result = service.build_market_events("2026-12-02", review=_review(), limit=2)
+
+    hot = result["hot_themes"]
+    assert len(hot) == 1, "例行板块涨跌幅稿不能混进题材热点"
+    card = hot[0]
+    assert card["category"] == "题材"
+    assert card["fact_status"] == "reported"
+    assert card["fact_status_label"] == "题材传闻"
+    assert "借题发挥" in card["impact"]
+    assert {clue["code"] for clue in card["stock_clues"]} == {"600797", "000818", "001230"}
+    assert all("非受益确认" in clue["reason"] for clue in card["stock_clues"])
+
+
 def test_bad_url_and_bad_archive_do_not_break_page(caches, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     payload = json.loads(caches["flash"].read_text(encoding="utf-8"))
     payload["items"][0]["url"] = "https://[not-valid"
@@ -398,7 +438,10 @@ def test_event_archive_keeps_first_seen_and_mapping(caches, tmp_path: Path, monk
     assert card2["mapping_basis"]["impact"] == "首次生成时的旧映射"
 
 
-def test_historical_date_does_not_read_other_day_cache(caches) -> None:
+def test_historical_date_does_not_read_other_day_cache(
+    caches, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(service, "EVENT_ARCHIVE_DIR", tmp_path / "empty-events")
     result = service.build_market_events("2026-12-01", review=_review("2026-12-01"))
 
     assert result["status"] == "pending"

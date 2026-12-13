@@ -6,12 +6,13 @@ from __future__ import annotations
 from src.services import hot_board_service as hbs
 
 
-def _row(code: str, name: str, change: float, keywords=None) -> dict:
+def _row(code: str, name: str, change: float, keywords=None, concept_boards=None) -> dict:
     return {
         "code": code,
         "name": name,
         "change_pct": change,
         "keywords": keywords or [],
+        "concept_boards": concept_boards or [],
     }
 
 
@@ -55,6 +56,60 @@ def test_collect_evidence_builds_reason_from_facts(monkeypatch):
     why_410 = rows[1]["why_fallback"]
     assert "龙虎榜净买" in why_410
     assert rows[1]["evidence"]["lhb_reason"] == "连续三日涨幅偏离值20%"
+
+
+def test_load_em_concept_boards_filters_generic(monkeypatch):
+    payload = {"ssbk": [
+        {"BOARD_NAME": "计算机"},
+        {"BOARD_NAME": "浙江板块"},
+        {"BOARD_NAME": "昨日涨停"},
+        {"BOARD_NAME": "华为鲲鹏"},
+        {"BOARD_NAME": "DeepSeek概念"},
+        {"BOARD_NAME": "算力概念"},
+    ]}
+    monkeypatch.setattr(
+        hbs, "_http_request",
+        lambda *args, **kwargs: type("R", (), {"json": lambda self: payload})(),
+    )
+    assert hbs.load_em_concept_boards("600797") == ["华为鲲鹏", "DeepSeek概念", "算力概念"]
+
+
+def test_collect_evidence_prioritizes_news_theme_and_huawei(monkeypatch):
+    """用户点名：浙大网新要看到华为和 DeepSeek，而不是只有热度最高的算力/东数西算。"""
+    monkeypatch.setattr(hbs, "_load_review_snapshot", lambda as_of: {})
+    monkeypatch.setattr(hbs, "_load_news_items", lambda as_of: [])
+    monkeypatch.setattr(hbs, "_load_lhb_events", lambda as_of: {})
+    monkeypatch.setattr(hbs, "_load_ret5", lambda as_of, codes: {})
+    monkeypatch.setattr(
+        hbs, "_load_company_news_titles",
+        lambda code, as_of, limit=2: ["DeepSeek冲刺万亿估值、6只概念股涨停"],
+    )
+    row = _row(
+        "600797", "浙大网新", 10.0,
+        keywords=[{"concept": "算力概念", "heat": 382}, {"concept": "东数西算", "heat": 285}],
+        concept_boards=["华为鲲鹏", "算力租赁", "电网概念", "AI应用", "DeepSeek概念", "算力概念"],
+    )
+    hbs.collect_evidence([row], as_of="2026-12-13", quote_date="2026-12-11")
+
+    concepts = row["evidence"]["concepts"]
+    assert concepts[:3] == ["DeepSeek概念", "华为鲲鹏", "算力概念(382)"]
+    assert row["why_fallback"].startswith("概念 DeepSeek概念、华为鲲鹏")
+    assert "DeepSeek" in hbs.build_reason_prompt([row])
+
+
+def test_build_ai_prompt_includes_f10_concepts():
+    payload = {
+        "as_of": "2026-12-13",
+        "hot_concepts": [],
+        "rows": [{
+            "code": "600797", "name": "浙大网新", "change_pct": 10.0, "rank": 1,
+            "keywords": [{"concept": "算力概念", "heat": 382}],
+            "concept_boards": ["华为鲲鹏", "DeepSeek概念"],
+        }],
+        "up_rows": [],
+    }
+    prompt = hbs.build_ai_prompt(payload)
+    assert "华为鲲鹏" in prompt and "DeepSeek概念" in prompt
 
 
 def test_collect_evidence_uses_review_snapshot_when_available(monkeypatch):

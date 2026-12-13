@@ -61,6 +61,19 @@ def get_trading_sessions(market: str, start: date, end: date) -> List[date]:
     # 越界必须向上传递，不能将周末/节假日猜成交易日。
     return [session.date() for session in cal.sessions_in_range(start.isoformat(), end.isoformat())]
 
+
+def calendar_bounds(market: str) -> Optional[Tuple[date, date]]:
+    """交易日历数据的覆盖区间（首/末开市日）；不可用时返回 None。
+
+    exchange-calendars 的日历数据每年底会先于下一年更新（例如 4.13.x 的 XSHG
+    止于 2026-12-31），需要未来交易日的调用方用它判断「窗口是否可能越界」，
+    不要把数据边界误当成非交易日。
+    """
+    if not _XCALS_AVAILABLE or market not in MARKET_EXCHANGE:
+        return None
+    cal = xcals.get_calendar(MARKET_EXCHANGE[market])
+    return cal.first_session.date(), cal.last_session.date()
+
 # P0 market phase baseline (Issue #1386). This is an intentionally small
 # regular-session inference layer; it does not change existing fail-open
 # trading-day filtering or effective-date behavior.

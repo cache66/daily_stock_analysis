@@ -115,6 +115,42 @@ describe('今日重要事件', () => {
     expect(screen.getByText(/模型关联线索（1 只，非已确认受益股）/)).toBeInTheDocument();
   });
 
+  it('题材热点单独展示，并明确是消息/传闻线索', () => {
+    const hot = {
+      ...sample.items[1],
+      id: 'hot-theme-1',
+      title: 'DeepSeek冲刺万亿估值、6只概念股涨停，成色几何？',
+      category: '题材',
+      fact_status: 'reported',
+      fact_status_label: '题材传闻',
+      direction: {
+        ...sample.items[1].direction!,
+        verdict: '短线题材偏利好（待核）',
+        summary: 'DeepSeek概念、算力、大模型：短线题材偏利好（待核）；暂无直接利空',
+      },
+      impact: '同题材在 5 只个股快讯中出现，这类消息即使未最终证实，也可能被短线资金借题发挥。',
+      stock_clues: [{
+        code: '000818', name: '航锦科技', reason: '同日出现该题材快讯',
+        in_watchlist: false, source_title: 'DeepSeek冲刺万亿估值', source_url: null,
+      }],
+      market: { status: 'missing', stocks: [], sectors: [], note: '暂无同口径板块数据' },
+    };
+    render(
+      <MemoryRouter>
+        <ImportantEvents
+          events={{ ...sample, hot_themes: [hot], hot_theme_note: '同题材个股快讯聚合；只作炒作线索。' }}
+          asOf="2026-12-02"
+        />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText('题材热点（消息驱动，待核）')).toBeInTheDocument();
+    expect(screen.getByText(/DeepSeek冲刺万亿估值/)).toBeInTheDocument();
+    expect(screen.getByText('题材传闻')).toBeInTheDocument();
+    expect(screen.getByText(/借题发挥/)).toBeInTheDocument();
+    expect(screen.getByText(/航锦科技（000818）/)).toBeInTheDocument();
+  });
+
   it('07:49 的盘前消息不会被标成盘中', () => {
     const pre = {
       ...sample.items[1],

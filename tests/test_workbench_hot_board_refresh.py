@@ -192,3 +192,30 @@ def test_only_rising_board_is_still_a_success(context):
     assert result["ok"] is True
     assert result["up_picked"] == 1
     assert "reason" not in result
+
+
+def test_home_reads_shortlist_without_generating_and_reuses_after_hot_refresh(context, monkeypatch):
+    from src.services import review_shortlist_service as shortlist
+
+    generate = Mock(return_value='[2]')
+    monkeypatch.setattr(shortlist, '_generate', generate)
+    monkeypatch.setattr(wb, '_focus_pool', lambda day: {
+        'status': 'ok', 'as_of': day, 'rows': [
+            {'code': '920111', 'reasons': ['北交所']},
+            {'code': '000001', 'reasons': ['聚焦']},
+        ],
+    })
+    monkeypatch.setattr(wb, '_strategy_picks', lambda day: {
+        'status': 'ok', 'as_of': day, 'rows': [{'code': '000002', 'strategies': ['新高']}],
+    })
+    # 先访问显式交易日，刷新后走「最新」入口，避免同一入口一分钟内重复排队的限流。
+    assert _home(context, f'?date={PREVIOUS}')['pending']
+    assert _home(context, f'?date={PREVIOUS}')['sections']['review_shortlist']['mode'] == 'rules'
+    generate.assert_not_called()
+    selected = wb._build_home_payload(PREVIOUS, ai_shortlist=True)['sections']['review_shortlist']
+    assert selected['mode'] == 'ai' and selected['candidate_count'] == 2
+    assert selected['rows'][0]['code'] == '000002'
+    assert _refresh(context)['ok']
+    assert _home(context)['pending']
+    assert _home(context)['sections']['review_shortlist'] == selected
+    generate.assert_called_once()

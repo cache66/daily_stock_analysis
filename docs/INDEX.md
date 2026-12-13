@@ -30,6 +30,7 @@
 | [FAQ](FAQ.md) | 常见配置、模型、通知、部署和运行问题 |
 | [数据源稳定性与故障处理图示](data-source-stability.md) | Tushare、TickFlow、AkShare、Efinance、YFinance、Longbridge 等已接入源的使用场景、fallback 链路和推荐配置 |
 | [更新日志](CHANGELOG.md) | 版本变化、能力调整和迁移说明 |
+| [市场风险扫描记录](market-risk-scan.md) | 质押风险与政策密度的数据源、脚本用法、口径限制和当前快照；含短期急跌榜「从近 N 日最高收盘到今」的算法 |
 
 ## 配置
 

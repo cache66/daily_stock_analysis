@@ -39,3 +39,13 @@ export function slowClimbFlowText(item: Pick<WorkbenchTriggerItem, 'lhb_net_wan'
   if (item.lhb_net_wan == null) return '';
   return `龙虎榜 ${item.lhb_net_wan > 0 ? '净买' : '净卖'} ${wanText(Math.abs(item.lhb_net_wan))}`;
 }
+
+export function safeUrl(url: string | null): string | undefined {
+  if (!url) return undefined;
+  try {
+    const parsed = new URL(url);
+    return ['http:', 'https:'].includes(parsed.protocol) ? url : undefined;
+  } catch {
+    return undefined;
+  }
+}

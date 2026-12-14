@@ -3,20 +3,24 @@ import { useLocation } from 'react-router-dom';
 import { ChevronRight } from 'lucide-react';
 
 /** 返回个股前所在的历史记录时，先还原展开的名单，再由复盘页恢复滚动位置。 */
-export function ReviewSection({ id, day, title, summary, children }: {
+export function ReviewSection({ id, day, title, summary, defaultOpen = false, children }: {
   id: string;
   day: string;
   title: string;
   summary?: string;
+  defaultOpen?: boolean;
   children: ReactNode;
 }) {
   const location = useLocation();
   const key = `workbench-section:${location.key}:${day}:${id}`;
   const [expanded, setExpanded] = useState(() => {
     try {
-      return location.hash === `#${id}` || sessionStorage.getItem(key) === 'open';
+      const saved = sessionStorage.getItem(key);
+      if (saved === 'closed') return false;
+      if (saved === 'open') return true;
+      return location.hash === `#${id}` || defaultOpen;
     } catch {
-      return false;
+      return defaultOpen;
     }
   });
 
@@ -29,8 +33,7 @@ export function ReviewSection({ id, day, title, summary, children }: {
         const open = event.currentTarget.open;
         setExpanded(open);
         try {
-          if (open) sessionStorage.setItem(key, 'open');
-          else sessionStorage.removeItem(key);
+          sessionStorage.setItem(key, open ? 'open' : 'closed');
         } catch {
           // 隐私模式下仍可正常展开，只是不跨页面记忆。
         }

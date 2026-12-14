@@ -16,6 +16,7 @@ import { TrackReviewActions, TrackReviewFeedback } from '../components/workbench
 import { CompanyClueFacts, CompanyClueMore, CompanyClues } from '../components/workbench/CompanyClues';
 import { ReviewSection } from '../components/workbench/ReviewSection';
 import { ReviewShortlist } from '../components/workbench/ReviewShortlist';
+import { StockCatalysts } from '../components/workbench/StockCatalysts';
 import { ImportantEvents } from '../components/workbench/ImportantEvents';
 import { focusReasonText, lhbTag, limitStatText, slowClimbFlowText, wanText } from './workbenchDisplay';
 
@@ -32,6 +33,14 @@ const TURN_TONE: Record<string, 'success' | 'warning' | 'default'> = {
   emerging: 'warning',
   flushing: 'default',
 };
+
+function reasonSummary(hot?: WorkbenchHome['sections']['hot_board']): string {
+  if (!hot?.reason_total) return '';
+  const matched = hot.reason_matched ?? 0;
+  const fallback = hot.reason_fallback ?? 0;
+  const missing = hot.reason_total - matched - fallback;
+  return ` · AI 归纳 ${matched}/${hot.reason_total} 行 · 原始证据 ${fallback} 行${missing ? ` · 暂无解释 ${missing} 行` : ''}`;
+}
 
 function listSummary(
   section: { status: string; stale?: boolean; as_of?: string | null } | undefined,
@@ -232,7 +241,7 @@ function patternRowsCount(
   return [...rankRows, ...upRows].filter((row) => row.pattern?.key === 'base_pullback').length;
 }
 const TRIGGER_GROUPS = [
-  { name: 'sharp_drop', title: '短期急跌榜', period: '局部高点 → 首次达到急跌门槛', order: '跌速优先，未要求止跌', decline: true },
+  { name: 'sharp_drop', title: '短期急跌榜', period: '局部高点 → 首次达到急跌门槛', order: '未修复跌幅优先，再看时间', decline: true },
   { name: 'quick_pullback', title: '急涨短回踩再涨', period: '底部 → 波段高 → 回踩低点 → 今天', order: '前面涨势优先，再看今日反弹', decline: false },
   { name: 'crash_stall', title: '急涨急跌后止跌', period: '高点 → 谷底', order: '跌速优先，已失效单列', decline: true },
   { name: 'flow_dip', title: '资金逆势接', period: '高点 → 谷底', order: '跌速优先，已见净买、不要求企稳', decline: true },
@@ -285,6 +294,56 @@ const Sparkline: React.FC<{ points?: number[] }> = ({ points }) => {
   );
 };
 
+const CandleSparkline: React.FC<{ bars?: Array<[number, number, number, number]> }> = ({ bars }) => {
+  if (!bars || bars.length < 2) return null;
+  const width = 112;
+  const height = 34;
+  const low = Math.min(...bars.map(([, , candleLow]) => candleLow));
+  const high = Math.max(...bars.map(([, candleHigh]) => candleHigh));
+  const span = high - low || 1;
+  const padding = 2;
+  const slot = (width - padding * 2) / bars.length;
+  const bodyWidth = Math.max(1.2, slot * 0.55);
+  const y = (value: number) => height - 1 - ((value - low) / span) * (height - 2);
+  return (
+    <svg
+      data-testid="candle-spark"
+      width={width}
+      height={height}
+      viewBox={`0 0 ${width} ${height}`}
+      className="shrink-0"
+      role="img"
+      aria-label="近 20 个交易日 K 线"
+    >
+      {bars.map(([open, candleHigh, candleLow, close], index) => {
+        const center = padding + (index + 0.5) * slot;
+        const openY = y(open);
+        const closeY = y(close);
+        const up = close >= open;
+        return (
+          <g key={index} className={up ? 'text-rose-500' : 'text-emerald-500'}>
+            <line
+              x1={center}
+              x2={center}
+              y1={y(candleHigh)}
+              y2={y(candleLow)}
+              stroke="currentColor"
+              strokeWidth={0.8}
+            />
+            <rect
+              x={center - bodyWidth / 2}
+              y={Math.min(openY, closeY)}
+              width={bodyWidth}
+              height={Math.max(1, Math.abs(openY - closeY))}
+              fill="currentColor"
+            />
+          </g>
+        );
+      })}
+    </svg>
+  );
+};
+
 export const WorkbenchPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const location = useLocation();
@@ -308,6 +367,8 @@ export const WorkbenchPage: React.FC = () => {
   // 热榜是实时数据：快照不会自己更新，提供手动刷新
   const [hotRefreshing, setHotRefreshing] = useState(false);
   const [hotPattern, setHotPattern] = useState<'all' | 'base_pullback'>('all');
+  // 飙升榜更像当天突发的搜索异动，默认收起，人气榜保持可见
+  const [hotUpOpen, setHotUpOpen] = useState(false);
   // 个股快讯：收盘后新闻还在更新 + 需要按多空筛
   const [newsRefreshing, setNewsRefreshing] = useState(false);
   const [newsError, setNewsError] = useState<string | null>(null);
@@ -392,13 +453,18 @@ export const WorkbenchPage: React.FC = () => {
         setNewsError(result.reason ? `快讯刷新失败：${result.reason}` : '快讯刷新失败');
         return;
       }
-      await load(true);
+      const fresh = result.stock_news;
+      if (fresh) {
+        // 只替换个股快讯分区：不重新请求整页，避免页面回到「复盘生成中」。
+        setData((prev) => prev ? { ...prev, sections: { ...prev.sections, stock_news: fresh } } : prev);
+        setNewsExpanded(false);
+      }
     } catch (exc) {
       setNewsError(exc instanceof Error ? exc.message : String(exc));
     } finally {
       setNewsRefreshing(false);
     }
-  }, [date, load]);
+  }, [date]);
 
   useEffect(() => {
     void load();
@@ -646,6 +712,12 @@ export const WorkbenchPage: React.FC = () => {
             );
           })()}
 
+          <StockCatalysts
+            key={data.review_as_of ?? data.as_of}
+            review={data.sections.stock_catalysts}
+            asOf={data.review_as_of ?? data.as_of}
+            contextDate={contextDate}
+          />
           <ImportantEvents events={data.sections.important_events} asOf={data.review_as_of ?? data.as_of} />
 
           <Card title={`① ${review.as_of} 市场怎么走`}>
@@ -745,6 +817,7 @@ export const WorkbenchPage: React.FC = () => {
             day={data.review_as_of ?? data.as_of}
             id="broken"
             title="③ 炸板"
+            defaultOpen
             summary={listSummary(review, `${review.broken.length} 只 · 默认按炸板次数排序`)}
           >
             {review.broken.length === 0 ? (
@@ -754,7 +827,7 @@ export const WorkbenchPage: React.FC = () => {
                 <p className="text-xs text-muted-foreground">
                   炸板 = 封上又打开：首封越早、炸得越晚越强。「炸板时资金」= 首封后跌破涨停价那 5 分钟的成交额，
                   占全天比例越高说明炸板那一波换手越凶。窗口按当日分笔 / 历史 5 分钟线计算，没取到的显示「—」。
-                  已剔除北交所（4/8/920）。
+                  已剔除北交所（4/8/920）和科创板（688/689）。
                 </p>
                 <div className="mt-2 max-h-[480px] overflow-y-auto">
                   <table className="w-full text-left text-xs">
@@ -909,6 +982,7 @@ export const WorkbenchPage: React.FC = () => {
             day={data.review_as_of ?? data.as_of}
             id="limit-up"
             title="④ 涨停"
+            defaultOpen
             summary={listSummary(review, `名单 ${review.limit_up.length} 只 · 默认按主动性排序`)}
           >
             {review.limit_up.length === 0 ? (
@@ -1109,8 +1183,9 @@ export const WorkbenchPage: React.FC = () => {
             day={data.review_as_of ?? data.as_of}
             id="hot-board"
             title="今日热榜"
+            defaultOpen
             summary={listSummary(data.sections.hot_board,
-              `人气榜 ${data.sections.hot_board?.rows?.length ?? 0} 只 · 飙升榜 ${data.sections.hot_board?.up_rows?.length ?? 0} 只`)}
+              `人气榜 ${data.sections.hot_board?.rows?.length ?? 0} 只 · 飙升榜 ${data.sections.hot_board?.up_rows?.length ?? 0} 只${reasonSummary(data.sections.hot_board)}`)}
           >
             {(() => {
               const hot = data.sections.hot_board;
@@ -1188,6 +1263,7 @@ export const WorkbenchPage: React.FC = () => {
                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                     <p className="text-xs text-muted-foreground">
                       热度快照 {hot.generated_at?.replace('T', ' ') ?? '—'}
+                      {reasonSummary(hot)}
                       {hot.quote_date && hot.quote_date !== hot.as_of ? (
                         <span className="ml-2">行情口径 {hot.quote_date}</span>
                       ) : null}
@@ -1322,13 +1398,20 @@ export const WorkbenchPage: React.FC = () => {
                         isUp: true,
                       },
                     ].map((group) => (
-                      <section key={group.title} className="rounded-md border border-border/60 p-2">
-                        <div className="mb-1 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-                          <p className="text-xs font-medium">{group.title}</p>
+                      <details
+                        key={group.title}
+                        className="rounded-md border border-border/60 p-2"
+                        open={group.isUp ? hotUpOpen : true}
+                        onToggle={group.isUp ? (event) => setHotUpOpen(event.currentTarget.open) : undefined}
+                      >
+                        <summary className="mb-1 flex cursor-pointer flex-wrap items-baseline justify-between gap-x-3 gap-y-1 [&::-webkit-details-marker]:hidden">
+                          <p className="text-xs font-medium">
+                            {group.title}{group.isUp ? '（点击展开）' : ''}
+                          </p>
                           <span className="text-[11px] text-muted-foreground">
                             {group.rows.length} 只 · {group.hint}
                           </span>
-                        </div>
+                        </summary>
                         {group.rows.length === 0 ? (
                           <p className="text-xs text-amber-600">
                             {hotPattern !== 'all'
@@ -1520,7 +1603,7 @@ export const WorkbenchPage: React.FC = () => {
                             </table>
                           </div>
                         )}
-                      </section>
+                      </details>
                     ))}
                   </div>
                   <p className="mt-2 text-xs text-muted-foreground">
@@ -1694,10 +1777,13 @@ export const WorkbenchPage: React.FC = () => {
             day={data.review_as_of ?? data.as_of}
             id="stock-news"
             title="个股快讯"
-            summary={data.sections.stock_news?.status === 'no_watchlist' ? '暂无关注对象' : listSummary(
-              data.sections.stock_news,
-              `相关 ${data.sections.stock_news?.matched ?? 0} 条 · 精选 ${data.sections.stock_news?.items?.length ?? 0} 条`,
-            )}
+            summary={data.sections.stock_news?.status === 'no_watchlist' ? '暂无关注对象'
+              : data.sections.stock_news?.status === 'empty'
+                ? `已抓取 ${data.sections.stock_news?.market_total ?? 0} 条 · 暂无相关`
+                : listSummary(
+                  data.sections.stock_news,
+                  `相关 ${data.sections.stock_news?.matched ?? 0} 条 · 精选 ${data.sections.stock_news?.items?.length ?? 0} 条`,
+                )}
           >
             <div className="mb-2 flex flex-wrap items-center gap-2">
               <Tooltip className="ml-auto" content="快照是夜间抓的，收盘后新闻还在更新：这里只重抓快讯，不做 AI 评估">
@@ -1715,7 +1801,7 @@ export const WorkbenchPage: React.FC = () => {
             {newsError ? <p role="alert" className="mb-2 text-sm text-[hsl(var(--color-danger-alert-text))]">{newsError}</p> : null}
             {(() => {
               const stockNews = data.sections.stock_news;
-              if (!stockNews || stockNews.status !== 'ok') {
+              if (!stockNews || (stockNews.status !== 'ok' && stockNews.status !== 'empty')) {
                 return (
                   <p className="text-sm text-muted-foreground">
                     {stockNews?.reason ?? '当日快讯未抓取'}
@@ -2393,7 +2479,7 @@ export const WorkbenchPage: React.FC = () => {
               <>
                 <p className="text-xs text-muted-foreground">
                   按近 5 日涨幅排 · 扫描 {data.sections.strong_watch?.coverage?.scanned ?? 0} 只
-                  （已剔除 ST / 北交所 / 成交额 &lt; 1.5 亿）· 观察{' '}
+                  （已剔除 ST / 北交所 / 科创板 / 成交额 &lt; 1.5 亿）· 观察{' '}
                   {data.sections.strong_watch?.rows?.length ?? 0} 只 · 其中今日涨停/炸板{' '}
                   {data.sections.strong_watch?.coverage?.with_limit_up ?? 0} 只
                   {data.sections.strong_watch?.as_of && data.sections.strong_watch.stale
@@ -2414,7 +2500,7 @@ export const WorkbenchPage: React.FC = () => {
                 {(data.sections.strong_watch?.rows ?? []).length === 0 ? (
                   <p className="mt-2 text-sm text-muted-foreground">今天没有近 5 日涨幅 ≥8% 且还没走完的票。</p>
                 ) : (
-                  <table className="mt-2 w-full text-left text-xs">
+                  <table className="mt-2 w-full min-w-[52rem] text-left text-xs">
                     <thead>
                       <tr className="text-muted-foreground">
                         <th className="py-1">代码</th>
@@ -2423,6 +2509,7 @@ export const WorkbenchPage: React.FC = () => {
                         <th className="text-right">今日</th>
                         <th className="text-right">离 20 日高</th>
                         <th>位置</th>
+                        <th>日K</th>
                         <th>为什么被看</th>
                       </tr>
                     </thead>
@@ -2446,6 +2533,9 @@ export const WorkbenchPage: React.FC = () => {
                           <td className="text-right text-muted-foreground">{pct(row.gap_to_high20, 1)}</td>
                           <td>
                             <span className="text-muted-foreground">{row.stage ?? '—'}</span>
+                          </td>
+                          <td>
+                            <CandleSparkline bars={row.spark_bars} />
                           </td>
                           <td className="text-muted-foreground">
                             {[
@@ -2474,6 +2564,7 @@ export const WorkbenchPage: React.FC = () => {
                             {row.code}
                           </Link>
                           <span>{row.name}</span>
+                          <CandleSparkline bars={row.spark_bars} />
                           <span className="text-muted-foreground">
                             5 日 {pct(row.ret5, 1)} · 20 日 {pct(row.ret20, 1)} · 离高点{' '}
                             {pct(row.gap_to_high20, 1)}
@@ -2606,12 +2697,30 @@ export const WorkbenchPage: React.FC = () => {
                                 <span className="shrink-0 rounded bg-elevated px-1 text-[10px] text-muted-foreground">
                                   {boardLabel(item.board)}
                                 </span>
-                                {name === 'slow_climb' && item.spark ? (
+                                {item.spark_bars ? (
+                                  <CandleSparkline bars={item.spark_bars} />
+                                ) : name === 'slow_climb' && item.spark ? (
                                   <Sparkline points={item.spark} />
                                 ) : null}
                                 {name !== 'flow_dip' && item.cross === 'flow+oversold' ? (
                                   <span className="shrink-0 text-[10px] font-medium text-rose-600" title="同期龙虎榜净买/机构净买达标：超跌 × 资金 交叉">
                                     ×资金
+                                  </span>
+                                ) : null}
+                                {name === 'sharp_drop' && item.rebound_flags?.includes('failed_rebound') ? (
+                                  <span
+                                    className="shrink-0 text-[10px] font-medium text-rose-600"
+                                    title={item.rebound_note || '反弹后次一交易日继续下跌'}
+                                  >
+                                    反弹失败
+                                  </span>
+                                ) : null}
+                                {name === 'sharp_drop' && item.rebound_flags?.includes('small_yang_repair') ? (
+                                  <span
+                                    className="shrink-0 text-[10px] font-medium text-emerald-600"
+                                    title={item.rebound_note || '下跌过程中连续小阳线'}
+                                  >
+                                    小阳修复
                                   </span>
                                 ) : null}
                                 {name === 'slow_climb' && (item.lhb_seat_days ?? 0) >= SLOW_RELAY_DAYS_MIN ? (

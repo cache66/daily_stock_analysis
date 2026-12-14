@@ -44,6 +44,7 @@ def context(tmp_path, monkeypatch):
     monkeypatch.setattr(wb, "_HOME_REBUILD_AT", {})
     (wb.RECEIPTS_DIR / PREVIOUS.replace("-", "")).mkdir(parents=True)
     monkeypatch.setattr(hot, "CACHE_DIR", tmp_path / "hot")
+    monkeypatch.setattr(discovery, "CACHE_ROOT", tmp_path)
     for name in (
         "_methods_index", "_market_snapshot", "_data_coverage", "_research_observe", "_trigger_scan",
         "_strategy_picks", "_strong_watch", "_focus_pool", "_broken_followup_brief", "_market_news",
@@ -192,6 +193,17 @@ def test_only_rising_board_is_still_a_success(context):
     assert result["ok"] is True
     assert result["up_picked"] == 1
     assert "reason" not in result
+
+
+def test_latest_hot_anchor_cannot_trigger_network_for_previous_review(context, monkeypatch):
+    _refresh(context)
+    refresh = Mock()
+    monkeypatch.setattr(discovery, 'refresh_company_sources', refresh)
+    result = wb._build_home_payload(None, refresh_companies=True)
+    assert result['sections']['hot_board']['as_of'] == TODAY
+    assert result['sections']['stock_catalysts']['as_of'] == PREVIOUS
+    assert result['sections']['stock_catalysts']['rows'] == []
+    refresh.assert_not_called()
 
 
 def test_home_reads_shortlist_without_generating_and_reuses_after_hot_refresh(context, monkeypatch):

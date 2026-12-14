@@ -422,3 +422,24 @@ def test_load_global_items_caches(tmp_path, monkeypatch):
     # 缓存过期 → 重抓
     assert fmn.load_global_items("2026-11-28", max_age_minutes=0)
     assert len(calls) == 2
+
+
+def test_reason_coverage_is_actual_matches_and_retries_only_unmatched():
+    from unittest.mock import Mock
+    rows = [{'code': '000001', 'name': '甲'}, {'code': '600001', 'name': '乙', 'why_fallback': '证据'}]
+    writer = Mock(side_effect=['[{"code":"000001.SZ","why":"解释"},{"code":"600999","why":"串票"}]', TimeoutError()])
+    matches = hbs.generate_reasons(rows, generate=writer)
+    assert matches == {'000001': '解释'} and writer.call_count == 2
+    assert '000001' not in writer.call_args.args[0].split('证据：')[-1]
+    result = hbs.attach_reasons({'rows': rows[:1], 'up_rows': rows[1:]}, matches)
+    assert hbs.reason_coverage({**result, 'reason_status': 'ok'}) == {
+        'reason_total': 2, 'reason_matched': 1, 'reason_fallback': 1, 'reason_status': 'partial',
+    }
+    assert hbs.attach_reasons(result, {'600999': '串票'})['reason_status'] == 'missing'
+    assert hbs.parse_reasons('[{"name":"甲","why":"解释"}]', rows) == matches
+    assert not hbs.parse_reasons('[{"code":"甲","why":"解释"}]', rows + [{'name': '甲', 'code': '600002'}])
+
+
+def test_blank_explanations_do_not_count_as_ai_or_evidence():
+    coverage = hbs.reason_coverage({'rows': [{'why_src': 'ai', 'why': '  '}, {'why_src': 'evidence', 'why': None}]})
+    assert coverage == {'reason_total': 2, 'reason_matched': 0, 'reason_fallback': 0, 'reason_status': 'missing'}

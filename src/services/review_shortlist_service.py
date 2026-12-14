@@ -67,6 +67,30 @@ def _candidates(day: str, sections: dict[str, Any]) -> list[dict[str, Any]]:
                     evidence.append(row['stage'])
                 if row.get('is_limit_up') and not any(fact.startswith('涨停') for fact in evidence):
                     evidence.append('当日涨停')
+    catalysts = sections.get('stock_catalysts') or {}
+    if catalysts.get('as_of') == day:
+        for clue in catalysts.get('rows') or []:
+            item = by_code.get(clue.get('code'))
+            if not item or not item['evidence']:
+                continue
+            events = clue.get('events') or []
+            primary = next((e for e in events if e['event_id'] == clue.get('primary_event_id')), None)
+            if primary:
+                age = '旧题材' if primary['timing'] == 'old' else '前置'
+                level = {'official': '公告', 'reply': '公司回复', 'media': '媒体报道'}[primary['evidence_level']]
+                kind = {'company': '公司', 'policy': '政策', 'industry': '行业'}[primary['event_type']]
+                item['evidence'].append(f'{age}{kind}线索（{level}）')
+            elif clue.get('driver_type') == 'sector':
+                item['evidence'].append('同题材联动，个股催化未确认')
+            elif clue.get('post_hoc_event_ids'):
+                item['risks'].append('后续报道不能解释启动')
+            elif any(e['actionable'] and not e['counter'] and e['relation'] == 'direct' for e in events):
+                item['evidence'].append('有公司消息，未确认与上涨的先后')
+            if clue.get('counter_event_ids'):
+                item['risks'].append('有澄清或风险信息待核对')
+            # 只供本地指纹失效；对模型仅发送上面枚举生成的分类，不传标题、代码或 ID。
+            if events:
+                item['event_ids'] = [event['event_id'] for event in events]
     return [row for row in by_code.values() if row['evidence']]
 
 
@@ -103,6 +127,8 @@ def build_review_shortlist(
 
     path = cache_dir / f"shortlist_{day.replace('-', '')}.json"
     fingerprint = hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
+    for row in rows:
+        row.pop('event_ids', None)
     if path.is_file():
         try:
             saved = json.loads(path.read_text(encoding='utf-8'))

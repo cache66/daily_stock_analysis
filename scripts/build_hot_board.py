@@ -81,6 +81,7 @@ def main(argv=None) -> int:
         action="store_true",
         help="不抓个股业务画像（做什么 / 内外销；离线/调试用，已缓存的仍会带上）",
     )
+    parser.add_argument("--refresh-news", action="store_true", help="收盘后在热度归纳前更新两榜个股新闻")
     parser.add_argument("--no-ai", action="store_true", help="不调 LLM 归纳（只出数据快照）")
     parser.add_argument(
         "--if-older-than",
@@ -143,7 +144,14 @@ def main(argv=None) -> int:
         fetch_keywords=not args.no_keywords,
         fetch_business=not args.no_business,
     )
-    if not args.no_ai and payload.get("rows"):
+    has_rows = bool(payload.get("rows") or payload.get("up_rows"))
+    if not args.no_ai and has_rows:
+        # 只在显式生成当日榜单时补新闻，历史热度与行情日不能混用。
+        if args.refresh_news and args.as_of == date.today().isoformat():
+            from src.services.stock_discovery_service import refresh_stock_news
+
+            codes = [r["code"] for key in ("rows", "up_rows") for r in payload.get(key) or [] if r.get("code")]
+            payload.setdefault("warnings", []).extend(refresh_stock_news(codes, args.as_of, force=True))
         payload = attach_summary(payload, _summarize(payload))
         payload = attach_reasons(payload, _explain_rows(payload))
         macro_note, catalysts, macro_src = generate_macro(payload)
@@ -167,7 +175,7 @@ def main(argv=None) -> int:
         print("  --- AI 归纳 ---")
         for line in str(payload["ai_summary"]).splitlines():
             print(f"  {line}")
-    return 0 if payload.get("rows") else 1
+    return 0 if has_rows else 1
 
 
 if __name__ == "__main__":

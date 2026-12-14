@@ -47,6 +47,8 @@ MIN_WATCH_RET5 = 0.08
 
 # 交易所前缀：北交所（4/8 开头）没有连续性，波动又极端，一律不列
 BSE_PREFIXES = ("4", "8")
+STAR_PREFIXES = ("688", "689")
+SPARK_BARS_POINTS = 20
 
 
 def _cache_path(as_of: str) -> Path:
@@ -115,6 +117,58 @@ def _query_bars(as_of: str, db_path: Optional[Path], window_days: int = 60) -> L
         ).fetchall()
     finally:
         conn.close()
+
+
+def _load_spark_bars(
+    codes: Iterable[str], as_of: str, db_path: Optional[Path]
+) -> Dict[str, List[List[float]]]:
+    """给强势观察的前排补近 20 根 OHLC，画列表迷你日 K；读不到就空着。"""
+    wanted = sorted({str(code) for code in codes if code})
+    if not wanted:
+        return {}
+    path = Path(db_path or DEFAULT_DB)
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return {}
+    try:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(stock_daily)")}
+        close_expr = "coalesce(close_adj, close)" if "close_adj" in columns else "close"
+        high_expr = "coalesce(high_adj, high)" if "high_adj" in columns else "high"
+        low_expr = "coalesce(low_adj, low)" if "low_adj" in columns else "low"
+        placeholders = ", ".join("?" for _ in wanted)
+        rows = conn.execute(
+            f"""
+            select code, {close_expr} as close, {high_expr} as high,
+                   {low_expr} as low, coalesce(open, close) as open
+            from stock_daily
+            where code in ({placeholders}) and date <= ?
+            order by code, date desc
+            """,
+            (*wanted, as_of),
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    finally:
+        conn.close()
+
+    grouped: Dict[str, List[List[float]]] = {}
+    for code, close, high, low, open_ in rows:
+        code = str(code or "")
+        values = [_num(open_), _num(high), _num(low), _num(close)]
+        if not code or any(value is None or value <= 0 for value in values):
+            continue
+        bucket = grouped.setdefault(code, [])
+        if len(bucket) >= SPARK_BARS_POINTS:
+            continue
+        open_value, high_value, low_value, close_value = values
+        bucket.append([
+            round(open_value, 2),
+            round(max(high_value, open_value, close_value), 2),
+            round(min(low_value, open_value, close_value), 2),
+            round(close_value, 2),
+        ])
+    return {code: list(reversed(items)) for code, items in grouped.items()}
 
 
 def _load_names() -> Dict[str, str]:
@@ -203,7 +257,7 @@ def build_strong_watch(
     """按近 5 日涨幅列出强势票，并补热榜/涨停/位置标注。"""
     limitations: List[str] = [
         "只按价格排（近 5 日涨幅），不含基本面与消息面；涨得多不等于还能涨。",
-        "已剔除北交所、ST/退市风险股、当日成交额低于 %.1f 亿的票，避免流动性陷阱。"
+        "已剔除北交所、科创板、ST/退市风险股、当日成交额低于 %.1f 亿的票，避免流动性陷阱。"
         % (min_amount / 1e8),
         "「离 20 日高点」= 收盘价 / 最近 20 日最高价 - 1，越接近 0 说明就在高位。",
         "热榜标注来自当日热榜快照，没标注只代表今天还没人搜它，不代表更差。",
@@ -242,7 +296,7 @@ def build_strong_watch(
         _bars,
     ) in raw:
         code = str(code or "")
-        if not code or code.startswith(BSE_PREFIXES):
+        if not code or code.startswith(BSE_PREFIXES) or code.startswith(STAR_PREFIXES):
             continue
         if last_date != as_of:
             continue
@@ -296,6 +350,9 @@ def build_strong_watch(
     watch = [row for row in rows if row not in leaders and row["ret5"] >= MIN_WATCH_RET5]
     picked = watch[: max(1, int(top))]
     picked_leaders = leaders[: max(1, int(top))]
+    spark_bars = _load_spark_bars(
+        [row["code"] for row in picked + picked_leaders], as_of, db_path
+    )
 
     def _round(row: Dict[str, Any]) -> Dict[str, Any]:
         return {
@@ -306,6 +363,7 @@ def build_strong_watch(
             "gap_to_high20": None
             if row["gap_to_high20"] is None
             else round(row["gap_to_high20"], 4),
+            "spark_bars": spark_bars.get(row["code"], []),
         }
 
     return {

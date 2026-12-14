@@ -126,7 +126,7 @@ def _fetch_stock_news_frame(code: str):
 
     return akshare_call_with_timeout_retry(
         ak.stock_news_em,
-        symbol=str(code).zfill(6),
+        symbol=str(code).zfill(6) if str(code).isdigit() else code,
         timeout=STOCK_NEWS_REQUEST_TIMEOUT,
         call_name=f"ak.stock_news_em:{code}",
         attempts=1,
@@ -194,14 +194,22 @@ def fetch_stock_news(code: str, *, as_of: str, force: bool = False) -> dict[str,
             "as_of": as_of,
             "fetched_on": as_of,
             "status": "failed",
-            "reason": f"{type(exc).__name__}: {exc}",
+            "reason": type(exc).__name__,
         }
-    merged = _merge_stock_news(fresh, cached.get("items") or [], as_of)
+    # 滚动合并不能把次日新抓到的旧闻伪装成复盘日已经采到的材料。
+    fetched_at = datetime.now().isoformat(timespec="seconds")
+    previous = cached.get("items") or []
+    for row in previous:
+        row.setdefault("first_seen_at", cached.get("fetched_at") or cached.get("fetched_on"))
+    first_seen = {(r.get("title"), r.get("date")): r.get("first_seen_at") for r in previous}
+    for row in fresh:
+        row["first_seen_at"] = first_seen.get((row["title"], row["date"])) or fetched_at
+    merged = _merge_stock_news(fresh, previous, as_of)
     payload = {
         "code": str(code).zfill(6),
         "as_of": as_of,
         "fetched_on": as_of,
-        "fetched_at": datetime.now().isoformat(timespec="seconds"),
+        "fetched_at": fetched_at,
         "status": "ok" if merged else "empty",
         "reason": "" if merged else "近30日无个股新闻",
         "items": merged,
@@ -233,6 +241,9 @@ def refresh_stock_news(
                 f"剩余 {len(unique) - index} 只留待下次"
             )
             break
+        cached = _read(_stock_news_path(code)) if not force else {}
+        if cached.get("fetched_on") == as_of and cached.get("status") in ("ok", "empty"):
+            continue
         payload = fetch_stock_news(code, as_of=as_of, force=force)
         # 没有新闻是正常缺口，只有抓取失败才写进首页限制，避免几十条空结果刷屏。
         if payload.get("status") == "failed":

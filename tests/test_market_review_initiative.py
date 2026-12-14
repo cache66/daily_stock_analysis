@@ -75,3 +75,38 @@ def test_annotate_sorts_by_initiative_and_uses_market_cap_snapshot(monkeypatch) 
     assert result["limit_up"][0]["float_mv"] == 30.0 * 1e8
     assert result["limit_up_sort"] == "initiative"
     assert result["float_mv_source"]
+
+
+def test_pool_index_survives_display_truncation_and_disk_reload(tmp_path, monkeypatch):
+    day = '2026-12-11'
+    monkeypatch.setattr(review, 'CACHE_DIR', tmp_path)
+    monkeypatch.setattr(review, 'average_amount', lambda *a, **kw: {})
+    pools = {
+        'limit_up': [{'code': str(600000+i), 'float_mv': 1e8, 'name': f'股票{i}'} for i in range(57)],
+        'broken': [{'code': str(300000+i)} for i in range(42)], 'limit_down': [],
+    }
+    monkeypatch.setattr(review, '_fetch_pools', lambda day: pools)
+    monkeypatch.setattr(review, '_board_quotes', lambda day: {'quotes': {}})
+    fresh = review.build_market_review(day)
+    cached = review.build_market_review(day)
+    assert len(cached['limit_up']) == len(cached['broken']) == 40
+    assert len(cached['pool_index']) == 99
+    assert cached['pool_index'] == fresh['pool_index']
+    assert cached['pool_index']['600056']['name'] == '股票56'
+    assert cached['pool_index']['300041']['kind'] == 'broken'
+    only_broken = review._annotate_limit_up({'broken': pools['broken']}, day)
+    assert len(only_broken['pool_index']) == 42
+
+
+def test_home_cache_only_has_no_network_path(tmp_path, monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError('unexpected network')
+    monkeypatch.setattr(review, 'CACHE_DIR', tmp_path)
+    monkeypatch.setattr(review, '_local_approx', lambda day: {'broken': [{'code': '600001'}]})
+    monkeypatch.setattr(review, '_fetch_pools', forbidden)
+    monkeypatch.setattr(review, '_refresh_cached_board', forbidden)
+    monkeypatch.setattr(review, '_board_quotes', forbidden)
+    result = review.build_market_review('2026-12-11', cache_only=True)
+    assert result['source'] == 'local_daily_approx' and not list(tmp_path.iterdir())
+    review._save_cache('2026-12-11', result)
+    assert review.build_market_review('2026-12-11', cache_only=True)['pool_index']['600001']['kind'] == 'broken'

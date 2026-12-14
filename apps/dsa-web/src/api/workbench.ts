@@ -121,6 +121,8 @@ export type WorkbenchStrongRow = {
   hot_board?: string | null;
   hot_rank?: number | null;
   hot_keyword?: string | null;
+  /** 近 20 个交易日 OHLC，[open, high, low, close] */
+  spark_bars?: Array<[number, number, number, number]>;
 };
 
 export type WorkbenchStrongWatch = {
@@ -162,6 +164,66 @@ export type WorkbenchFocusRow = {
   in_structure?: boolean;
   /** 超额为正但 MA20 缺失：结构未确认，且不计结构分 */
   structure_missing_ma20?: boolean;
+};
+
+export type CatalystEvent = {
+  event_id: string;
+  title: string;
+  url: string | null;
+  source: string;
+  published_at: string;
+  first_seen_at: string;
+  occurred_at?: string | null;
+  evidence_level: 'official' | 'reply' | 'media';
+  fact_status: 'replied' | 'announced' | 'reported' | 'unverified';
+  relation: 'direct' | 'mention' | 'sector';
+  counter: boolean;
+  risk_context?: string | null;
+  timings: Array<'before' | 'old' | 'after' | 'during' | 'uncertain' | 'background'>;
+};
+
+export type CatalystStock = {
+  code: string;
+  name: string;
+  tags: string[];
+  group: string;
+  mode: 'ai' | 'rules';
+  driver_type: 'company' | 'industry' | 'policy' | 'sector' | 'unknown';
+  unknown_reason?: string;
+  primary_event_id: string | null;
+  secondary_event_ids: string[];
+  counter_event_ids: string[];
+  post_hoc_event_ids: string[];
+  events: CatalystEvent[];
+  follow: Array<{ day: string; offset: number; event_ids: string[] }>;
+  window_missing?: boolean;
+  windows: Array<{
+    kind: string;
+    start: string;
+    end: string;
+    first_seal?: string | null;
+    change_pct?: number | null;
+    history_limited: boolean;
+    candidate_event_ids: string[];
+  }>;
+};
+
+export type StockCatalystReview = {
+  as_of: string;
+  coverage: {
+    total: number;
+    limit_up: number;
+    ai_total: number;
+    ai_matched: number;
+    ai_skipped: number;
+    with_primary: number;
+    with_official: number;
+    only_later: number;
+    without_evidence: number;
+    news_checked: number;
+    errors: string[];
+  };
+  rows: CatalystStock[];
 };
 
 export type WorkbenchShortlist = {
@@ -336,8 +398,11 @@ export type WorkbenchHotBoard = {  status: string;
   rows?: WorkbenchHotBoardRow[];
   up_rows?: WorkbenchHotBoardRow[];
   hot_concepts?: Array<{ concept: string; count: number }>;
-  /** 逐只原因是否生成成功（missing = 只有证据原文，没有 AI 句） */
-  reason_status?: 'ok' | 'missing' | string;
+  /** 按两榜实际有解释的行数计，不按模型是否有返回计。 */
+  reason_status?: 'ok' | 'partial' | 'missing';
+  reason_total?: number;
+  reason_matched?: number;
+  reason_fallback?: number;
   /** 板块级催化：为什么这条线在热（政策 / 外部限制 / 产业景气） */
   macro_note?: string | null;
   macro_status?: 'ok' | 'missing' | string;
@@ -1112,6 +1177,7 @@ export type WorkbenchHome = {
     /** 今日聚焦池：注意力 × 资金 × 结构三线交集，只出 10~15 只 */
     focus_pool?: WorkbenchFocusPool;
     review_shortlist?: WorkbenchShortlist;
+    stock_catalysts?: StockCatalystReview;
     /** 炸板跟踪摘要（只读缓存，不触发计算；明细在独立页面） */
     broken_followup_brief?: WorkbenchBrokenFollowupBrief;
     news?: WorkbenchNews;
@@ -1355,6 +1421,16 @@ export type WorkbenchTriggerItem = {
   drop_pct?: number;
   drop_days?: number;
   peak_age_days?: number;
+  /** sharp_drop：下跌过程中的失败反弹（低点反弹 ≥6%、次一交易日收跌） */
+  rebound_flags?: string[];
+  rebound_note?: string | null;
+  failed_rebound_pct?: number | null;
+  failed_rebound_date?: string | null;
+  failed_rebound_next_day_pct?: number | null;
+  /** sharp_drop：连续小阳线（修复过程） */
+  small_yang_days?: number;
+  small_yang_pct?: number | null;
+  small_yang_start_date?: string | null;
   /** crash_stall：起涨段最大连板 / 5 日最大涨幅（limit_up_days 见下方通用字段） */
   max_limit_up_streak?: number;
   max_5d_gain_pct?: number;
@@ -1397,6 +1473,8 @@ export type WorkbenchTriggerItem = {
   stage?: string;
   /** 近 30 个交易日收盘价（迷你 K 线用，只做视觉参考） */
   spark?: number[];
+  /** sharp_drop：近 30 个交易日 OHLC，[open, high, low, close]，不带日期 */
+  spark_bars?: Array<[number, number, number, number]>;
   /** slow_climb（小涨连绵）：涨跌天数占比 / 波动 / 回撤 / 收回 / 均线 / 阶段 / 龙虎榜 / 大盘环境 */
   up_day_ratio?: number;
   median_abs_ret?: number;
@@ -1598,7 +1676,10 @@ export const workbenchApi = {
   /** 按需重抓当日快讯（收盘后新闻还在更新） */
   async refreshStockNews(
     date?: string,
-  ): Promise<{ ok: boolean; as_of: string; total?: number; sources?: string[]; failures?: string[]; reason?: string }> {
+  ): Promise<{
+    ok: boolean; as_of: string; total?: number; sources?: string[]; failures?: string[]; reason?: string;
+    stock_news?: WorkbenchStockNews;
+  }> {
     const { data } = await apiClient.post('/api/v1/workbench/stock-news/refresh', null, {
       params: { ...(date ? { date } : {}) },
     });

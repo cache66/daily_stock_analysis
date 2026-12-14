@@ -34,6 +34,7 @@ def _is_bse(code: Any) -> bool:
     用户口径（2026-12-01）：「所有股票显示里面，不统计，不需要显示北交股票」。
     所以直接在**建池时**剔除：涨停/炸板/跌停家数、封板率、连板梯队、板块分布
     全部跟着变，而不是只在前端藏行（否则卡片标题的 65 家会和表里的 39 行对不上）。
+    2026-12-13 起同时剔除科创板（688/689）。
     """
     text = str(code or "").strip().upper()
     if "." in text:
@@ -44,8 +45,18 @@ def _is_bse(code: Any) -> bool:
     return text.startswith(("4", "8")) or text.startswith("920")
 
 
-def _drop_bse(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    return [row for row in rows if not _is_bse(row.get("code"))]
+def _is_star(code: Any) -> bool:
+    """科创板（688/689 开头）。每日复盘口径：全部模块不展示。"""
+    text = str(code or "").strip().upper()
+    if "." in text:
+        text = text.split(".", 1)[0]
+    if len(text) > 6 and text[:2] in ("SZ", "SH", "BJ"):
+        text = text[2:]
+    return text.zfill(6).startswith(("688", "689"))
+
+
+def _drop_excluded(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return [row for row in rows if not _is_bse(row.get("code")) and not _is_star(row.get("code"))]
 
 # 主动性打分：只描述「当天封得早不早、量放没放、换手够不够」，不是买卖结论
 AMOUNT_RATIO_WINDOW = 5  # 量比基准：事件日之前 5 个交易日均额
@@ -402,6 +413,7 @@ def _pool_index(limit_up: List[Dict[str, Any]], broken: List[Dict[str, Any]]) ->
                 continue
             index[code] = {
                 "kind": kind,
+                "name": row.get("name"),
                 "boards": row.get("boards"),
                 "limit_stat": row.get("limit_stat"),
                 "industry": row.get("industry"),
@@ -423,6 +435,12 @@ def _annotate_limit_up(
     老缓存没有流通市值/换手率时只降级对应分项，不丢整张表；均额取不到时量比记缺失。
     """
     rows = [dict(row) for row in payload.get("limit_up") or []]
+    broken = payload.get("broken") or []
+    # 缓存命中时两张展示榜都可能已截断，只更新可见行，保留榜外索引。
+    index = dict(payload.get("pool_index") or {})
+    payload["pool_index"] = index
+    payload["broken"] = broken[:limit]
+    index.update(_pool_index([], broken))
     if not rows:
         return payload
     codes = [str(row.get("code") or "") for row in rows if row.get("code")]
@@ -454,7 +472,7 @@ def _annotate_limit_up(
             -(float(item.get("amount") or 0)),
         )
     )
-    payload["pool_index"] = _pool_index(rows, payload.get("broken") or [])
+    index.update(_pool_index(rows, []))
     payload["limit_up"] = rows[:limit]
     payload["limit_up_sort"] = "initiative"
     payload["initiative_rule"] = (
@@ -758,19 +776,23 @@ def _refresh_cached_board(cached: Dict[str, Any], as_of: str) -> Dict[str, Any]:
     return patched
 
 
-def build_market_review(as_of: str, *, refresh: bool = False) -> Dict[str, Any]:
+def build_market_review(as_of: str, *, refresh: bool = False, cache_only: bool = False) -> Dict[str, Any]:
     cached = None if refresh else _load_cache(as_of)
     if cached:
-        return _annotate_limit_up(_refresh_cached_board(cached, as_of), as_of)
+        return _annotate_limit_up(cached if cache_only else _refresh_cached_board(cached, as_of), as_of)
 
-    try:
-        pools = _fetch_pools(as_of)
-        source = "eastmoney_zt_pool"
-        status = "ok"
-        limitations: List[str] = []
-        if not pools["limit_up"] and not pools["broken"]:
-            raise RuntimeError("东财涨停池为空")
-    except Exception as exc:  # noqa: BLE001 - 取数失败降级为本地近似
+    pools = None
+    reason = "无当日复盘缓存，仅读本地日线"
+    if not cache_only:
+        try:
+            fetched = _fetch_pools(as_of)
+            if fetched["limit_up"] or fetched["broken"]:
+                pools = fetched
+            else:
+                reason = "东财涨停池为空"
+        except Exception as exc:  # noqa: BLE001 - 取数失败降级为本地近似
+            reason = f"东财涨停池不可用：{type(exc).__name__}"
+    if pools is None:
         approx = _local_approx(as_of)
         pools = {
             "limit_up": approx.get("limit_up") or [],
@@ -779,12 +801,16 @@ def build_market_review(as_of: str, *, refresh: bool = False) -> Dict[str, Any]:
         }
         source = "local_daily_approx"
         status = "limited"
-        limitations = [str(approx.get("reason") or exc)]
+        limitations = [str(approx.get("reason") or reason)]
+    else:
+        source = "eastmoney_zt_pool"
+        status = "ok"
+        limitations = []
 
-    limit_up = _drop_bse(pools["limit_up"])
-    broken = _drop_bse(pools["broken"])
-    limit_down = _drop_bse(pools["limit_down"])
-    quotes_payload = _board_quotes(as_of)
+    limit_up = _drop_excluded(pools["limit_up"])
+    broken = _drop_excluded(pools["broken"])
+    limit_down = _drop_excluded(pools["limit_down"])
+    quotes_payload = (_load_board_cache(as_of) or {}) if cache_only else _board_quotes(as_of)
     if not isinstance(quotes_payload, dict):
         quotes_payload = {"source": None, "quotes": {}, "reason": "板块行情返回为空"}
     quotes = quotes_payload.get("quotes") or {}
@@ -822,7 +848,7 @@ def build_market_review(as_of: str, *, refresh: bool = False) -> Dict[str, Any]:
         },
         "ladder": ladder,
         "limit_up": limit_up,
-        "broken": sorted(broken, key=lambda item: -(float(item.get("break_count") or 0)))[:40],
+        "broken": sorted(broken, key=lambda item: -(float(item.get("break_count") or 0))),
         "industry_limit_up": _industry_distribution(limit_up, "industry"),
         "industry_broken": _industry_distribution(broken, "industry"),
         "board_source": board_source,

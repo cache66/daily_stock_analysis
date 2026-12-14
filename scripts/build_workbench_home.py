@@ -26,8 +26,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="预生成工作台首页缓存")
     parser.add_argument("--date", help="交易日 YYYY-MM-DD，默认取 stock_daily 最新交易日")
     parser.add_argument("--print", dest="do_print", action="store_true", help="打印摘要")
-    parser.add_argument("--refresh-companies", action="store_true", help="按缓存有效期补热榜/涨停公司业务、三期业绩和个股新闻；历史日只读缓存")
-    parser.add_argument("--ai-shortlist", action="store_true", help="为当日复盘生成 AI 初筛，已有相同候选快照时复用")
+    parser.add_argument("--refresh-companies", action="store_true", help="补公司资料、候选新闻及披露证据；历史日只读缓存")
+    parser.add_argument("--ai-shortlist", action="store_true", help="为当日复盘选择催化证据并生成 AI 初筛，相同输入复用")
     parser.add_argument("--dump", help="把完整载荷（含 company_clues）另存为指定 JSON，便于下载/核对")
     args = parser.parse_args()
 
@@ -36,6 +36,9 @@ def main() -> int:
     from api.v1.endpoints.workbench import _build_home_payload
 
     payload = _build_home_payload(args.date, refresh_companies=args.refresh_companies, ai_shortlist=args.ai_shortlist)
+    coverage = payload["sections"]["stock_catalysts"]["coverage"]
+    print(f"[workbench-home] catalysts={coverage['with_primary']}/{coverage['total']} "
+          f"AI={coverage['ai_matched']}/{coverage['ai_total']} gaps={len(coverage['errors'])}")
     shortlist = payload["sections"]["review_shortlist"]
     print(f"[workbench-home] shortlist={shortlist['mode']} rows={len(shortlist['rows'])}/{shortlist['candidate_count']}")
     if args.dump:

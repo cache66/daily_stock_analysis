@@ -10,7 +10,7 @@
 - ``slide_stall``：**长期跌太多后跌不动**（40 日回撤 ≤ -45%、20 日阴跌、当日小 K 线止跌）；
   只有小盘 + 高换手才列——大盘/机构股跌得再多也弹不动。
 - ``sharp_drop``：**短期急跌榜（纯展示）**——从近 N 日最高收盘到今跌了多少、用了几个交易日，
-  5 个交易日内跌破 20% 即入榜，按跌速（跌幅 ÷ 天数）排序；不等止跌、不判反弹，
+  5 个交易日内跌破 20% 即入榜，按扫描日未修复跌幅优先、再看时间排序；不等止跌、不判反弹，
   也不做市值/换手/事件过滤，是不是机会由人判断。
 - ``stall``：横盘/跌不动（≥10 天、区间振幅 ≤5%、近 3 日没再创新低），且要求「能动」：
   剔除券商/银行/保险等金融名，以及建筑/煤炭/钢铁/水泥/地产等行业；流通 <100 亿
@@ -98,7 +98,8 @@ LIMIT_UP_PCT_BY_BOARD = {"main": 9.5, "chinext": 19.5, "star": 19.5, "bse": 29.5
 # 涨停波段相似度的默认模板（用户口径：九阳股份 / 冰山冷热 的图形）
 DEFAULT_WAVE_TEMPLATES = ("002242", "000530")
 MIN_WAVE_BARS = 61  # 量能要 20 日均额 / 60 日均额，至少 61 根
-SPARK_POINTS = 30  # 列表里的迷你 K 线点数（收盘价）
+SPARK_POINTS = 30  # 小涨连绵的收盘折线点数
+SPARK_BARS_POINTS = 20  # 列表里的每日 OHLC 蜡烛数：少一点，单根更容易看清
 
 
 def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
@@ -408,6 +409,24 @@ def _price_move(bars: Sequence[Dict[str, Any]], start: int, end: int, pct: float
     }
 
 
+def _spark_bars(bars: Sequence[Dict[str, Any]]) -> List[List[float]]:
+    """给列表用的每日 OHLC，仅最后 ``SPARK_BARS_POINTS`` 根；不带日期，避免页面显示时间轴。"""
+    result: List[List[float]] = []
+    for bar in bars[-SPARK_BARS_POINTS:]:
+        close = float(bar.get("close") or 0.0)
+        if close <= 0:
+            continue
+        open_ = float(bar.get("open") or close)
+        high = float(bar.get("high") or max(open_, close))
+        low = float(bar.get("low") or min(open_, close))
+        high = max(high, open_, close)
+        low = min(low, open_, close)
+        if low <= 0:
+            continue
+        result.append([round(open_, 2), round(high, 2), round(low, 2), round(close, 2)])
+    return result
+
+
 def detect_flow_dip(
     bars: Sequence[Dict[str, Any]],
     cfg: Dict[str, Any],
@@ -481,10 +500,11 @@ def detect_flow_dip(
 
 
 def sharp_drop_sort_key(item: Dict[str, Any]) -> Tuple[Any, ...]:
-    """短期急跌榜排序（2026-12-10 简化口径）。
+    """短期急跌榜排序（2026-12-13 用户口径）。
 
-    用户口径：短期跌幅越大、用时越短越优；快速拉升只是同等跌速下的加分项，
-    不能压过「2 天跌 20%」这种更急的走势。
+    先看扫描日仍未修复的跌幅（从局部高点到现在越深越前），再看到今天的时间
+    （越短越前），最后才看跌破 20% 那段跌速、起涨幅度和代码。这样不会把
+    「急跌后已经修复」的票排在「仍在深跌」的票前面。
     """
     speed = item.get("crash_speed_pct_per_day")
     if speed is None:
@@ -492,9 +512,11 @@ def sharp_drop_sort_key(item: Dict[str, Any]) -> Tuple[Any, ...]:
     fast = 0 if item.get("fast_rise") else 1
     return (
         0,
+        item.get("drop_pct") or 0.0,
+        int(item.get("peak_age_days") or 0),
+        item.get("breach_drop_pct") or 0.0,
         -float(speed),
         fast,
-        item.get("drop_pct") or 0.0,
         -(item.get("run_up_pct") or 0.0),
         item["code"],
     )
@@ -515,6 +537,98 @@ def decline_sort_key(item: Dict[str, Any]) -> Tuple[Any, ...]:
     return (item.get("bounce_state") == "失效", move["pct_per_day"], *tie, move["change_pct"], item["code"])
 
 
+def _sharp_drop_repair(
+    bars: Sequence[Dict[str, Any]], peak_index: int, cfg: Dict[str, Any]
+) -> Dict[str, Any]:
+    """标记下跌过程中的失败反弹和连续小阳线。
+
+    - 失败反弹：从阶段低点反弹 ≥ ``rebound_pct_min``（默认 6%），次一交易日
+      收跌；说明反弹没有延续，仍在下跌；
+    - 小阳修复：连续 ≥ ``small_yang_days_min``（默认 3）根收红、单日涨幅不超过
+      ``small_yang_max_gain_pct``（默认 3%）；只描述可能的修复过程，不判断反转。
+    """
+    rebound_min = float(cfg.get("rebound_pct_min") or 6.0)
+    rebound_window = max(1, int(cfg.get("rebound_window_days") or 5))
+    small_min = max(1, int(cfg.get("small_yang_days_min") or 3))
+    small_max = float(cfg.get("small_yang_max_gain_pct") or 3.0)
+    closes = [float(bar.get("close") or 0.0) for bar in bars]
+    opens = [float(bar.get("open") or bar.get("close") or 0.0) for bar in bars]
+
+    failed = None
+    last_high = peak_index
+    for low_index in range(peak_index + 1, len(bars) - 1):
+        if low_index <= last_high:
+            continue
+        low = closes[low_index]
+        if low <= 0:
+            continue
+        end = min(len(bars), low_index + rebound_window + 1)
+        high_index = max(range(low_index + 1, end), key=lambda index: closes[index], default=None)
+        if high_index is None or high_index + 1 >= len(bars):
+            continue
+        high = closes[high_index]
+        gain = (high / low - 1.0) * 100.0
+        if gain < rebound_min or high <= 0:
+            continue
+        next_pct = (closes[high_index + 1] / high - 1.0) * 100.0
+        if next_pct >= 0:
+            continue
+        failed = {
+            "low_date": bars[low_index].get("date"),
+            "high_date": bars[high_index].get("date"),
+            "gain_pct": round(gain, 2),
+            "next_day_pct": round(next_pct, 2),
+        }
+        last_high = high_index
+
+    best_days = 0
+    best_pct = 0.0
+    best_start = None
+    streak = 0
+    streak_start = None
+    for index in range(peak_index + 1, len(bars)):
+        close = closes[index]
+        gain = (close / closes[index - 1] - 1.0) * 100.0 if closes[index - 1] > 0 else 0.0
+        if close > opens[index] and 0 < gain <= small_max:
+            if streak == 0:
+                streak_start = index
+            streak += 1
+            if streak > best_days:
+                best_days = streak
+                best_start = streak_start
+                best_pct = (close / closes[streak_start - 1] - 1.0) * 100.0 if closes[streak_start - 1] > 0 else 0.0
+        else:
+            streak = 0
+            streak_start = None
+
+    flags = []
+    notes = []
+    if failed:
+        flags.append("failed_rebound")
+        notes.append(
+            f"反弹失败：{str(failed['low_date'] or '')[5:]} 低点 → "
+            f"{str(failed['high_date'] or '')[5:]} 反弹 +{failed['gain_pct']}% 后，"
+            f"次一交易日 {failed['next_day_pct']}%"
+        )
+    if best_days >= small_min:
+        flags.append("small_yang_repair")
+        notes.append(
+            f"小阳修复：连续 {best_days} 日收红，累计 +{best_pct:.2f}%"
+            f"（{str(bars[best_start].get('date') if best_start is not None else '')[5:]} 起）"
+        )
+
+    return {
+        "rebound_flags": flags,
+        "rebound_note": "；".join(notes) if notes else None,
+        "failed_rebound_pct": failed["gain_pct"] if failed else None,
+        "failed_rebound_date": failed["high_date"] if failed else None,
+        "failed_rebound_next_day_pct": failed["next_day_pct"] if failed else None,
+        "small_yang_days": best_days,
+        "small_yang_pct": round(best_pct, 2) if best_days else None,
+        "small_yang_start_date": bars[best_start].get("date") if best_start is not None else None,
+    }
+
+
 def detect_sharp_drop(
     bars: Sequence[Dict[str, Any]],
     cfg: Dict[str, Any],
@@ -528,7 +642,8 @@ def detect_sharp_drop(
     - 当前至少比高点低 10%；
     - 5 个交易日内跌破 20% 即进榜（不再设 3/4/5 天 25%/30%/35% 阶梯）；
     - 按 ``exclude_boards`` 剔除指定板块（当前剔除科创板 ``star``）；
-    - 按跌速排序：跌破 20% 当天的跌幅 / 所用天数，越快越靠前；
+    - 排序先看扫描日仍未修复的跌幅（越深越前），再看高点到今天的时间（越短越前），
+      最后才看跌破 20% 那段跌速；不再让「跌得快但已经修复」压过「仍在深跌」；
     - 展示 1~5 日逐日跌幅、第几天跌破 20%、跌速、起涨幅度；
     - 慢慢阴跌（例如几个月跌 30%）不会进榜，交给长期下跌榜。
     """
@@ -607,6 +722,7 @@ def detect_sharp_drop(
     if down_streak_days >= 2:
         down_streak_pct = (closes[-1] / closes[-1 - down_streak_days] - 1.0) * 100.0
 
+    repair = _sharp_drop_repair(bars, peak_index, cfg)
     return {
         "lookback_days": effective_lookback,
         "peak_close": round(peak, 2),
@@ -628,6 +744,8 @@ def detect_sharp_drop(
         "down_streak_days": down_streak_days,
         "down_streak_pct": round(down_streak_pct, 2) if down_streak_pct is not None else None,
         "nmc_yi": round(nmc_yi, 1) if nmc_yi else None,
+        "spark_bars": _spark_bars(bars),
+        **repair,
     }
 
 
@@ -1628,6 +1746,8 @@ def build_reason(item: Dict[str, Any]) -> str:
                 day_drops.append(f"{days}日 {value}%")
         if day_drops:
             parts.append(" / ".join(day_drops))
+        if item.get("rebound_note"):
+            parts.append(str(item["rebound_note"]))
         run_up = item.get("run_up_pct")
         if run_up is not None:
             suffix = "（快速拉升）" if item.get("fast_rise") else ""
@@ -1750,6 +1870,8 @@ def evaluate(
     board = classify_board(code, config)
     if board is None:
         return []
+    if board in {str(item) for item in (config.get("exclude_boards") or [])}:
+        return []
     closes = [bar.get("close") or 0.0 for bar in bars]
     lows = [bar.get("low") or bar.get("close") or 0.0 for bar in bars]
     amounts = [bar.get("amount") or 0.0 for bar in bars]
@@ -1761,6 +1883,7 @@ def evaluate(
         "board": board,
         "close": round(closes[-1], 2) if closes else None,
         "as_of": bars[-1].get("date"),
+        "spark_bars": _spark_bars(bars),
     }
 
     exclude_st = bool((config.get("crash_stall") or {}).get("exclude_st"))
@@ -2267,6 +2390,8 @@ def scan(
         board = classify_board(code, cfg)
         if board is None:
             continue
+        if board in {str(item) for item in (cfg.get("exclude_boards") or [])}:
+            continue
         cap = market_cap.nmc_yi(cap_rows, code) if cap_available else None
         sharp = detect_sharp_drop(bars, cfg.get("sharp_drop") or {}, cap, board=board)
         if not sharp:
@@ -2277,6 +2402,7 @@ def scan(
             "board": board,
             "close": round(bars[-1].get("close") or 0.0, 2),
             "as_of": bars[-1].get("date"),
+            "spark_bars": _spark_bars(bars),
         }
         buckets.setdefault("sharp_drop", []).append(dict(base, trigger="sharp_drop", **sharp))
 

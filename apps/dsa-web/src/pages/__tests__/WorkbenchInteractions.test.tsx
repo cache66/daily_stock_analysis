@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { TrackReviewTarget, WorkbenchHome, WorkbenchMethodDetail } from '../../api/workbench';
+import type { TrackReviewTarget, WorkbenchHome, WorkbenchMethodDetail, WorkbenchTriggerItem } from '../../api/workbench';
 
 const api = vi.hoisted(() => ({
   getHome: vi.fn(), refreshHotBoard: vi.fn(), refreshStockNews: vi.fn(), reviewTrack: vi.fn(), undoTrackReview: vi.fn(),
@@ -118,22 +118,33 @@ describe('⑩ 今日触发扫描', () => {
   it('显示同段跌幅、交易日、跌速和首尾，前五只沿用扫描顺序，展开可读完整理由', async () => {
     const payload = home();
     const move = { start_date: '2026-11-23', end_date: '2026-11-25', trading_days: 2, change_pct: -22, pct_per_day: -11 };
-    const rows = Array.from({ length: 6 }, (_, i) => ({
+    const rows: WorkbenchTriggerItem[] = Array.from({ length: 6 }, (_, i) => ({
       code: String(600106 - i), board: 'main', move, drop_pct: -18, why: `触发证据 ${i + 1}`,
     }));
+    rows[0] = {
+      ...rows[0],
+      why: '触发证据 1 · 反弹失败：12-09 低点 → 12-10 反弹 +10.01% 后，次一交易日 -7.67%',
+      rebound_flags: ['failed_rebound', 'small_yang_repair'],
+      rebound_note: '反弹失败：12-09 低点 → 12-10 反弹 +10.01% 后，次一交易日 -7.67%；小阳修复：连续 3 日收红',
+      spark_bars: [[10, 11, 9.5, 10.5], [10.5, 12, 10.2, 11.5], [11.5, 11.8, 10.1, 10.4]],
+    };
     payload.sections.trigger_scan = { status: 'ok', as_of: '2026-11-27', counts: { sharp_drop: 12 }, items: { sharp_drop: rows } };
     api.getHome.mockResolvedValue(payload);
     renderPage(<WorkbenchPage />, '/workbench');
     await openSection('⑩ 今日触发扫描');
-    expect(await screen.findByText(/短期急跌榜 · 跌速优先/)).toBeInTheDocument();
+    expect(await screen.findByText(/短期急跌榜 · 未修复跌幅优先/)).toBeInTheDocument();
     const row = screen.getByRole('link', { name: '600106' }).closest('li')!;
     const summary = row.querySelector('summary')!;
+    expect(row).toHaveTextContent('反弹失败');
+    expect(row).toHaveTextContent('小阳修复');
+    expect(screen.getByTestId('candle-spark')).toBeInTheDocument();
     expect(summary).toHaveTextContent('-22.00% / 2 个交易日 · 跌速 11.00%/日');
     expect(summary).toHaveTextContent('2026-11-23 至 2026-11-25；截至扫描日 -18.00%');
     expect(row.querySelector('details')).not.toHaveAttribute('open');
     fireEvent.click(summary);
     expect(row.querySelector('details')).toHaveAttribute('open');
-    expect(screen.getByText('触发证据 1')).toBeVisible();
+    expect(screen.getByText(/触发证据 1/)).toBeVisible();
+    expect(screen.getByText(/反弹失败：12-09/)).toBeVisible();
     expect(screen.queryByRole('link', { name: '600101' })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '显示全部 6 只' }));
     expect(screen.getByRole('link', { name: '600101' })).toBeVisible();
@@ -183,7 +194,13 @@ describe('每日复盘日期与快讯', () => {
   });
 
   it('pending空状态可刷新，失败原因不被加载清掉，重试成功才消除', async () => {
-    api.refreshStockNews.mockResolvedValueOnce({ ok: false, reason: '上游超时' }).mockResolvedValueOnce({ ok: true });
+    api.refreshStockNews.mockResolvedValueOnce({ ok: false, reason: '上游超时' }).mockResolvedValueOnce({
+      ok: true, as_of: '2026-11-30',
+      stock_news: {
+        status: 'ok', watched: 1, market_total: 1, matched: 1,
+        items: [{ title: '刷新后的快讯', source: '测试', polarity: '中性' }],
+      },
+    });
     renderPage(<WorkbenchPage />, '/workbench?date=2026-11-30');
     await openSection('个股快讯');
     fireEvent.click(await screen.findByRole('button', { name: '刷新快讯' }));
@@ -193,17 +210,20 @@ describe('每日复盘日期与快讯', () => {
     await waitFor(() => expect(api.getHome).toHaveBeenCalledTimes(2));
     expect(screen.getByRole('alert')).toHaveTextContent('上游超时');
     fireEvent.click(screen.getByRole('button', { name: '刷新快讯' }));
-    await waitFor(() => expect(api.getHome).toHaveBeenCalledTimes(3));
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+    expect(api.getHome).toHaveBeenCalledTimes(2);
+    expect(await screen.findByText('刷新后的快讯')).toBeInTheDocument();
     expect(api.refreshStockNews).toHaveBeenCalledWith('2026-11-30');
   });
 
   it('已有空快讯快照也能刷新；无关注对象时明确说明而不是反复重试', async () => {
     const payload = home();
-    payload.sections.stock_news = { status: 'ok', items: [], market_total: 100 };
+    payload.sections.stock_news = { status: 'empty', items: [], market_total: 100, watched: 1 };
     api.getHome.mockResolvedValueOnce(payload);
     const view = renderPage(<WorkbenchPage />, '/workbench');
     await openSection('个股快讯');
+    expect(await screen.findByText(/没有提到我在看的票/)).toBeInTheDocument();
+    expect(screen.queryByText('当日快讯未抓取')).not.toBeInTheDocument();
     expect(await screen.findByRole('button', { name: '刷新快讯' })).toBeEnabled();
     view.unmount();
     payload.sections.stock_news = { status: 'no_watchlist', items: [] };

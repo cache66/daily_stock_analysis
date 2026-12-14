@@ -200,20 +200,30 @@ def test_refresh_stock_news_merges_old_items_and_keeps_cache_on_failure(cache, m
     assert any(row["title"] == "旧闻" for row in failed["items"])
 
 
-@pytest.mark.parametrize("refresh", [False, True])
-def test_final_home_composition_attaches_clues_after_bse_filter(cache, monkeypatch, refresh):
+@pytest.mark.parametrize("refresh,historical", [(False, False), (True, False), (True, True)])
+def test_final_home_composition_attaches_clues_after_bse_filter(cache, monkeypatch, refresh, historical):
     from api.v1.endpoints import workbench
+    from data_provider import catalyst_disclosures
+    from src.services import market_event_service
+
+    today = date.today().isoformat()
+    day = "2020-01-02" if historical else today
+    should_fetch = refresh and not historical
+    monkeypatch.setattr(market_event_service, "EVENT_ARCHIVE_DIR", cache / "events")
+    monkeypatch.setattr(discovery, "_fetch_stock_news_frame", lambda keyword: pd.DataFrame())
+    disclosures = []
+    monkeypatch.setattr(catalyst_disclosures, "fetch", lambda kind, **kw: disclosures.append(kind) or [])
     for name in ("_methods_index", "_market_snapshot", "_data_coverage", "_research_observe", "_trigger_scan",
                  "_strategy_picks", "_strong_watch", "_focus_pool", "_broken_followup_brief", "_market_news",
                  "_stock_news", "_source_health", "_lhb", "_review_ledger", "_recent_breaks", "_longterm_changes"):
         monkeypatch.setattr(workbench, name, lambda *args, **kwargs: {})
-    monkeypatch.setattr(workbench, "_latest_trade_date", lambda *args: DAY)
+    monkeypatch.setattr(workbench, "_latest_trade_date", lambda *args: day)
     monkeypatch.setattr(workbench, "_complete_trade_date", lambda day: day)
     monkeypatch.setattr(workbench, "_todos", lambda day: [])
     monkeypatch.setattr(workbench, "_watch_codes", lambda *args: [])
     monkeypatch.setattr(workbench, "_receipt_summary", lambda day: {"has_receipts": True, "missing_steps": [], "failed": []})
-    selected = sections()
-    selected["hot_board"]["rows"].append({"code": "920001", "name": "北交所样本"})
+    selected = sections(day, hot_day=today)
+    selected["hot_board"]["rows"].append({"code": "920001", "name": "北交所样本", "why_src": "ai", "why": "样本"})
     monkeypatch.setattr(workbench, "_market_review", lambda day: selected["market_review"])
     monkeypatch.setattr(workbench, "_hot_board", lambda *args, **kw: selected["hot_board"])
     monkeypatch.setattr(workbench, "HOME_CACHE_DIR", cache / "workbench")
@@ -223,10 +233,15 @@ def test_final_home_composition_attaches_clues_after_bse_filter(cache, monkeypat
         refreshed.extend(row["code"] for row in value["hot_board"]["rows"])
         return ["公司业绩来源暂不可用，保留旧缓存"]
     monkeypatch.setattr(discovery, "refresh_company_sources", fake_refresh)
-    actual = workbench._build_home_payload(DAY, refresh_companies=refresh)
-    assert refreshed == ([CODE] if refresh else [])
+    actual = workbench._build_home_payload(day, refresh_companies=refresh)
+    assert refreshed == ([CODE] if should_fetch else [])
+    assert disclosures == (["notice", "contract", "cninfo", "reply"] if should_fetch else [])
+    assert actual["sections"]["hot_board"]["reason_total"] == 2
+    assert actual["sections"]["hot_board"]["reason_matched"] == 0
     assert "company_clues" in actual["sections"]["market_review"]["limit_up"][0]
-    disk = json.loads((cache / "workbench" / "home_20261202.json").read_text())
+    disk = json.loads((cache / "workbench" / f"home_{day.replace('-', '')}.json").read_text())
     assert disk["schema"] == workbench.HOME_CACHE_SCHEMA
-    assert disk["sections"]["hot_board"]["rows"][0]["company_clues"]["as_of"] == DAY
-    assert ("公司业绩来源暂不可用，保留旧缓存" in disk["limitations"]) is refresh
+    assert disk["sections"]["hot_board"]["rows"][0]["company_clues"]["as_of"] == today
+    assert ("公司业绩来源暂不可用，保留旧缓存" in disk["limitations"]) is should_fetch
+    if historical:
+        assert any("未联网回填" in note for note in disk["limitations"])

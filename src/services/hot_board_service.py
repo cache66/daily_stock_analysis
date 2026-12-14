@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import random
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -998,13 +999,14 @@ def attach_summary(payload: Dict[str, Any], summary: Optional[str]) -> Dict[str,
 REASON_PROMPT = """你在给 A 股短线交易者逐只解释「这只票今天为什么被搜」。
 
 每句话必须同时包含两块信息：
-1. 【今天的事实】今天最直接的触发：涨停/涨幅、龙虎榜净买、快讯标题、近 5 日涨幅（有哪个写哪个）；
+1. 【今天的事实】今天可观察的事实：涨停/涨幅、龙虎榜净买、快讯标题、近 5 日涨幅（有哪个写哪个）；
 2. 【概念标签】东财给它绑定的主要 2~3 个概念，例如「DeepSeek」「华为昇腾」「算力」。
    用户就是靠这个概念标签理解「为什么热」的（例：浙大网新 = 华为/DeepSeek/算力）。
    优先用「概念标签」里区分度高的题材，不要只挑热度最高的两个。
 
 硬规则：
 - 只能用我给的事实，禁止编造公告、业绩、订单、政策、机构观点；
+- 热度不等于上涨原因。报道、龙虎榜、概念只作关联，不得写成引发上涨的原因；
 - 没有消息就直接写「暂无消息」，不要用「市场关注」「资金青睐」这类空话；
 - 每只 ≤ 40 个汉字，中文标点；
 - 只输出 JSON 数组，不要解释文字：
@@ -1341,7 +1343,7 @@ def build_reason_prompt(rows: List[Dict[str, Any]], *, limit: int = 12) -> str:
     return REASON_PROMPT + "\n\n证据：\n" + json.dumps(packed, ensure_ascii=False)
 
 
-def parse_reasons(text: str) -> Dict[str, str]:
+def parse_reasons(text: str, candidates: Optional[List[Dict[str, Any]]] = None) -> Dict[str, str]:
     """从 LLM 输出里抠出 {code: why}；解析失败返回空（调用方退回证据原文）。"""
     raw = str(text or "").strip()
     start = raw.find("[")
@@ -1352,29 +1354,56 @@ def parse_reasons(text: str) -> Dict[str, str]:
         data = json.loads(raw[start : end + 1])
     except json.JSONDecodeError:
         return {}
+    names: Dict[str, set] = {}
+    codes = set()
+    for row in candidates or []:
+        code = normalize_code(row.get("code"))
+        codes.add(code)
+        name = str(row.get("name") or "").strip()
+        if name:
+            names.setdefault(name, set()).add(code)
     result: Dict[str, str] = {}
     for item in data if isinstance(data, list) else []:
         if not isinstance(item, dict):
             continue
-        code = normalize_code(item.get("code"))
-        why = str(item.get("why") or "").strip()
+        key = str(item.get("code") or item.get("name") or "").strip()
+        code = normalize_code(key)
+        if candidates is not None and (code not in codes or not re.fullmatch(
+                r"(?:SH|SZ|BJ)?[0-9]{1,6}(?:\.(?:SH|SZ|BJ))?", key, re.I)):
+            matches = names.get(key, set())
+            if len(matches) != 1:
+                continue
+            code = next(iter(matches))
+        why = item["why"].strip() if isinstance(item.get("why"), str) else ""
         if code and why:
             result[code] = why[:60]
     return result
 
 
+def reason_coverage(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """按实际展示行计算，兼容旧快照错误的 ok 标记。"""
+    rows = [row for key in ("rows", "up_rows") for row in payload.get(key) or []]
+    sources = [row.get("why_src") for row in rows if isinstance(row.get("why"), str) and row["why"].strip()]
+    matched = sources.count("ai")
+    return {
+        "reason_status": "missing" if not matched else "ok" if matched == len(rows) else "partial",
+        "reason_total": len(rows), "reason_matched": matched,
+        "reason_fallback": sources.count("evidence"),
+    }
+
+
 def attach_reasons(payload: Dict[str, Any], reasons: Optional[Dict[str, str]]) -> Dict[str, Any]:
     """把逐只「为什么热」写回 rows / up_rows；LLM 缺失时用证据原文兜底。"""
-    reasons = reasons or {}
+    reasons = {normalize_code(k): v.strip() for k, v in (reasons or {}).items() if isinstance(v, str) and v.strip()}
     for key in ("rows", "up_rows"):
         for row in payload.get(key) or []:
-            code = str(row.get("code") or "")
+            code = normalize_code(row.get("code"))
             row["why"] = reasons.get(code) or row.get("why_fallback")
             row["why_src"] = "ai" if code in reasons else ("evidence" if row.get("why") else None)
+    coverage = reason_coverage(payload)
     return {
-        **payload,
-        "reason_status": "ok" if reasons else "missing",
-        "reason_generated_at": datetime.now().isoformat(timespec="seconds") if reasons else None,
+        **payload, **coverage,
+        "reason_generated_at": datetime.now().isoformat(timespec="seconds") if coverage["reason_matched"] else None,
     }
 
 
@@ -1401,11 +1430,17 @@ def generate_reasons(
     reasons: Dict[str, str] = {}
     for start in range(0, len(rows), max(1, batch)):
         chunk = rows[start : start + max(1, batch)]
-        try:
-            text = writer(build_reason_prompt(chunk, limit=len(chunk)))
-        except Exception:  # noqa: BLE001 - 单批失败不影响其它批
-            continue
-        reasons.update(parse_reasons(str(text or "")))
+        for attempt in (1, 2):  # 只补一次未匹配的行，不覆盖已匹配结果
+            try:
+                text = writer(build_reason_prompt(chunk, limit=len(chunk)))
+                reasons.update(parse_reasons(text, chunk))
+                error = "未匹配" if text else "空响应"
+            except Exception as exc:  # 单批失败不影响其它批
+                error = type(exc).__name__
+            chunk = [row for row in chunk if normalize_code(row.get("code")) not in reasons]
+            if not chunk:
+                break
+            logger.warning("热榜解释 offset=%d attempt=%d missing=%d error=%s", start, attempt, len(chunk), error)
     return reasons
 
 

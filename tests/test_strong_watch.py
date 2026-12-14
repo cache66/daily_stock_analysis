@@ -47,7 +47,10 @@ def test_build_strong_watch_filters_and_sorts(tmp_path, monkeypatch):
     monkeypatch.setattr(
         sws,
         "_load_names",
-        lambda: {"000001": "平安银行", "000002": "ST 某某", "830001": "北交所票", "000003": "小票"},
+        lambda: {
+            "000001": "平安银行", "000002": "ST 某某", "830001": "北交所票",
+            "688001": "科创板票", "000003": "小票",
+        },
     )
     db = _make_db(
         tmp_path,
@@ -56,6 +59,7 @@ def test_build_strong_watch_filters_and_sorts(tmp_path, monkeypatch):
             "000001": (_flat(0.2, 22) + [3, 3, 3, 3, 3], 5e8),
             "000002": ([3] * 27, 5e8),
             "830001": ([5] * 27, 5e8),
+            "688001": ([5] * 27, 5e8),
             "000003": ([4] * 27, 1e7),  # 成交额太小
         },
     )
@@ -63,7 +67,11 @@ def test_build_strong_watch_filters_and_sorts(tmp_path, monkeypatch):
     codes = [row["code"] for row in payload["rows"]]
     assert "000002" not in codes, "ST 必须被剔除"
     assert "830001" not in codes, "北交所必须被剔除"
+    assert "688001" not in codes, "科创板必须被剔除"
     assert "000003" not in codes, "成交额地板必须生效"
+    assert len(payload["rows"][0]["spark_bars"]) == sws.SPARK_BARS_POINTS
+    for open_, high, low, close in payload["rows"][0]["spark_bars"]:
+        assert high >= max(open_, close) and low <= min(open_, close)
     assert payload["status"] == "ok"
     assert payload["coverage"]["scanned"] == 1
 

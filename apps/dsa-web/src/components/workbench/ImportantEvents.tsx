@@ -1,16 +1,7 @@
 import { Link } from 'react-router-dom';
 import type { WorkbenchMarketEvent, WorkbenchMarketEvents } from '../../api/workbench';
 import { Card } from '../common';
-
-function safeUrl(url: string | null): string | undefined {
-  if (!url) return undefined;
-  try {
-    const parsed = new URL(url);
-    return ['http:', 'https:'].includes(parsed.protocol) ? url : undefined;
-  } catch {
-    return undefined;
-  }
-}
+import { safeUrl } from '../../pages/workbenchDisplay';
 
 function changeText(value?: number | null): string {
   return value == null ? '未覆盖' : `${value > 0 ? '+' : ''}${value.toFixed(2)}%`;

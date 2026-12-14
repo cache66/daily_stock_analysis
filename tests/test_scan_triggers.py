@@ -292,26 +292,68 @@ def test_sharp_drop_uses_most_recent_qualifying_peak(config) -> None:
     assert hit["crash_speed_pct_per_day"] == pytest.approx(8.89, abs=0.05)
 
 
-def test_sharp_drop_sort_puts_fastest_crash_first() -> None:
-    """跌速优先：2 天 -20% 排在 5 天 -31% 前面；同速时快速拉升优先。"""
-    fast_2d = {
-        "code": "600001",
-        "crash_speed_pct_per_day": 10.0,
-        "fast_rise": False,
-        "drop_pct": -20.0,
-        "run_up_pct": 10.0,
-    }
-    slow_5d = {
-        "code": "600002",
-        "crash_speed_pct_per_day": 6.2,
-        "fast_rise": True,
-        "drop_pct": -31.0,
-        "run_up_pct": 100.0,
-    }
-    assert st.sharp_drop_sort_key(fast_2d) < st.sharp_drop_sort_key(slow_5d)
+def test_sharp_drop_marks_failed_rebound(config) -> None:
+    """反弹 ≥6% 后次一交易日收跌，标记反弹失败，但不改变入榜/排序。"""
+    closes = [92.0, 95.0, 100.0, 90.0, 84.0, 80.0, 86.0, 83.0, 81.0]
+    hit = st.detect_sharp_drop(_bars(closes), config["sharp_drop"], nmc_yi=50.0)
+    assert hit is not None
+    assert "failed_rebound" in hit["rebound_flags"]
+    assert hit["failed_rebound_pct"] == pytest.approx(7.5, abs=0.1)
+    assert hit["failed_rebound_next_day_pct"] == pytest.approx(-3.49, abs=0.1)
+    assert "反弹失败" in (hit["rebound_note"] or "")
+    assert hit["spark_bars"] and hit["spark_bars"][-1][3] == pytest.approx(81.0)
+    for open_, high, low, close in hit["spark_bars"]:
+        assert high >= max(open_, close) and low <= min(open_, close)
 
-    fast_rise_same_speed = {**fast_2d, "code": "600003", "fast_rise": True}
-    assert st.sharp_drop_sort_key(fast_rise_same_speed) < st.sharp_drop_sort_key(fast_2d)
+
+def test_sharp_drop_marks_small_yang_repair(config) -> None:
+    """连续 3 根小阳线标记为修复过程，不推断已经反转。"""
+    closes = [95.0, 100.0, 90.0, 80.0, 80.5, 81.2, 82.0, 81.0]
+    opens = [95.0, 100.0, 90.0, 80.0, 80.0, 80.4, 81.0, 82.0]
+    hit = st.detect_sharp_drop(_bars(closes, opens=opens), config["sharp_drop"], nmc_yi=50.0)
+    assert hit is not None
+    assert "small_yang_repair" in hit["rebound_flags"]
+    assert hit["small_yang_days"] == 3
+    assert hit["small_yang_pct"] == pytest.approx(2.5, abs=0.1)
+    assert "小阳修复" in (hit["rebound_note"] or "")
+    assert "反弹失败" not in (hit["rebound_note"] or "")
+
+
+def test_sharp_drop_sort_prefers_unrepaired_drop_then_short_time() -> None:
+    """先看扫描日仍未修复的跌幅，再看高点到今天的时间，最后才看跌速。"""
+    recovered_fast = {
+        "code": "600001", "drop_pct": -12.0, "peak_age_days": 3,
+        "breach_drop_pct": -25.0, "crash_speed_pct_per_day": 12.5,
+        "fast_rise": False, "run_up_pct": 10.0,
+    }
+    deep_older = {
+        "code": "600002", "drop_pct": -31.0, "peak_age_days": 7,
+        "breach_drop_pct": -31.0, "crash_speed_pct_per_day": 6.2,
+        "fast_rise": True, "run_up_pct": 100.0,
+    }
+    shallow_recent = {
+        "code": "600003", "drop_pct": -22.0, "peak_age_days": 3,
+        "breach_drop_pct": -22.0, "crash_speed_pct_per_day": 7.0,
+        "fast_rise": True, "run_up_pct": 50.0,
+    }
+    shallow_older = {
+        "code": "600004", "drop_pct": -22.0, "peak_age_days": 8,
+        "breach_drop_pct": -22.0, "crash_speed_pct_per_day": 7.0,
+        "fast_rise": True, "run_up_pct": 50.0,
+    }
+    assert st.sharp_drop_sort_key(deep_older) < st.sharp_drop_sort_key(recovered_fast)
+    assert st.sharp_drop_sort_key(shallow_recent) < st.sharp_drop_sort_key(shallow_older)
+
+    recent = {**deep_older, "drop_pct": -25.0, "peak_age_days": 3, "fast_rise": False}
+    older = {**deep_older, "drop_pct": -25.0, "peak_age_days": 8, "fast_rise": False}
+    assert st.sharp_drop_sort_key(recent) < st.sharp_drop_sort_key(older)
+
+    deeper_breach = {**recent, "code": "600005", "breach_drop_pct": -30.0, "crash_speed_pct_per_day": 10.0}
+    shallower_breach = {**recent, "code": "600006", "breach_drop_pct": -24.0, "crash_speed_pct_per_day": 8.0}
+    assert st.sharp_drop_sort_key(deeper_breach) < st.sharp_drop_sort_key(shallower_breach)
+
+    fast_rise = {**recent, "code": "600007", "fast_rise": True}
+    assert st.sharp_drop_sort_key(fast_rise) < st.sharp_drop_sort_key(recent)
 
 
 def _quick_pullback_bars(*, pullback=(12.6, 12.2, 12.0), last_close=12.8):
@@ -457,6 +499,7 @@ def test_evaluate_skips_super_oversold_without_market_cap(config) -> None:
     bars = _bars(LEMEI_CLOSES, opens=LEMEI_OPENS, amounts=[2.2e9] * len(LEMEI_CLOSES))
     hits = st.evaluate("300006", bars, config, cap=92.3, cap_available=True)
     assert "crash_stall" in [item["trigger"] for item in hits]
+    assert all(item.get("spark_bars") for item in hits), "每个触发都要带每日 K 线"
 
     # 没有市值快照：crash/slide 不猜；纯展示的急跌榜不依赖市值，照常列出
     steep = _bars([8.0] * 7 + [8.0, 12.0, 10.8, 9.6, 9.0], amounts=[2.2e9] * 12)

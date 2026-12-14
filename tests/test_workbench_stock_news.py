@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import json
+
 from api.v1.endpoints import workbench as wb
 
 
@@ -38,3 +40,30 @@ def test_stock_news_requires_watchlist() -> None:
     section = wb._stock_news("2026-11-24", [])
     assert section["status"] == "no_watchlist"
     assert section["items"] == []
+
+
+def test_refresh_patches_cached_stock_news_without_rebuilding_home(tmp_path, monkeypatch) -> None:
+    review_date = "2026-11-30"
+    monkeypatch.setattr(wb, "HOME_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(wb, "_HOME_MEMO", {"key": ({"as_of": review_date}, 0.0)})
+    monkeypatch.setattr(wb, "_stock_news_section", lambda day, sections: {
+        "status": "ok", "items": [{"title": "刷新后的快讯"}],
+    })
+    path = tmp_path / "home_20261130.json"
+    payload = {
+        "schema": wb.HOME_CACHE_SCHEMA, "as_of": review_date, "review_as_of": review_date,
+        "_cache_key": "key", "sections": {
+            "market_review": {"status": "ok", "as_of": review_date},
+            "stock_news": {"status": "pending", "items": []},
+        },
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    section = wb._patch_cached_stock_news(review_date)
+
+    assert section == {"status": "ok", "items": [{"title": "刷新后的快讯"}]}
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["sections"]["market_review"] == {"status": "ok", "as_of": review_date}
+    assert saved["sections"]["stock_news"] == section
+    assert wb._HOME_MEMO == {}
+    assert wb._patch_cached_stock_news("2026-12-01") is None

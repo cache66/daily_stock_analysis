@@ -107,16 +107,16 @@ run_step cards scripts/build_experience_cards.py --as-of "$board_date" || true
 run_step board scripts/build_today_board.py --date "$board_date" || true
 # 复盘缓存（东财涨停/炸板池）：失败只降级为日线近似，不阻塞后续步骤
 run_step review scripts/build_market_review.py --date "$board_date" || true
+# 当日快讯（东财/同花顺/新浪）：单源失败不阻断首页
+run_step news scripts/fetch_market_news.py --date "$board_date" || true
 # 今日热榜（东财人气/飙升榜 + 热度关键词 + AI 归纳）：只出注意力，不选票
-run_step hot_board scripts/build_hot_board.py --as-of "$board_date" || true
+run_step hot_board scripts/build_hot_board.py --as-of "$board_date" --refresh-news || true
 # 聚焦池（注意力 × 资金 × 结构，10~15 只）：依赖 hot_board 与 review
 run_step focus_pool scripts/build_focus_pool.py --as-of "$board_date" || true
 # ⑧ 强势票（近 5 日涨幅，读本地行情库）：依赖行情同步与 review 打标
 run_step strong_watch scripts/build_strong_watch.py --as-of "$board_date" || true
 # 炸板窗口（③ 卡片要看的首封后跌破时间与炸板瞬间成交额）：只补缺失，失败不阻断
 run_step break_windows scripts/fill_break_windows.py --date "$board_date" || true
-# 当日快讯（东财/同花顺/新浪）：单源失败不阻断首页
-run_step news scripts/fetch_market_news.py --date "$board_date" || true
 # 首屏预热：复盘/热榜/聚焦池/强势票/快讯都已就绪，先建一版首页缓存，让晚上打开
 # 页面直接命中（页面只读缓存，缓存没有就只显示"生成中"）。后面那些慢步骤
 # （龙虎榜明细、账本、周总结、炸板跟踪、补炸板时段）跑完会在文件末尾再建一次。

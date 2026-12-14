@@ -83,7 +83,8 @@ HOME_REBUILD_MIN_INTERVAL = 60  # 同一 key 60s 内只排一次后台重建，�
 # 22：重要事件只留重大门槛、补方向字段、当天归档兜底
 # 23：重要事件补题材热点（个股快讯同题材聚合）
 # 24：复盘短名单（仅夜间终版生成，页面重算只读同日同输入快照）
-HOME_CACHE_SCHEMA = 24
+# 25：全量涨停/炸板、热榜解释覆盖率和可核对的催化时间线
+HOME_CACHE_SCHEMA = 25
 _HOME_MEMO: Dict[str, Any] = {}
 _HOME_REBUILD_LOCK = threading.Lock()
 _HOME_REBUILD_AT: Dict[str, float] = {}
@@ -104,20 +105,34 @@ def _is_bse_code(value: Any) -> bool:
     return text.startswith(("4", "8")) or text.startswith("920")
 
 
-def _drop_bse_stocks(value: Any) -> Any:
-    """递归剔除载荷里的北交所个股（列表元素带 code 就直接丢）。
+def _is_star_code(value: Any) -> bool:
+    """科创板（688/689）。用户口径（2026-12-13）：每日复盘各模块都不展示。"""
+    text = str(value or "").strip().upper()
+    if "." in text:
+        text = text.split(".", 1)[0]
+    if len(text) > 6 and text[:2] in ("SZ", "SH", "BJ"):
+        text = text[2:]
+    return text.zfill(6).startswith(("688", "689"))
+
+
+def _is_hidden_board_code(value: Any) -> bool:
+    return _is_bse_code(value) or _is_star_code(value)
+
+
+def _drop_hidden_board_stocks(value: Any) -> Any:
+    """递归剔除载荷里的北交所/科创板个股（列表元素带 code 就直接丢）。
 
     热的/强势票/聚焦池/策略精选/触发扫描这些分区的行都由各自的产物文件来，
     在这里统一过一遍，比逐个脚本改源头简单且不容易漏。
     """
     if isinstance(value, dict):
-        return {key: _drop_bse_stocks(item) for key, item in value.items()}
+        return {key: _drop_hidden_board_stocks(item) for key, item in value.items()}
     if isinstance(value, list):
         kept = []
         for item in value:
-            if isinstance(item, dict) and item.get("code") and _is_bse_code(item["code"]):
+            if isinstance(item, dict) and item.get("code") and _is_hidden_board_code(item["code"]):
                 continue
-            kept.append(_drop_bse_stocks(item))
+            kept.append(_drop_hidden_board_stocks(item))
         return kept
     return value
 
@@ -1088,12 +1103,7 @@ def _build_home_payload(
     latest_trade = _latest_trade_date()
     news_anchor = today if review_date >= latest_trade else review_date
     hot_board_payload = _hot_board(hot_anchor, latest_trade=latest_trade)
-    hot_codes = [
-        str(row.get("code"))
-        for row in (hot_board_payload.get("rows") or []) + (hot_board_payload.get("up_rows") or [])
-        if row.get("code")
-    ]
-    hot_codes += [str(row.get("code")) for row in (review.get("limit_up") or []) if row.get("code")]
+    hot_codes = _hot_codes(review, hot_board_payload)
     from src.services.market_event_service import build_market_events
 
     payload = {
@@ -1137,24 +1147,34 @@ def _build_home_payload(
         "intersections": index.get("intersections") or [],
         "limitations": (index.get("limitations") or []) + staleness,
     }
-    # 统一口径：复盘页不显示北交所（涨停/炸板的家数已由 market_review_service 在建池时
-    # 剔除，这里负责热榜/聚焦池/强势票/策略精选等由各自产物文件来的行）。
-    payload["sections"] = _drop_bse_stocks(payload["sections"])
+    # 统一口径：复盘页不显示北交所和科创板（涨停/炸板/跌停家数已由 market_review_service
+    # 在建池时剔除，这里负责热榜/聚焦池/强势票/策略精选/触发扫描等由各自产物文件来的行）。
+    payload["sections"] = _drop_hidden_board_stocks(payload["sections"])
+    from src.services.hot_board_service import reason_coverage
     from src.services.review_shortlist_service import build_review_shortlist
     from src.services.stock_discovery_service import attach_company_clues, refresh_company_sources
+    from src.services.stock_catalyst_service import build_stock_catalysts
 
-    payload["sections"]["review_shortlist"] = build_review_shortlist(
-        review_date, payload["sections"], HOME_CACHE_DIR, generate=ai_shortlist,
-    )
-
+    # 按过滤后的两榜统计，不能把北交所行算进页面的 AI 覆盖率。
+    board = payload["sections"]["hot_board"]
+    board.update(reason_coverage(board))
     # 首页新增批量补资料仅夜间 CLI 显式开启；API 后台组合仍只读本地缓存。
-    if refresh_companies:
+    if refresh_companies and review_date == today:
         payload["limitations"].extend(refresh_company_sources(payload["sections"]))
+    elif refresh_companies:
+        payload["limitations"].append("公司资料：复盘日非今天，仅使用本地缓存，未联网回填")
     # 最新视图允许用到今天已采集的资料（并在行内标注采集日）；历史视图仍按复盘日截止。
     attach_company_clues(
         payload["sections"],
         business_as_of=today if _is_latest_view(date_str) else None,
     )
+    payload["sections"]["stock_catalysts"] = build_stock_catalysts(
+        review_date, payload["sections"], HOME_CACHE_DIR, refresh=refresh_companies, generate=ai_shortlist,
+    )
+    payload["sections"]["review_shortlist"] = build_review_shortlist(
+        review_date, payload["sections"], HOME_CACHE_DIR, generate=ai_shortlist,
+    )
+
     _home_cache_put(key, review_date, payload)
     return {**payload, "cached": False, "cache_ttl_seconds": 0}
 
@@ -1340,6 +1360,23 @@ _MEDIA_NAME_CODES = {
 }
 
 
+def _hot_codes(review: Any, board: Any) -> List[str]:
+    """热榜两榜和涨停池的代码：用于个股快讯判断「这条提到的是不是热票」。"""
+    review = review or {}
+    board = board or {}
+    codes = [
+        str(row.get("code"))
+        for row in (board.get("rows") or []) + (board.get("up_rows") or [])
+        if row.get("code")
+    ]
+    codes += [str(row.get("code")) for row in (review.get("limit_up") or []) if row.get("code")]
+    codes += [
+        str(code) for code, row in (review.get("pool_index") or {}).items()
+        if isinstance(row, dict) and row.get("kind") == "limit_up"
+    ]
+    return list(dict.fromkeys(codes))
+
+
 def _watch_codes(todos: Any, observe: Any, scan: Any, limit: int = 400) -> List[str]:
     """首页当前「我在跟的票」：待办 + 观察/在等 + 触发清单（用来筛个股快讯）。"""
     codes: List[str] = []
@@ -1490,6 +1527,40 @@ def _stock_news(
         "hidden": hidden[:20],
         "items": shown[:limit],
     }
+
+
+def _stock_news_section(review_date: str, sections: Dict[str, Any]) -> Dict[str, Any]:
+    """按已缓存首页的同一批关注对象和热票重算个股快讯，不重算整页。"""
+    latest_trade = _latest_trade_date()
+    news_anchor = date.today().isoformat() if review_date >= latest_trade else review_date
+    return _stock_news(
+        news_anchor,
+        _watch_codes(
+            sections.get("todos"),
+            sections.get("research_observe"),
+            sections.get("trigger_scan"),
+        ),
+        hot_codes=_hot_codes(sections.get("market_review") or {}, sections.get("hot_board") or {}),
+    )
+
+
+def _patch_cached_stock_news(review_date: str) -> Optional[Dict[str, Any]]:
+    """只替换首页缓存里的个股快讯，避免刷新快讯触发整页重算和 pending。"""
+    path = _home_disk_path(review_date)
+    payload = _load_json(path)
+    if not payload or payload.get("schema") != HOME_CACHE_SCHEMA:
+        return None
+    sections = payload.get("sections")
+    if not isinstance(sections, dict):
+        return None
+    section = _stock_news_section(review_date, sections)
+    sections["stock_news"] = section
+    try:
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError as exc:  # 写缓存失败不影响本次返回，只是下次打开看不到新条目
+        logger.warning("个股快讯缓存写入失败: %s", exc)
+    _HOME_MEMO.clear()
+    return section
 
 
 def _source_health(review_date: str) -> Dict[str, Any]:
@@ -1939,7 +2010,7 @@ def workbench_stock_news_refresh(
     """按需重抓当日快讯（收盘后仍在更新，夜间快照不会自己变）。
 
     只重抓快讯本身（东财 + 同花顺，约 5~10 秒），不做 LLM 评估，成本低；
-    重抓后清首页缓存，下次打开就是新的条目。
+    重抓后只替换已缓存首页的个股快讯，不触发整页重算（否则页面会回到 pending）。
     """
     from scripts.fetch_market_news import build_news, save_news
 
@@ -1952,8 +2023,8 @@ def workbench_stock_news_refresh(
         logger.warning("个股快讯重抓失败 as_of=%s: %s", as_of, exc)
         return {"ok": False, "as_of": as_of, "reason": f"抓取失败：{exc}"[:200]}
     path = save_news(news_date, payload)
-    _invalidate_home_cache()
-    return {
+    section = _patch_cached_stock_news(as_of)
+    result = {
         "ok": bool(payload.get("total")),
         "as_of": news_date,
         "review_as_of": as_of,
@@ -1962,6 +2033,9 @@ def workbench_stock_news_refresh(
         "failures": payload.get("failures") or [],
         "path": str(path.relative_to(PROJECT_ROOT)),
     }
+    if section is not None:
+        result["stock_news"] = section
+    return result
 
 
 def _hot_board_anchor(date_str: Optional[str]) -> str:
@@ -1994,6 +2068,7 @@ def workbench_hot_board_refresh(
         attach_summary,
         build_hot_board,
         generate_macro,
+        reason_coverage,
         save_hot_board,
     )
 
@@ -2029,7 +2104,7 @@ def workbench_hot_board_refresh(
         "picked": len(payload.get("rows") or []),
         "up_picked": len(payload.get("up_rows") or []),
         "summary_status": payload.get("summary_status"),
-        "reason_status": payload.get("reason_status"),
+        **reason_coverage(payload),
         "macro_status": payload.get("macro_status"),
         "failures": payload.get("failures") or [],
         "path": str(path.relative_to(PROJECT_ROOT)),
@@ -2599,7 +2674,7 @@ def workbench_review(
 ) -> Dict[str, Any]:
     """每日复盘：涨停/炸板/跌停池、连板梯队、板块涨停分布、情绪指标。"""
     as_of = _latest_trade_date(date_str)
-    return _market_review(as_of, refresh=refresh)
+    return _market_review(as_of, refresh=refresh, cache_only=False)
 
 
 @router.get("/broken-followup")
@@ -2650,7 +2725,9 @@ def _hot_board(anchor: str, *, latest_trade: Optional[str] = None) -> Dict[str, 
     ``anchor`` 是热度快照的自然日（周六也看当天热度）；行情类字段（涨幅、涨停/炸板、
     连板、换手）只能按交易日解释，用 ``quote_date`` 单独返回。
     """
-    from src.services.hot_board_service import is_empty_payload, latest_hot_board, load_hot_board, resolve_quote_date
+    from src.services.hot_board_service import (
+        is_empty_payload, latest_hot_board, load_hot_board, resolve_quote_date,
+    )
 
     payload = latest_hot_board(anchor)
     today = date.today().isoformat()
@@ -2715,7 +2792,6 @@ def _hot_board(anchor: str, *, latest_trade: Optional[str] = None) -> Dict[str, 
         "coverage": payload.get("coverage") or {},
         "ai_summary": payload.get("ai_summary"),
         "summary_status": payload.get("summary_status") or "missing",
-        "reason_status": payload.get("reason_status") or "missing",
         "macro_note": payload.get("macro_note"),
         "macro_status": payload.get("macro_status") or "missing",
         "macro_src": payload.get("macro_src") or "missing",
@@ -2756,11 +2832,11 @@ def _strong_watch(as_of: str) -> Dict[str, Any]:
     }
 
 
-def _market_review(as_of: str, *, refresh: bool = False) -> Dict[str, Any]:
+def _market_review(as_of: str, *, refresh: bool = False, cache_only: bool = True) -> Dict[str, Any]:
     from src.services.market_review_service import build_market_review
 
     try:
-        return _attach_break_windows(build_market_review(as_of, refresh=refresh), as_of)
+        return _attach_break_windows(build_market_review(as_of, refresh=refresh, cache_only=cache_only), as_of)
     except Exception as exc:  # noqa: BLE001 - 复盘失败不拖垮首页
         logger.warning("市场复盘生成失败 as_of=%s: %s", as_of, exc)
         return {"as_of": as_of, "status": "missing", "reason": str(exc)[:200], "summary": {}, "ladder": [],

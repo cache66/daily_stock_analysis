@@ -35,6 +35,24 @@ COMPANY_THEMES = {
     '合同与订单': ('中标', '订单', '合同', '供货'), '并购与重组': ('并购', '重组', '收购'),
     '业绩披露': ('业绩', '扭亏', '预增'), '产能与交付': ('量产', '投产', '扩产', '交付'),
 }
+NOISE = re.compile(
+    '尊敬的投资者|感谢您的关注|请以.*披露的报告为准|关于召开.{0,12}(?:股东会|股东大会)|'
+    '募集资金投资项目变更|核查意见|修订说明|投资者关系活动记录表|业绩说明会|调研活动|'
+    '投资成立.{0,12}公司'
+)
+
+
+def _usable_event(event: dict) -> bool:
+    """核对时间线只保留证据型事件：去掉行情播报、仅提及和泛行业旧闻。"""
+    if event.get('relation') == 'mention':
+        return False
+    if event.get('recap') and not event.get('counter'):
+        return False
+    if event.get('relation') == 'sector' and not event.get('actionable'):
+        return False
+    if not event.get('counter') and NOISE.search(str(event.get('title') or '')):
+        return False
+    return True
 
 
 def _path(folder: Path, day: str) -> Path:
@@ -102,8 +120,15 @@ def _candidates(day: str, sections: dict, folder: Path, errors: list[str]) -> di
             code = normalize_code(row.get('code'))
             if not code or _is_bse(code):
                 continue
-            concepts = [k.get('concept') for k in row.get('keywords') or [] if isinstance(k, dict)]
-            concepts += list(row.get('concept_boards') or [])
+            concepts = [
+                k.get('concept')
+                for k in row.get('keywords') or []
+                if isinstance(k, dict) and k.get('concept')
+            ]
+            # 热榜 F10 板块很宽（数据中心、人工智能等），只用于展示；做行业关联时
+            # 优先用当前热度关键词，没有关键词才退回板块，避免把泛概念新闻全拉进来。
+            if not concepts:
+                concepts = list(row.get('concept_boards') or [])
             hot_concepts[code] = list(dict.fromkeys(c for c in concepts if c))
 
     review = sections.get('market_review') or {}
@@ -175,7 +200,7 @@ def _candidates(day: str, sections: dict, folder: Path, errors: list[str]) -> di
         stock = stocks.get(code)
         if stock:
             stock['concepts'] = list(dict.fromkeys(stock['concepts'] + concepts))
-    # 聚焦池/策略精选只给已有涨跌区间的票补标签，不再单独生成上涨线索。
+    # 聚焦池/策略矩阵观察只给已有涨跌区间的票补标签，不再单独生成上涨线索。
     for key in ('focus_pool', 'strategy_picks'):
         if _same_day(sections.get(key) or {}, day):
             for row in sections[key].get('rows') or []:
@@ -225,6 +250,8 @@ def _prepare(stock: dict, events: list, day: str, archive: set) -> dict:
     timeline = []
     for event in events:
         if event['published_at'][:10] < since:
+            continue
+        if not _usable_event(event):
             continue
         times = [_timing(event, window) for window in windows]
         timeline.append({**event, 'timings': times, 'timing': times[0] if times else 'context'})

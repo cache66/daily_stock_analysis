@@ -53,6 +53,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.services import market_cap  # noqa: E402
+from src.services.adjusted_ohlc import adjusted_ohlc_exprs, stock_daily_columns  # noqa: E402
 
 DEFAULT_DB = ROOT / "data" / "stock_analysis.db"
 DEFAULT_CONFIG = ROOT / "config" / "triggers.json"
@@ -2206,20 +2207,7 @@ def _apply_trigger_history(
 
 def _adj_exprs(conn: sqlite3.Connection) -> Dict[str, str]:
     """老库没有复权列时自动退回原始价（不因为缺列整条链路报错）。"""
-    try:
-        columns = {row[1] for row in conn.execute("PRAGMA table_info(stock_daily)")}
-    except sqlite3.Error:
-        columns = set()
-    has_adj = {"close_adj", "high_adj", "low_adj"} <= columns
-    pick = (lambda name: name) if has_adj else (lambda name: "null")
-    return {
-        "close_expr": "coalesce(close_adj, close)" if has_adj else "close",
-        "low_expr": "coalesce(low_adj, low)" if has_adj else "low",
-        "high_expr": "coalesce(high_adj, high)" if has_adj else "high",
-        "close_adj_col": pick("close_adj"),
-        "low_adj_col": pick("low_adj"),
-        "high_adj_col": pick("high_adj"),
-    }
+    return adjusted_ohlc_exprs(stock_daily_columns(conn))
 
 
 def load_bars(conn: sqlite3.Connection, as_of: str, limit: int) -> Dict[str, List[Dict[str, Any]]]:
@@ -2227,7 +2215,7 @@ def load_bars(conn: sqlite3.Connection, as_of: str, limit: int) -> Dict[str, Lis
     exprs = _adj_exprs(conn)
     rows = conn.execute(
         """
-        select code, date, open, {close_expr} as close, {low_expr} as low,
+        select code, date, {open_expr} as open, {close_expr} as close, {low_expr} as low,
                {high_expr} as high, volume, amount, pct_chg, volume_ratio from (
             select code, date, open, close, {close_adj_col} as close_adj, low, {low_adj_col} as low_adj,
                    high, {high_adj_col} as high_adj,

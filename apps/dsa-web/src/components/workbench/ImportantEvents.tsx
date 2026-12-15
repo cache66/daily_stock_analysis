@@ -119,8 +119,8 @@ export function ImportantEvents({ events, asOf }: { events?: WorkbenchMarketEven
                           {' · '}{source.session ?? (source.after_close ? '盘后发布' : '交易时段')}
                         </span>
                         {safeUrl(source.url) ? (
-                          <a className="text-foreground underline underline-offset-4" href={safeUrl(source.url)} target="_blank" rel="noopener noreferrer">{source.title}</a>
-                        ) : <span>{source.title}（原文链接未提供）</span>}
+                          <a className="text-foreground underline underline-offset-4" href={safeUrl(source.url)} target="_blank" rel="noopener noreferrer">{source.title || '原文'}</a>
+                        ) : <span>{source.title || '原文'}（原文链接未提供）</span>}
                       </li>
                     ))}
                   </ul>
@@ -196,8 +196,8 @@ export function ImportantEvents({ events, asOf }: { events?: WorkbenchMarketEven
                           <li key={`${source.published_at}-${index}`}>
                             <span className="mr-2">{source.published_at} · {source.source_label}</span>
                             {safeUrl(source.url) ? (
-                              <a className="text-foreground underline underline-offset-4" href={safeUrl(source.url)} target="_blank" rel="noopener noreferrer">{source.title}</a>
-                            ) : <span>{source.title}</span>}
+                              <a className="text-foreground underline underline-offset-4" href={safeUrl(source.url)} target="_blank" rel="noopener noreferrer">{source.title || '原文'}</a>
+                            ) : <span>{source.title || '原文'}</span>}
                           </li>
                         ))}
                       </ul>

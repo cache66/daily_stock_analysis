@@ -1148,6 +1148,144 @@ export type WorkbenchMarketEvents = {
   limitations: string[];
 };
 
+export type WorkbenchDefensiveMoatRow = {
+  code: string;
+  name: string;
+  industry?: string;
+  close?: number | null;
+  is_main: boolean;
+  status: string;
+  streak: number;
+  grace_days: number;
+  grade: string;
+  grade_label: string;
+  grade_tone: string;
+  labels: string[];
+  dimensions: string[];
+  dimension_count: number;
+  /** 至少 4 个标签：跨维度证据更完整，不是简单按标签数量机械加分 */
+  multi_dimension: boolean;
+  trend_label?: boolean;
+  business: {
+    qualified: boolean;
+    hard_ok?: boolean;
+    growth_ok?: boolean;
+    growth_reasons?: string[];
+    reasons: string[];
+  };
+  defense: {
+    qualified: boolean;
+    checks: Record<string, boolean>;
+    reasons: string[];
+  };
+  financial: {
+    report_period?: string | null;
+    report_ann_date?: string | null;
+    report_lag_periods?: number | null;
+    net_profit_yi?: number | null;
+    revenue_yoy_pct?: number | null;
+    net_profit_yoy_pct?: number | null;
+    roe_pct?: number | null;
+    roe_caliber?: string | null;
+    dividend_yield_pct?: number | null;
+    dividend_annual_yield_pct?: number | null;
+    dividend_ttm_yield_pct?: number | null;
+    dividend_period?: string | null;
+    dividend_status?: string;
+    dividend_note?: string;
+    yield_outlier?: boolean;
+  };
+  price: {
+    ret20_pct?: number | null;
+    excess20_pp?: number | null;
+    ret5_pct?: number | null;
+    vol60_pct?: number | null;
+    max_dd60_pct?: number | null;
+    down_days?: number;
+    win_days?: number;
+    win_rate_pct?: number | null;
+    avg_down_day_ret_pct?: number | null;
+    avg_excess_down_pp?: number | null;
+    big_down_days?: number;
+    big_down_win_rate_pct?: number | null;
+    worst_index_days?: Array<{ date: string; index_ret_pct: number; stock_ret_pct: number; excess_pp: number }>;
+    amount20_yi?: number | null;
+    up_days20?: number;
+    max_up_streak20?: number;
+    max_yang_streak20?: number;
+    ma20?: number | null;
+    dist_ma20_pct?: number | null;
+    structure_ok?: boolean;
+  };
+  structure?: {
+    ok?: boolean;
+    up_ratio_pct?: number;
+    max_down_streak?: number;
+    down_streak_ge3?: number;
+    cur_down_streak?: number;
+    net10_pct?: number;
+    up10_days?: number;
+    reason?: string;
+  };
+  fixed_watch: boolean;
+  fixed_groups: string[];
+  fixed_notes?: string[];
+  reason?: string;
+  ai_text?: string | null;
+  ai_generated_at?: string | null;
+  spark_bars?: Array<[number, number, number, number]>;
+  /** 最近 5 份历史快照里的入选情况；首次运行没有历史 */
+  history?: Array<{ as_of?: string; is_main: boolean; status?: string }>;
+};
+
+export type WorkbenchDefensiveMoat = {
+  status: string;
+  reason?: string;
+  as_of: string;
+  computed_at?: string;
+  stale?: boolean;
+  history_view?: boolean;
+  first_run: boolean;
+  prev_as_of?: string | null;
+  market: {
+    label?: string;
+    hs300_ret20_pct?: number | null;
+    hs300_above_ma20?: boolean;
+    hs300_close?: number;
+    note?: string;
+  };
+  params?: Record<string, unknown>;
+  funnel: Array<{ key: string; label: string; remaining: number }>;
+  counts: {
+    candidates?: number;
+    new_today?: number;
+    multi_dimension?: number;
+    grade_c?: number;
+    weakening?: number;
+    fixed_watch?: number;
+    fixed_watch_rows?: number;
+    fixed_watch_hidden?: number;
+    pending?: number;
+    base?: number;
+  };
+  rows: WorkbenchDefensiveMoatRow[];
+  watch_rows: WorkbenchDefensiveMoatRow[];
+  pending_rows: WorkbenchDefensiveMoatRow[];
+  limitations?: string[];
+  note?: string;
+  ai?: {
+    status: string;
+    prompt_version?: string;
+    generated_at?: string | null;
+    model?: string | null;
+    covered?: number;
+    eligible?: number;
+    eligible_codes?: string[];
+    reason?: string;
+    generated_now?: number;
+  };
+};
+
 export type WorkbenchHome = {
   as_of: string;
   /** 复盘（涨停/炸板）所用交易日；日线未同步完时与 as_of 不同 */
@@ -1172,6 +1310,8 @@ export type WorkbenchHome = {
     hot_board?: WorkbenchHotBoard;
     /** 策略矩阵精选：业绩强势 / 百日新高 / 趋势龙头（只读矩阵产物，明细在个人策略页） */
     strategy_picks?: WorkbenchStrategyPicks;
+    /** 弱市防守 · 逆势慢牛：业绩资格 + 防守指标 + 画像标签 + 历史状态 */
+    defensive_moat?: WorkbenchDefensiveMoat;
     /** ⑧ 强势票：近 5 日涨得最好的票（本地行情库计算，价格事实） */
     strong_watch?: WorkbenchStrongWatch;
     /** 今日聚焦池：注意力 × 资金 × 结构三线交集，只出 10~15 只 */
@@ -1612,6 +1752,16 @@ export const workbenchApi = {
     const { data } = await apiClient.get<WorkbenchHome>('/api/v1/workbench/home', {
       params: { ...(date ? { date } : {}), ...(refresh ? { refresh: true } : {}) },
     });
+    return data;
+  },
+
+  /** 弱市防守 AI 解释：只覆盖主榜前 8、今日新增、趋势转弱和业绩承压票，结果按同日缓存 */
+  async defensiveMoatAi(params?: { date?: string; codes?: string[]; force?: boolean }): Promise<WorkbenchDefensiveMoat> {
+    const { data } = await apiClient.post<WorkbenchDefensiveMoat>(
+      '/api/v1/workbench/defensive-moat/ai',
+      params ?? {},
+      { timeout: 300000 },
+    );
     return data;
   },
 

@@ -214,7 +214,7 @@ def test_final_home_composition_attaches_clues_after_bse_filter(cache, monkeypat
     disclosures = []
     monkeypatch.setattr(catalyst_disclosures, "fetch", lambda kind, **kw: disclosures.append(kind) or [])
     for name in ("_methods_index", "_market_snapshot", "_data_coverage", "_research_observe", "_trigger_scan",
-                 "_strategy_picks", "_strong_watch", "_focus_pool", "_broken_followup_brief", "_market_news",
+                 "_strategy_picks", "_defensive_moat", "_strong_watch", "_focus_pool", "_broken_followup_brief", "_market_news",
                  "_stock_news", "_source_health", "_lhb", "_review_ledger", "_recent_breaks", "_longterm_changes"):
         monkeypatch.setattr(workbench, name, lambda *args, **kwargs: {})
     monkeypatch.setattr(workbench, "_latest_trade_date", lambda *args: day)

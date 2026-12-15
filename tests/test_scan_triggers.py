@@ -550,6 +550,33 @@ def test_stall_reports_net_change_and_range_separately(config, monkeypatch) -> N
                            "trading_days": 9, "change_pct": 0.0, "pct_per_day": 0.0}
 
 
+def test_load_bars_uses_adjusted_open_for_qfq_ohlc(tmp_path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "adjusted.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "create table stock_daily (code text, date text, open real, high real, low real, "
+        "close real, close_adj real, high_adj real, low_adj real, "
+        "volume real, amount real, pct_chg real, volume_ratio real)"
+    )
+    conn.execute(
+        "insert into stock_daily values (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            "301190", "2026-11-17", 27.9, 28.19, 27.0, 27.2,
+            26.91, 27.8894, 26.7121, 1000, 1e8, 0.1, 1.0,
+        ),
+    )
+    conn.commit()
+    bars = st.load_bars(conn, "2026-11-17", 5)
+    conn.close()
+
+    bar = bars["301190"][0]
+    assert bar["open"] == pytest.approx(27.6026, abs=1e-3)
+    assert bar["close"] == pytest.approx(26.91)
+    assert st._spark_bars([bar])[-1] == [27.6, 27.89, 26.71, 26.91]
+
+
 def test_severe_line_is_percentile_of_market(config) -> None:
     bars_by_code = {
         f"60000{index}": _bars([100.0] * 5 + [100.0 * (1 - 0.01 * (index + 1))])

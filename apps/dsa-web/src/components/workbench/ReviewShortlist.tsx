@@ -2,7 +2,7 @@ import { Link } from 'react-router-dom';
 import type { WorkbenchHome, WorkbenchShortlist } from '../../api/workbench';
 import { focusReasonText } from '../../pages/workbenchDisplay';
 
-const SOURCE_LABELS = { focus_pool: '聚焦池', strategy_picks: '策略精选', strong_watch: '强势观察' };
+const SOURCE_LABELS = { focus_pool: '聚焦池', strategy_picks: '策略矩阵观察', strong_watch: '强势观察' };
 const LEGACY_PREVIEW_LIMIT = 3;
 
 export function ReviewShortlist({ data, contextDate }: { data: WorkbenchHome; contextDate: string }) {

@@ -122,6 +122,24 @@ def test_cache_roundtrip_and_stale_fallback(tmp_path, monkeypatch):
     assert fallback["stale"] is True
 
 
+def test_spark_bars_scale_open_with_adjusted_close(tmp_path):
+    db = tmp_path / "adjusted.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "create table stock_daily (code text, date text, open real, high real, low real, "
+        "close real, close_adj real, high_adj real, low_adj real)"
+    )
+    conn.execute(
+        "insert into stock_daily values (?,?,?,?,?,?,?,?,?)",
+        ("301190", "2026-11-17", 27.9, 28.19, 27.0, 27.2, 26.91, 27.8894, 26.7121),
+    )
+    conn.commit()
+    conn.close()
+
+    bars = sws._load_spark_bars(["301190"], "2026-11-17", db)
+    assert bars["301190"][-1] == [27.6, 27.89, 26.71, 26.91]
+
+
 def test_missing_db_returns_error(tmp_path):
     payload = sws.build_strong_watch("2026-11-27", db_path=tmp_path / "nope.db")
     assert payload["status"] == "error"

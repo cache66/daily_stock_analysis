@@ -84,7 +84,8 @@ HOME_REBUILD_MIN_INTERVAL = 60  # 同一 key 60s 内只排一次后台重建，�
 # 23：重要事件补题材热点（个股快讯同题材聚合）
 # 24：复盘短名单（仅夜间终版生成，页面重算只读同日同输入快照）
 # 25：全量涨停/炸板、热榜解释覆盖率和可核对的催化时间线
-HOME_CACHE_SCHEMA = 25
+# 26：弱市防守 · 逆势慢牛（业绩资格 + 防守指标 + 画像标签 + 历史状态）
+HOME_CACHE_SCHEMA = 26
 _HOME_MEMO: Dict[str, Any] = {}
 _HOME_REBUILD_LOCK = threading.Lock()
 _HOME_REBUILD_AT: Dict[str, float] = {}
@@ -122,7 +123,7 @@ def _is_hidden_board_code(value: Any) -> bool:
 def _drop_hidden_board_stocks(value: Any) -> Any:
     """递归剔除载荷里的北交所/科创板个股（列表元素带 code 就直接丢）。
 
-    热的/强势票/聚焦池/策略精选/触发扫描这些分区的行都由各自的产物文件来，
+    热的/强势票/聚焦池/策略矩阵观察/触发扫描这些分区的行都由各自的产物文件来，
     在这里统一过一遍，比逐个脚本改源头简单且不容易漏。
     """
     if isinstance(value, dict):
@@ -881,6 +882,7 @@ def case_undo(case_id: int, payload: Dict[str, Any] = Body(...)) -> Dict[str, An
     _invalidate_home_cache()
     return {"ok": bool(reverted), "case_id": case_id, "action_id": action_id, "reverted": len(reverted)}
 
+
 DEFAULT_REVIEW_DAYS = 7
 
 
@@ -894,6 +896,12 @@ class TrackReviewRequest(BaseModel):
 class TrackUndoRequest(BaseModel):
     action_id: str = Field(min_length=1, max_length=64)
     expected_revision: int = Field(ge=1)
+
+
+class DefensiveMoatAiRequest(BaseModel):
+    date: Optional[str] = None
+    codes: Optional[List[str]] = Field(default=None, max_length=20)
+    force: bool = False
 
 
 @router.post("/tracks/{track_id}/review")
@@ -1050,6 +1058,32 @@ def _is_latest_view(date_str: Optional[str]) -> bool:
     return _latest_trade_date(date_str) >= _latest_trade_date()
 
 
+def _defensive_moat(as_of: str, *, persist: bool) -> Dict[str, Any]:
+    """弱市防守分区：只读本地行情/财报/分红缓存，不在页面请求里联网。"""
+    from src.services.defensive_moat_service import build_section
+
+    try:
+        return build_section(as_of, persist=persist)
+    except Exception as exc:  # noqa: BLE001 - 单个分区失败不阻断首页
+        logger.warning("弱市防守分区计算失败 as_of=%s: %s", as_of, exc, exc_info=True)
+        return {
+            "status": "error",
+            "as_of": as_of,
+            "reason": f"弱市防守计算失败：{str(exc)[:160]}",
+            "stale": False,
+            "first_run": False,
+            "prev_as_of": None,
+            "market": {},
+            "counts": {},
+            "funnel": [],
+            "rows": [],
+            "watch_rows": [],
+            "pending_rows": [],
+            "limitations": [],
+            "ai": {"status": "idle", "eligible": 0, "covered": 0},
+        }
+
+
 def _build_home_payload(
     date_str: Optional[str] = None, *, refresh_companies: bool = False, ai_shortlist: bool = False,
 ) -> Dict[str, Any]:
@@ -1123,6 +1157,7 @@ def _build_home_payload(
             ),
             "hot_board": hot_board_payload,
             "strategy_picks": _strategy_picks(review_date),
+            "defensive_moat": _defensive_moat(as_of, persist=_is_latest_view(date_str)),
             "strong_watch": _strong_watch(review_date),
             "focus_pool": _focus_pool(review_date),
             "broken_followup_brief": _broken_followup_brief(review_date),
@@ -1148,7 +1183,7 @@ def _build_home_payload(
         "limitations": (index.get("limitations") or []) + staleness,
     }
     # 统一口径：复盘页不显示北交所和科创板（涨停/炸板/跌停家数已由 market_review_service
-    # 在建池时剔除，这里负责热榜/聚焦池/强势票/策略精选/触发扫描等由各自产物文件来的行）。
+    # 在建池时剔除，这里负责热榜/聚焦池/强势票/策略矩阵观察/触发扫描等由各自产物文件来的行）。
     payload["sections"] = _drop_hidden_board_stocks(payload["sections"])
     from src.services.hot_board_service import reason_coverage
     from src.services.review_shortlist_service import build_review_shortlist
@@ -1561,6 +1596,26 @@ def _patch_cached_stock_news(review_date: str) -> Optional[Dict[str, Any]]:
         logger.warning("个股快讯缓存写入失败: %s", exc)
     _HOME_MEMO.clear()
     return section
+
+
+def _patch_cached_defensive_moat(review_date: str, section: Dict[str, Any]) -> None:
+    """AI 解释生成后只替换首页缓存里的弱市防守分区，避免下次刷新丢解释。"""
+    path = _home_disk_path(review_date)
+    payload = _load_json(path)
+    if payload and payload.get("schema") == HOME_CACHE_SCHEMA:
+        sections = payload.get("sections")
+        if isinstance(sections, dict):
+            sections["defensive_moat"] = section
+            try:
+                path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            except OSError as exc:  # 写缓存失败不影响本次返回
+                logger.warning("弱市防守缓存写入失败: %s", exc)
+    for memo_payload, _timestamp in list(_HOME_MEMO.values()):
+        if memo_payload.get("review_as_of") != review_date:
+            continue
+        memo_sections = memo_payload.get("sections")
+        if isinstance(memo_sections, dict):
+            memo_sections["defensive_moat"] = section
 
 
 def _source_health(review_date: str) -> Dict[str, Any]:
@@ -2038,6 +2093,21 @@ def workbench_stock_news_refresh(
     return result
 
 
+@router.post("/defensive-moat/ai")
+def workbench_defensive_moat_ai(payload: DefensiveMoatAiRequest = Body(...)) -> Dict[str, Any]:
+    """按需生成弱市防守的 AI 解释；只覆盖主榜前 8、今日新增、趋势转弱和业绩承压票。"""
+    review_date, _fallback = _home_review_date(payload.date)
+    as_of = _complete_trade_date(review_date)
+    from src.services.defensive_moat_service import build_section, generate_ai_reviews
+
+    section = build_section(as_of, persist=True)
+    if section.get("status") != "ok":
+        return section
+    updated = generate_ai_reviews(as_of, section, codes=payload.codes, force=payload.force)
+    _patch_cached_defensive_moat(review_date, updated)
+    return updated
+
+
 def _hot_board_anchor(date_str: Optional[str]) -> str:
     """最新视图看自然日今天；历史视图看所选交易日，不受复盘产物回退影响。"""
     today = date.today().isoformat()
@@ -2158,10 +2228,11 @@ def _matrix_snapshot(as_of: str) -> Optional[str]:
 
 
 def _strategy_picks(as_of: str, limit: int = 8) -> Dict[str, Any]:
-    """今日策略精选：只读策略矩阵产物（业绩强势 / 百日新高 / 趋势龙头），不跑扫描。
+    """策略矩阵观察：只读策略矩阵产物（业绩强势 / 百日新高 / 趋势龙头），不跑扫描。
 
     矩阵每晚由 ``scripts/run_personal_strategy_matrix.py`` 生成。这里只摘「今天算出来哪些票 + 命中哪几条策略」，
     详细卡片（业绩分、图形证据、风险项、lane 分组）仍在 ``/personal-strategies`` 页，避免两处各算一套。
+    默认折叠；质检全部偏弱时前端只保留摘要，不展开明细表。
     """
     snapshot = _matrix_snapshot(as_of)
     if not snapshot:
@@ -2250,7 +2321,7 @@ def _strategy_picks(as_of: str, limit: int = 8) -> Dict[str, Any]:
             ],
         },
         "rows": rows,
-        "note": "全部票的质检档与风险见上；业绩 0 只表示今天没有新公告，完整卡片在个人策略页",
+        "note": "策略矩阵观察：质检档与高频风险见上；全部偏弱时不展开明细，完整卡片在个人策略页。业绩 0 只表示今天没有新公告。",
     }
 
 
@@ -2950,16 +3021,26 @@ def workbench_kline(
     """日/周/月 OHLC + 成交量。返回真实 OHLC，不接受“收盘折线冒充 K 线”。"""
     from src.storage import DatabaseManager
 
+    from src.services.adjusted_ohlc import adjusted_ohlc_exprs
+
     db = DatabaseManager.get_instance()
-    sql = "select date, open, high, low, close, volume from stock_daily where code = :code"
     params: Dict[str, Any] = {"code": str(code), "limit": limit}
-    if as_of:
-        sql += " and date <= :as_of"
-        params["as_of"] = as_of
-    sql += " order by date desc limit :limit"
     with db.session_scope() as session:
         from sqlalchemy import text
 
+        columns = {
+            str(row[1])
+            for row in session.execute(text("PRAGMA table_info(stock_daily)")).fetchall()
+        }
+        exprs = adjusted_ohlc_exprs(columns)
+        sql = (
+            "select date, {open_expr} as open, {high_expr} as high, "
+            "{low_expr} as low, {close_expr} as close, volume from stock_daily where code = :code"
+        ).format(**exprs)
+        if as_of:
+            sql += " and date <= :as_of"
+            params["as_of"] = as_of
+        sql += " order by date desc limit :limit"
         rows = session.execute(text(sql), params).fetchall()
     if not rows:
         raise HTTPException(status_code=404, detail=f"无 {code} 行情")

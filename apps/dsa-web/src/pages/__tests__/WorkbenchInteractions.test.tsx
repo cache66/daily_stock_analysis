@@ -176,6 +176,30 @@ describe('⑩ 今日触发扫描', () => {
   });
 });
 
+describe('策略矩阵观察', () => {
+  it('默认折叠，质检全部偏弱时展开只显示摘要，不铺明细表', async () => {
+    const payload = home();
+    payload.sections.strategy_picks = {
+      status: 'ok', as_of: '2026-11-30', stale: false, total: 2,
+      by_strategy: [{ id: 'hundred_day_high', label: '新高', count: 2 }],
+      quality_summary: { bands: { 偏弱: 2 }, top_flags: [{ flag: '图形质检未通过', count: 2 }] },
+      rows: [{
+        code: '600001', name: '矩阵样本', strategies: ['新高'], lane: '短线主升',
+        quality_label: '偏弱', priority_score: 80, risks: ['图形质检未通过', '单策略孤证'],
+      }],
+      note: '策略矩阵观察：全部偏弱时不展开明细。',
+    };
+    api.getHome.mockResolvedValue(payload);
+    renderPage(<WorkbenchPage />, '/workbench');
+    const title = await screen.findByText('策略矩阵观察');
+    expect(title.closest('details')).not.toHaveAttribute('open');
+    expect(screen.getByText(/命中 2 只 · 质检偏弱/)).toBeInTheDocument();
+    await openSection('策略矩阵观察');
+    expect(await screen.findByText(/质检全部为「偏弱」/)).toBeVisible();
+    expect(screen.queryByRole('link', { name: '600001' })).not.toBeInTheDocument();
+  });
+});
+
 describe('每日复盘日期与快讯', () => {
   it('最新视图回填复盘日但不自动固定URL；手动日期写入URL并保留其它参数', async () => {
     renderPage(<WorkbenchPage />, '/workbench?source=test');
@@ -344,6 +368,13 @@ describe('⑦披露状态不把缺数当没有公告', () => {
 });
 
 describe('研究页使用全量统计与独立跟踪入口', () => {
+  it('每日复盘不再显示研究跟踪入口', async () => {
+    renderPage(<WorkbenchPage />, '/workbench');
+    expect(await screen.findByText('⑩ 今日触发扫描')).toBeInTheDocument();
+    expect(screen.queryByText('⑨ 研究跟踪')).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /研究跟踪/ })).not.toBeInTheDocument();
+  });
+
   it('全量数字与变化明细来自后端，不在前20行重新筛选', async () => {
     const payload = home();
     payload.sections.research_observe = {

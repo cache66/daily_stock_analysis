@@ -73,16 +73,31 @@ def test_timing_risk_dedup_and_rolling_news_not_backdated(ctx):
          ('2026-12-12', NAME + '并购重组', {}))
     row = build(ctx)['rows'][0]
     events = row['events']
-    assert len(events) == 8
+    assert len(events) == 7
     assert len(row['counter_event_ids']) == 2
     assert sum(e['timing'] == 'uncertain' for e in events) == 2
     assert len(row['post_hoc_event_ids']) == 1
     assert any(e['fact_status'] == 'unverified' for e in events)
-    assert any(e['relation'] == 'mention' for e in events)
+    assert not any(e['relation'] == 'mention' for e in events)
     primary = next(e for e in events if e['event_id'] == row['primary_event_id'])
     assert primary['title'] == early and primary['published_at'] == DAY + 'T09:40:00'
     assert row['pre_first_seal'] and row['windows'][0]['candidate_event_ids'] == [primary['event_id']]
     assert not ctx.folder.exists()
+
+
+def test_timeline_drops_recap_mention_and_generic_sector_noise(ctx):
+    ctx.pool[CODE]['industry'] = '数据中心'
+    news(
+        (DAY + ' 09:00:00', NAME + '2连板！', {}),
+        (DAY + ' 09:10:00', NAME + '数据中心项目投产', {}),
+        (DAY + ' 09:20:00', NAME + '投资成立新公司', {}),
+        (DAY + ' 09:30:00', '85股股东户数连续下降', {'summary': NAME + '在列'}),
+        (DAY + ' 09:40:00', '工信部：规范互联网数据中心业务计费管理工作', {}),
+        (DAY + ' 09:50:00', '某公司数据中心智能工厂投产', {}),
+    )
+    row = build(ctx)['rows'][0]
+    titles = [event['title'] for event in row['events']]
+    assert titles == [NAME + '数据中心项目投产', '某公司数据中心智能工厂投产']
 
 
 def test_multiple_windows_use_stock_bars_not_market_calendar(ctx):
@@ -161,7 +176,7 @@ def test_only_followup_is_not_a_trigger_and_weekend_hot_board_is_ignored(ctx):
     ctx.pool['600002'] = {'name': '另一公司', 'kind': 'limit_up', 'industry': '信息服务'}
     ctx.pool['600003'] = {'name': '独立公司', 'kind': 'broken', 'industry': '信息服务'}
     ctx.pool['920001'] = {'kind': 'limit_up'}
-    news((DAY + ' 10:03:00', 'DeepSeek概念早盘拉升，浙大网新2连板', {}))
+    news((DAY + ' 10:03:00', NAME + '签订后续合同', {}))
     result = build(ctx)
     assert result['coverage']['only_later'] == 1 and result['coverage']['without_evidence'] == 2
     assert result['coverage']['limit_up'] == 2

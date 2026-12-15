@@ -5,19 +5,23 @@ import { ArrowRight, CalendarDays, RefreshCw } from 'lucide-react';
 import { AppPage, Badge, Card, InlineAlert, Loading, PageHeader, Tooltip } from '../components/common';
 import {
   workbenchApi,
+  type WorkbenchDefensiveMoat,
   type WorkbenchFocusRow,
   type WorkbenchHome,
   type WorkbenchLedgerRow,
   type WorkbenchSourceHealth,
+  type WorkbenchStrategyPicks,
   type WorkbenchTriggerItem,
 } from '../api/workbench';
 import { useTrackReviewActions } from '../hooks/useTrackReviewActions';
 import { TrackReviewActions, TrackReviewFeedback } from '../components/workbench/TrackReviewActions';
 import { CompanyClueFacts, CompanyClueMore, CompanyClues } from '../components/workbench/CompanyClues';
+import { DefensiveMoat } from '../components/workbench/DefensiveMoat';
 import { ReviewSection } from '../components/workbench/ReviewSection';
 import { ReviewShortlist } from '../components/workbench/ReviewShortlist';
 import { StockCatalysts } from '../components/workbench/StockCatalysts';
 import { ImportantEvents } from '../components/workbench/ImportantEvents';
+import { CandleSparkline, Sparkline } from '../components/workbench/Sparklines';
 import { focusReasonText, lhbTag, limitStatText, slowClimbFlowText, wanText } from './workbenchDisplay';
 
 const STATUS_TONE: Record<string, 'default' | 'success' | 'warning' | 'danger'> = {
@@ -48,6 +52,24 @@ function listSummary(
 ): string {
   if (section?.status !== 'ok') return '待更新';
   return section.stale ? `${summary} · ${section.as_of ?? '旧'} 快照` : summary;
+}
+
+function strategyPicksQuality(section?: WorkbenchStrategyPicks): { allWeak: boolean } {
+  const bands = section?.quality_summary?.bands ?? {};
+  const labels = [
+    ...Object.keys(bands),
+    ...(section?.rows ?? []).map((row) => row.quality_label ?? '').filter(Boolean),
+  ];
+  return { allWeak: labels.length > 0 && labels.every((label) => label === '偏弱') };
+}
+
+function strategyPicksSummary(section?: WorkbenchStrategyPicks): string {
+  if (section?.status !== 'ok') return '待更新';
+  const { allWeak } = strategyPicksQuality(section);
+  const base = allWeak
+    ? `命中 ${section.total ?? 0} 只 · 质检偏弱`
+    : `命中 ${section.total ?? 0} 只 · 展示 ${section.rows?.length ?? 0} 只`;
+  return section.stale ? `${base} · ${section.as_of ?? '旧'} 快照` : base;
 }
 
 function pct(value?: number | null, digits = 1): string {
@@ -266,84 +288,6 @@ function triggerEvidence(item: WorkbenchTriggerItem, group: string): string {
   return parts.filter(Boolean).join(' · ');
 }
 
-const Sparkline: React.FC<{ points?: number[] }> = ({ points }) => {
-  if (!points || points.length < 2) return null;
-  const width = 88;
-  const height = 26;
-  const min = Math.min(...points);
-  const max = Math.max(...points);
-  const span = max - min || 1;
-  const path = points
-    .map((value, index) => {
-      const x = (index / (points.length - 1)) * width;
-      const y = height - ((value - min) / span) * height;
-      return `${index === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(' ');
-  const up = points[points.length - 1] >= points[0];
-  return (
-    <svg
-      width={width}
-      height={height}
-      viewBox={`0 0 ${width} ${height}`}
-      className={up ? 'shrink-0 text-rose-500' : 'shrink-0 text-emerald-500'}
-      aria-hidden="true"
-    >
-      <path d={path} fill="none" stroke="currentColor" strokeWidth={1.5} />
-    </svg>
-  );
-};
-
-const CandleSparkline: React.FC<{ bars?: Array<[number, number, number, number]> }> = ({ bars }) => {
-  if (!bars || bars.length < 2) return null;
-  const width = 112;
-  const height = 34;
-  const low = Math.min(...bars.map(([, , candleLow]) => candleLow));
-  const high = Math.max(...bars.map(([, candleHigh]) => candleHigh));
-  const span = high - low || 1;
-  const padding = 2;
-  const slot = (width - padding * 2) / bars.length;
-  const bodyWidth = Math.max(1.2, slot * 0.55);
-  const y = (value: number) => height - 1 - ((value - low) / span) * (height - 2);
-  return (
-    <svg
-      data-testid="candle-spark"
-      width={width}
-      height={height}
-      viewBox={`0 0 ${width} ${height}`}
-      className="shrink-0"
-      role="img"
-      aria-label="近 20 个交易日 K 线"
-    >
-      {bars.map(([open, candleHigh, candleLow, close], index) => {
-        const center = padding + (index + 0.5) * slot;
-        const openY = y(open);
-        const closeY = y(close);
-        const up = close >= open;
-        return (
-          <g key={index} className={up ? 'text-rose-500' : 'text-emerald-500'}>
-            <line
-              x1={center}
-              x2={center}
-              y1={y(candleHigh)}
-              y2={y(candleLow)}
-              stroke="currentColor"
-              strokeWidth={0.8}
-            />
-            <rect
-              x={center - bodyWidth / 2}
-              y={Math.min(openY, closeY)}
-              width={bodyWidth}
-              height={Math.max(1, Math.abs(openY - closeY))}
-              fill="currentColor"
-            />
-          </g>
-        );
-      })}
-    </svg>
-  );
-};
-
 export const WorkbenchPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const location = useLocation();
@@ -378,6 +322,14 @@ export const WorkbenchPage: React.FC = () => {
   const [brokenSort, setBrokenSort] = useState<SortState>({ key: 'break_count', dir: 'desc' });
   // 页面只读缓存：新日期还没生成时后端返回 pending，这里每 3 秒自动问一次（上限 20 次）
   const [pendingTries, setPendingTries] = useState(0);
+
+  const handleMoatAiUpdated = useCallback((next: WorkbenchDefensiveMoat) => {
+    setData((previous) =>
+      previous
+        ? { ...previous, sections: { ...previous.sections, defensive_moat: next } }
+        : previous,
+    );
+  }, []);
 
   // 离开页面时记住当前滚动位置（按 history entry）。必须用 layout cleanup：
   // 路由切到独立页面后文档变短，浏览器会把 scrollY 夹到 0，passive cleanup 拿到的就是 0。
@@ -1678,9 +1630,8 @@ export const WorkbenchPage: React.FC = () => {
           <ReviewSection
             day={data.review_as_of ?? data.as_of}
             id="strategy-picks"
-            title="策略精选"
-            summary={listSummary(data.sections.strategy_picks,
-              `命中 ${data.sections.strategy_picks?.total ?? 0} 只 · 展示 ${data.sections.strategy_picks?.rows?.length ?? 0} 只`)}
+            title="策略矩阵观察"
+            summary={strategyPicksSummary(data.sections.strategy_picks)}
           >
             {(() => {
               const picks = data.sections.strategy_picks;
@@ -1692,6 +1643,7 @@ export const WorkbenchPage: React.FC = () => {
                 );
               }
               const rows = picks.rows ?? [];
+              const { allWeak } = strategyPicksQuality(picks);
               const strategyLine = (picks.by_strategy ?? [])
                 .map((item) => (item.count > 0 ? `${item.label} ${item.count}` : `${item.label} 0（空窗期）`))
                 .join(' · ');
@@ -1721,6 +1673,10 @@ export const WorkbenchPage: React.FC = () => {
                   {rows.length === 0 ? (
                     <p className="mt-2 text-sm text-muted-foreground">
                       今天矩阵没有产出候选（业绩空窗期 + 图形没命中）。
+                    </p>
+                  ) : allWeak ? (
+                    <p className="mt-2 text-xs text-muted-foreground">
+                      今天命中 {picks.total} 只，质检全部为「偏弱」。仅保留策略产物记录，不展开明细；完整卡片见个人策略页。
                     </p>
                   ) : (
                     <table className="mt-2 w-full text-left text-xs">
@@ -1771,6 +1727,25 @@ export const WorkbenchPage: React.FC = () => {
                 </>
               );
             })()}
+          </ReviewSection>
+
+          <ReviewSection
+            day={data.review_as_of ?? data.as_of}
+            id="defensive-moat"
+            title="弱市防守 · 逆势慢牛"
+            defaultOpen={data.sections.defensive_moat?.market?.label === '偏弱'}
+            summary={listSummary(
+              data.sections.defensive_moat,
+              `候选 ${data.sections.defensive_moat?.counts?.candidates ?? 0} 只 · 新增 ${
+                data.sections.defensive_moat?.counts?.new_today ?? 0
+              } · 重合 ${data.sections.defensive_moat?.counts?.multi_dimension ?? 0}`,
+            )}
+          >
+            <DefensiveMoat
+              section={data.sections.defensive_moat}
+              day={data.review_as_of ?? data.as_of}
+              onAiUpdated={handleMoatAiUpdated}
+            />
           </ReviewSection>
 
           <ReviewSection
@@ -2582,21 +2557,7 @@ export const WorkbenchPage: React.FC = () => {
             )}
           </ReviewSection>
 
-          {/* ⑨ 研究案跨日观察已搬到独立页面 /workbench/research（2026-11-27 用户口径）：
-              首页要回答「今天盯谁」，研究案按复核日推进、长期「本轮有变化 0 案」，
-              留在首页只会挤掉真正要看的票。这里只留一个入口。 */}
-          <Link
-            className="flex min-h-12 items-center gap-2 rounded-md border-b border-border px-3 py-2 text-sm hover:bg-accent"
-            to={`/workbench/research?date=${data.review_as_of ?? data.as_of}`}
-          >
-            <ArrowRight aria-hidden className="size-4 shrink-0 text-primary" />
-            <span className="shrink-0 font-semibold text-foreground">⑨ 研究跟踪</span>
-            <span className="ml-auto text-right text-xs text-muted-foreground tabular-nums">
-              {listSummary(data.sections.research_observe,
-                `观察 ${data.sections.research_observe?.observed ?? 0} 案 · 有变化 ${data.sections.research_observe?.changed ?? 0} 案`)}
-              {data.sections.todos.length > 0 ? ` · 待确认 ${data.sections.todos.length} 条` : ''}
-            </span>
-          </Link>
+          {/* ⑨ 研究案跟踪入口自 2026-12-14 起从每日复盘隐藏；/workbench/research 页面与后端数据保留，可直接访问。 */}
 
           <ReviewSection
             day={data.review_as_of ?? data.as_of}

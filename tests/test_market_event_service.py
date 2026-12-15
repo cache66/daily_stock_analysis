@@ -189,6 +189,55 @@ def test_chemical_organization_direction_is_structural_not_sector_wide_benefit()
     assert "全行业涨价" not in direction["summary"]
 
 
+def test_hot_theme_drops_price_action_headlines(
+    caches, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """纯盘面异动/涨停标题只是行情播报，不聚合为题材热点。"""
+    news_dir = tmp_path / "company_news_action_only"
+    news_dir.mkdir()
+    items = [
+        ("300258", "人形机器人概念走强！300258，20cm涨停！", "12月14日，人形机器人概念股大涨，截至收盘精锻科技20cm涨停。"),
+        ("603119", "浙江荣泰，急拉涨停！人形机器人概念爆发", "12月14日早盘，人形机器人概念爆发，浙江荣泰快速拉升涨停。"),
+        ("603158", "603448、603158，尾盘涨停！两大产业链股，全线爆发！", "汽车零部件等板块纷纷放量上攻，天博智能、腾龙股份临近收盘涨停。"),
+        ("603448", "603448、603158，尾盘涨停！两大产业链股，全线爆发！", "汽车零部件等板块纷纷放量上攻，天博智能、腾龙股份临近收盘涨停。"),
+    ]
+    for code, title, summary in items:
+        _write(news_dir / f"{code}.json", {
+            "code": code, "as_of": "2026-12-02", "status": "ok",
+            "items": [{
+                "title": title, "summary": summary, "date": "2026-12-02",
+                "published_at": "2026-12-02 13:09:00", "source": "证券时报网",
+                "url": "https://example.org/action",
+            }],
+        })
+    monkeypatch.setattr(service, "COMPANY_NEWS_DIR", news_dir)
+
+    result = service.build_market_events("2026-12-02", review=_review(), limit=2)
+
+    assert result["hot_themes"] == []
+    assert "没有带可核事件词" in result["hot_theme_note"]
+    assert service._theme_identity("603448、603158，尾盘涨停！两大产业链股，全线爆发！").startswith("headline:")
+
+
+def test_ministry_name_does_not_trigger_education_direction() -> None:
+    row = {
+        "title": "国产康复机器人企业订单排到明年3月 养老科技市场有望爆发",
+        "summary": (
+            "国家发展改革委、民政部、国家卫生健康委、教育部四部门联合印发"
+            "《“一老一小”服务体系建设实施方案》，鼓励发展适合养老场景的服务机器人。"
+        ),
+        "evaluation": {
+            "sectors": ["养老科技", "康复机器人", "智能穿戴"],
+            "horizon": "中期",
+            "thesis": "四部门方案支持养老科技，康复机器人订单高增",
+        },
+    }
+    direction = service._direction("policy", [row], "政策")
+    assert "教育" not in direction["summary"]
+    assert "养老科技" in direction["summary"]
+    assert "康复机器人" in direction["summary"]
+
+
 def test_education_policy_direction_names_education_sectors() -> None:
     row = {
         "title": "教育领域顶层规划出炉 12只教育股有望受益",

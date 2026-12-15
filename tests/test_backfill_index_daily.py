@@ -2,6 +2,7 @@
 """Tests for the benchmark index backfill helpers."""
 
 import unittest
+from unittest.mock import patch
 
 import pandas as pd
 
@@ -9,6 +10,7 @@ from scripts.backfill_index_daily import (
     _baostock_code,
     _exchange_for,
     _normalize_code,
+    _provider_code,
     _split_codes,
     run_backfill,
 )
@@ -29,6 +31,9 @@ class CodeMappingTestCase(unittest.TestCase):
         self.assertEqual(_baostock_code("000300"), "sh.000300")
         self.assertEqual(_exchange_for("399006"), "sz")
         self.assertEqual(_baostock_code("399006"), "sz.399006")
+        self.assertEqual(_provider_code("000300", "baostock"), "sh.000300")
+        self.assertEqual(_provider_code("000300", "tencent"), "sh000300")
+        self.assertEqual(_provider_code("399006", "akshare"), "sz399006")
 
 
 class _FakeDB:
@@ -128,6 +133,24 @@ class RunBackfillTestCase(unittest.TestCase):
         )
         self.assertTrue(failed_stats[0]["status"].startswith("failed"))
         self.assertEqual(db.saved, [])
+
+    def test_falls_back_to_next_provider(self):
+        db = _FakeDB()
+        chain = [
+            ("baostock", _FakeFetcher(error="blacklisted")),
+            ("tencent", _FakeFetcher(frame=_frame())),
+        ]
+        with patch("scripts.backfill_index_daily._default_fetchers", return_value=chain):
+            stats = run_backfill(
+                db=db,
+                codes=["000300"],
+                start_date="2024-01-01",
+                end_date="2026-09-26",
+            )
+        self.assertEqual(stats[0]["status"], "ok")
+        self.assertEqual(stats[0]["provider"], "tencent")
+        self.assertEqual(len(db.saved), 1)
+        self.assertEqual(db.saved[0]["code"], "000300")
 
 
 if __name__ == "__main__":

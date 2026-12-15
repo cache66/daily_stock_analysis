@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""首页「策略精选」分区：只读策略矩阵产物，历史日期绝不读未来。"""
+"""首页「策略矩阵观察」分区：只读策略矩阵产物，历史日期绝不读未来。"""
 
 from __future__ import annotations
 
@@ -90,6 +90,7 @@ def test_picks_maps_strategy_labels_and_rows(matrix_dir: Path, monkeypatch: pyte
     assert section["total"] == 2
     assert section["by_strategy"][0] == {"id": "hundred_day_high", "label": "新高", "count": 2}
     assert section["by_strategy"][1] == {"id": "earnings_surprise", "label": "业绩", "count": 0}
+    assert "策略矩阵观察" in section["note"]
 
     first, second = section["rows"]
     assert first["strategies"] == ["新高"]

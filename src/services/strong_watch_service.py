@@ -35,6 +35,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
+from .adjusted_ohlc import adjusted_ohlc_exprs, stock_daily_columns
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CACHE_DIR = PROJECT_ROOT / "data" / "cache" / "strong_watch"
 DEFAULT_DB = PROJECT_ROOT / "data" / "stock_analysis.db"
@@ -132,15 +134,12 @@ def _load_spark_bars(
     except sqlite3.Error:
         return {}
     try:
-        columns = {row[1] for row in conn.execute("PRAGMA table_info(stock_daily)")}
-        close_expr = "coalesce(close_adj, close)" if "close_adj" in columns else "close"
-        high_expr = "coalesce(high_adj, high)" if "high_adj" in columns else "high"
-        low_expr = "coalesce(low_adj, low)" if "low_adj" in columns else "low"
+        exprs = adjusted_ohlc_exprs(stock_daily_columns(conn))
         placeholders = ", ".join("?" for _ in wanted)
         rows = conn.execute(
             f"""
-            select code, {close_expr} as close, {high_expr} as high,
-                   {low_expr} as low, coalesce(open, close) as open
+            select code, {exprs['close_expr']} as close, {exprs['high_expr']} as high,
+                   {exprs['low_expr']} as low, {exprs['open_expr']} as open
             from stock_daily
             where code in ({placeholders}) and date <= ?
             order by code, date desc

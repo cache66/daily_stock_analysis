@@ -2,6 +2,59 @@
 
 本文件保留已有工作台变更记录；个人策略的详细变更记在 `个人策略文档/个人策略修改记录.md`，不再复述旧规划的阅读顺序与施工状态。
 
+## 2026-12-15 每日复盘分类导出自选股 txt
+
+- 需求：每日复盘页面模块多，先按分类导出 txt，按需选择导入东方财富（例如炸板不导入）。
+- 实现：新增 `scripts/export_eastmoney_watchlist.py`，读取最新 `home_*.json` 或 `--date` 指定日期，按重点核查、聚焦池、强势观察（主榜/领涨参照）、弱市防守（主榜/转弱失效/固定观察/业绩待验证）、策略矩阵观察、触发扫描各分组、涨停、炸板、热榜、龙虎榜、长线变化、近期炸板再涨停、上涨线索拆成独立文件；`import/` 下仅放一行一个 6 位代码的纯文本，`00_清单.txt`/`00_预览.txt` 仅供查看。已生成 2026-12-15 的导出（26 个非空分类）到 `data/exports/eastmoney_watchlist/20261215/`。
+- 验证：新增 `tests/test_export_eastmoney_watchlist.py` 3 项通过；`py_compile`、`flake8` 通过。
+- 回滚：删除脚本、测试与生成目录即可；未改策略、数据源或现有接口。
+
+## 2026-12-14 修复日 K 复权 OHLC 口径混用
+
+- 问题：排查其他日 K 时发现触发扫描「短期急跌」301190 的 11-17 蜡烛为 `[27.9, 27.9, 26.71, 26.91]`，而原始 OHLC 是 `[27.9, 28.19, 27.0, 27.2]`。根因：`stock_daily` 只有 `close_adj/high_adj/low_adj` 没有 `open_adj`，`scan_triggers.load_bars` 与 `strong_watch_service._load_spark_bars` 用复权高低收配原始 `open`，除权日出现混口径。
+- 修复：新增 `src/services/adjusted_ohlc.py`，统一生成复权 OHLC SQL 表达式（`open` 按 `close_adj/close` 缩放，高低缺失时同比例兜底，缺复权列回退原始价）；接入 `scripts/scan_triggers.py`、`src/services/strong_watch_service.py`、`src/services/defensive_moat_service.py` 和 `api/v1/endpoints/workbench.py` 的 `/kline/{code}`。重建 12-14 触发扫描/强势观察/防守快照与首页缓存，并重启 Web 服务。
+- 验证：`pytest tests/test_scan_triggers.py tests/test_strong_watch.py tests/test_defensive_moat_service.py tests/test_adj_close_backfill.py` 95 passed；`py_compile`、`flake8` 通过。重建后 301190 11-17 K 线为 `[27.6, 27.89, 26.71, 26.91]`，每日复盘全部 351 条 K 线逐根与库内复权 OHLC 一致；个股页 `/kline/301190` 11-17 返回 open 27.6025 / high 27.8894 / low 26.7121 / close 26.91。
+- 回滚：移除 `src/services/adjusted_ohlc.py` 并恢复四处调用；快照与首页缓存重建即可恢复旧展示，无 schema 变更。
+
+## 2026-12-14 弱市防守：修复指数补齐失败导致的日 K 滞后
+
+- 问题：用户反馈雅戈尔 12-14 日 K 与当日上涨记忆不符。核查：`stock_daily` 个股 12-14 已同步（600177 开 9.31 / 高 9.85 / 低 9.30 / 收 9.80，+5.26%），但 `000300` 沪深 300 停在 12-11；19:00 `structure_scan_daily.sh` 调用 `backfill_index_daily.py` 时因 Baostock 黑名单失败，防守模块按指数基准日网格取 61 日与 K 线窗口，导致分区实际算到 12-11（雅戈尔最后显示 12-11 的 9.31）。
+- 修复：`scripts/backfill_index_daily.py` 指数抓取增加 Baostock → 腾讯 → 东财回退，已补入 `000300` 12-14（收 3998.25）；`defensive_moat_service` 个股 K 线改按 `as_of` 取库内最新日线，指数基准落后时置 `stale` 并在 limitations 写明基准日；重建 `snapshot_20261214.json` 与 `home_20261214.json`。
+- 验证：新增指数回退与 stale/日 K 回归用例；`pytest tests/test_backfill_index_daily.py tests/test_defensive_moat_service.py` 21 passed；`py_compile` / `flake8` 通过。重建后雅戈尔 12-14 K 线 `[9.31, 9.85, 9.30, 9.80]`，close 9.80，20 日 13.95%。
+- 回滚：恢复 `backfill_index_daily.py` 与 `defensive_moat_service.py` 改动即可；数据库补齐与首页缓存均为本地数据产物，无 schema 变更。
+
+## 2026-12-14 每日复盘隐藏研究案跟踪入口
+
+- 需求：用户反馈每日复盘的研究案跟踪入口「有点鸡肋」，先从每日复盘隐藏。
+- 实现：移除 `apps/dsa-web/src/pages/WorkbenchPage.tsx` 的「⑨ 研究跟踪」入口链接；保留 `/workbench/research` 路由、`WorkbenchResearchPage`、后端 `sections.research_observe` / `sections.todos` 字段及夜间观察/复核流程，仍可直接通过 URL 访问。同步每日复盘玩法、策略目录与基线说明。
+- 验证：`WorkbenchInteractions` 新增「每日复盘不再显示研究跟踪入口」断言并全部 30 项通过；`npm run lint`、`npm run build` 通过。后端未改。
+- 限制 / 风险：研究页无每日复盘入口，只能直接访问 URL；首页载荷字段保留，不影响其它调用方。
+- 回滚：恢复 `WorkbenchPage.tsx` 中「⑨ 研究跟踪」Link 块即可；无数据或配置迁移。
+
+## 2026-12-14 上涨线索：过滤行情播报与泛行业噪声
+
+- 需求：12-14 `002467 二六三` 的核对时间线 14 条里，多数是工信部 IDC 计费、美光 NAND、SK 存储、阿波罗/澳新银行行业快讯，以及「急拉涨停/2连板」「85股股东户数」等行情播报和仅提及，用户反馈是垃圾新闻。
+- 实现：`stock_catalyst_evidence.py` 增补 `TAPE/RECAP` 噪声词（评级、ETF、涨超/跌超、盘中/收盘、封板、涨停潮、附股、N 天 M 板等）；`stock_catalyst_service._usable_event` 过滤仅提及、纯行情播报（保留澄清/风险反证）、非 actionable 的 sector 新闻和投资者套话/股东会/募集资金变更/投资成立公司等例行公告；热榜 F10 板块只展示，行业关联优先用热度关键词与涨停行业。
+- 验证：12-14 重建后 002467 时间线 14→0（未找到明确催化）；全部事件 312→79、仅提及 64→0、行情播报 170→14（剩余均为澄清/风险反证）；`with_primary` 12→8。`tests/test_stock_catalyst_service.py` 18 项通过，相关测试合计 38 项通过。
+- 限制：仍保留直接公司事件中未匹配动作词的业务进展/增资/权益变动等供核对；行业关联仍是弱证据，不把行业消息当个股确认。
+
+## 2026-12-14 今日重要事件：过滤纯行情播报题材
+
+- 需求：12-14「题材热点」三条均为「浙江荣泰，急拉涨停！人形机器人概念爆发」「603448、603158，尾盘涨停」等标题新闻，没有可核事件，用户反馈没有价值。
+- 实现：`src/services/market_event_service.py` 把题材词拆成事件词与热度词，只保留带上市/融资/政策/量产/订单等可核事件词、且覆盖 ≥2 只股票的同题材报道；纯行情播报标题过滤；`_theme_identity` 忽略「两大」等泛化名称。同步修正「教育部」被 `"教育" in text` 误命中教育方向的问题。`ImportantEvents.tsx` 来源标题为空时兜底显示「原文」。
+- 验证：12-14 首页重建后 `hot_themes=[]`，`hot_theme_note` 说明只收带可核事件词的同题材聚合；主事件方向改为养老科技/康复机器人/智能穿戴；`tests/test_market_event_service.py` 23 项通过。
+- 限制：仍不要求官方确认，带事件词的传闻仍可能作为「待核」线索展示；重大事件门槛不变。
+
+## 2026-12-14 每日复盘新增弱市防守 · 逆势慢牛
+
+- 新分区：`sections.defensive_moat`（首页缓存 schema 26），位于策略矩阵观察之后；市场偏弱时默认展开。后端 `src/services/defensive_moat_service.py` 纯本地计算，页面请求不联网。
+- 资格：非 ST/科创/北交所/B 股，20 日均额 ≥1 亿，财报最多落后两期，净利 >0、ROE ≥5%，且营收/净利增长或股息率 ≥4% 至少一项。防守：20 日超额 >0、波动 <35%、60 日回撤 ≤12%、下跌日抗跌率 ≥60%。主榜再加至少一个趋势标签（连涨/上涨结构），把 12-11 的 142 只防守池收敛到 29 只。
+- 分级与状态：A/B/B?/C/D；净利同比缺失单列「数据不足」。每日快照跟踪今日新增/持续入选/趋势转弱/资格失效；首次运行不标新增，技术失效最多 2 个交易日观察，财报硬失效立即退出。固定观察显示未达标原因（如中谷物流波动 36.88%、抗跌率 58.82%），业绩不合格但防守强的股票单独折叠为「相对强势 · 业绩待验证」，不计入主榜。
+- AI：`POST /api/v1/workbench/defensive-moat/ai`，只覆盖主榜前 8、新增、转弱/失效和 C 级承压票；同日同事实指纹缓存复用，不参与资格判定。模型不可用时确定性主榜不受影响。
+- 前端：抽出 `Sparklines.tsx` 复用 20 根 OHLC 日 K；`DefensiveMoat.tsx` 单列、默认 8 只、筛选和展开状态写 sessionStorage，手机端筛选横向滑动。策略标签、分级和状态统一为中性 Badge/文字，财务与防守数字不再红绿着色；手机端日 K 缩为 72px 并放到标签行右侧，避免挤压财务文字。
+- 策略矩阵观察：每日复盘「策略精选」降级为「策略矩阵观察」，默认折叠；质检全部偏弱时只显示命中数与风险摘要，不铺明细表。依据：近 30 个矩阵交易日 551 只候选全为偏弱；12-14 命中 20 只（19 百日新高 + 1 趋势、0 业绩）也全部偏弱。策略阈值、矩阵产物与优先核查来源未改。
+- 验证：新增 `tests/test_defensive_moat_service.py` 13 项通过；`py_compile`、flake8（新文件 0 错误）、Web `tsc -b`、`npm run lint`（仅既有 2 条 warning）、`npm run build` 通过。12-11 本机漏斗 4,339 → 1,039 → 456 → 155 → 142 → 29，羚锐/苏泊尔/伊利/公牛进入主榜；中谷物流固定观察原因与用户离线实验一致。真实模型未调用。
+
 ## 2026-12-13 每日复盘剔除科创板、默认展开与强势 K 线
 
 - 科创板：`market_review_service` 在建池时剔除 688/689，`workbench._drop_hidden_board_stocks` 递归过滤各分区，`scan_triggers` 用根配置 `exclude_boards=["star"]` 全局剔除；涨停/炸板/跌停家数、触发扫描 counts 跟着变，不在前端只藏行。

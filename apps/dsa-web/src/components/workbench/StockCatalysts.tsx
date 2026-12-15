@@ -8,7 +8,7 @@ const PREVIEW_GROUPS = 3;
 const PAGE_SIZE = 10;
 const LABELS: Record<string, string> = {
   limit_up: '涨停', broken: '炸板', strong: '近 5 日', slow_climb: '阶段上涨', wave_up: '近 20 日',
-  hot: '热榜', strategy_picks: '策略精选', focus_pool: '聚焦池', follow: '跟进',
+  hot: '热榜', strategy_picks: '策略矩阵观察', focus_pool: '聚焦池', follow: '跟进',
 };
 const WHEN = {
   before: '之前发布', old: '此前旧闻', after: '首封后', during: '区间内', uncertain: '先后不明', background: '早期背景',

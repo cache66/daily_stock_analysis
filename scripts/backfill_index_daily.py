@@ -6,8 +6,9 @@
 000300（沪深300）此前缺库，补齐后可做同口径复跑。
 
 实现：
-- 抓取复用 `BaostockFetcher.get_daily_data()`（传入 `sh.000300` 形式的代码
-  可绕过股票前缀推断，按 `sh.` / `sz.` 前缀原样透传）；
+- 抓取优先复用 `BaostockFetcher.get_daily_data()`（传入 `sh.000300` 形式的代码
+  可绕过股票前缀推断，按 `sh.` / `sz.` 前缀原样透传）；登录/接口失败时依次
+  回退 `TencentFetcher`、`AkshareFetcher`，避免单个免费源失效拖垮当日指数；
 - 写库复用 `DatabaseManager.save_daily_data()` 的 (code,date) UPSERT；
 - `canonical_id` 不显式传入，由存储层按解析器契约推导：裸 6 位代码恒为
   股票路径 canonical（如 `sz000300`），与既有 000905 行一致，也不会被
@@ -25,13 +26,12 @@ import logging
 import sys
 from datetime import date
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from data_provider.baostock_fetcher import BaostockFetcher  # noqa: E402
 from src.storage import DatabaseManager  # noqa: E402
 
 logger = logging.getLogger("backfill_index_daily")
@@ -68,6 +68,26 @@ def _baostock_code(code: str) -> str:
     return f"{_exchange_for(code)}.{code}"
 
 
+def _provider_code(code: str, provider: str) -> str:
+    """不同数据源使用的指数代码形式：Baostock 带点，腾讯/东财不带点。"""
+    exchange = _exchange_for(code)
+    if provider == "baostock":
+        return f"{exchange}.{code}"
+    return f"{exchange}{code}"
+
+
+def _default_fetchers() -> List[Tuple[str, Any]]:
+    from data_provider.akshare_fetcher import AkshareFetcher
+    from data_provider.baostock_fetcher import BaostockFetcher
+    from data_provider.tencent_fetcher import TencentFetcher
+
+    return [
+        ("baostock", BaostockFetcher()),
+        ("tencent", TencentFetcher()),
+        ("akshare", AkshareFetcher()),
+    ]
+
+
 def run_backfill(
     *,
     db: DatabaseManager,
@@ -77,7 +97,9 @@ def run_backfill(
     dry_run: bool = False,
     fetcher: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
-    active_fetcher = fetcher or BaostockFetcher()
+    providers: List[Tuple[str, Any]] = (
+        [("custom", fetcher)] if fetcher is not None else _default_fetchers()
+    )
     stats: List[Dict[str, Any]] = []
     for raw_code in codes:
         code = _normalize_code(raw_code)
@@ -91,22 +113,45 @@ def run_backfill(
             "inserted": 0,
             "status": "ok",
         }
-        try:
-            frame = active_fetcher.get_daily_data(
-                stock_code=bs_code,
-                start_date=start_date,
-                end_date=end_date,
-                days=0,
-            )
-        except Exception as exc:  # noqa: BLE001 - 单指数失败继续
-            item["status"] = f"failed: {exc}"
+        frame = None
+        errors: List[str] = []
+        for provider_name, active_fetcher in providers:
+            provider_code = _provider_code(code, provider_name)
+            try:
+                candidate = active_fetcher.get_daily_data(
+                    stock_code=provider_code,
+                    start_date=start_date,
+                    end_date=end_date,
+                    days=0,
+                )
+            except Exception as exc:  # noqa: BLE001 - 单源失败继续下一个
+                errors.append(f"{provider_name}: {exc}")
+                logger.warning(
+                    "index backfill provider failed: code=%s provider=%s error=%s",
+                    code,
+                    provider_name,
+                    exc,
+                )
+                continue
+            if candidate is None or candidate.empty:
+                errors.append(f"{provider_name}: empty")
+                logger.warning(
+                    "index backfill provider empty: code=%s provider=%s (%s)",
+                    code,
+                    provider_name,
+                    provider_code,
+                )
+                continue
+            frame = candidate
+            item["provider"] = provider_name
+            break
+        if frame is None:
+            if errors and all(error.endswith(": empty") for error in errors):
+                item["status"] = "empty"
+            else:
+                item["status"] = "failed: " + "; ".join(errors)
             stats.append(item)
-            logger.warning("index backfill failed: code=%s error=%s", code, exc)
-            continue
-        if frame is None or frame.empty:
-            item["status"] = "empty"
-            stats.append(item)
-            logger.warning("index backfill empty: code=%s (%s)", code, bs_code)
+            logger.warning("index backfill failed: code=%s error=%s", code, item["status"])
             continue
         item["rows"] = int(len(frame))
         if not dry_run:
@@ -151,8 +196,9 @@ def main() -> int:
     )
     failed = 0
     for item in stats:
+        provider = f" provider={item['provider']}" if item.get("provider") else ""
         print(
-            f"[index-backfill] {item['code']} ({item['baostock_code']}): "
+            f"[index-backfill] {item['code']} ({item['baostock_code']}{provider}): "
             f"rows={item['rows']} inserted={item['inserted']} status={item['status']}"
         )
         if str(item["status"]).startswith("failed"):

@@ -24,19 +24,25 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 EVENT_ARCHIVE_DIR = PROJECT_ROOT / "data" / "cache" / "workbench" / "events"
 COMPANY_NEWS_DIR = PROJECT_ROOT / "data" / "cache" / "company_news"
 HOT_THEME_LIMIT = 3
-# 题材热点：不要求官方确认，靠「同题材在多只个股快讯里重复出现」判断热度。
-# 只作炒作线索，不能当成个股受益或业绩订单。
-HOT_THEME_WORDS = (
-    "概念", "涨停", "连板", "龙头", "爆发", "拉升", "上市", "IPO", "估值",
-    "融资", "递表", "借壳", "资产注入", "参股", "入股", "并购", "重组",
-    "开源", "大模型", "官宣", "引爆", "发布会",
+# 题材热点：不要求官方确认，但必须带可核事件词；纯盘面异动/涨停标题只算行情播报，不聚合。
+HOT_THEME_EVENT_WORDS = (
+    "上市", "IPO", "估值", "融资", "递表", "借壳", "资产注入", "参股", "入股",
+    "并购", "重组", "开源", "大模型", "官宣", "发布会", "量产", "订单", "中标",
+    "获批", "批复", "规划", "意见", "方案", "通知", "补贴", "试点", "涨价",
+    "提价", "突破", "签约", "合作", "供货", "牌照", "白皮书",
 )
+HOT_THEME_MOMENTUM_WORDS = ("概念", "涨停", "连板", "龙头", "爆发", "拉升")
+HOT_THEME_WORDS = HOT_THEME_EVENT_WORDS + HOT_THEME_MOMENTUM_WORDS
 HOT_THEME_STRONG_WORDS = ("概念", "涨停", "连板", "龙头", "爆发", "拉升")
 HOT_THEME_RECAP_WORDS = (
     "复盘", "资金流向", "主力资金", "净流入", "净流出", "龙虎榜", "收盘",
     "行情播报", "涨幅偏离", "成交额", "沪指", "创指", "大盘",
 )
 _THEME_ASCII_STOP = {"IPO", "AI", "ETF", "A", "H", "US", "PE", "PB", "CPO", "PCB", "GPU", "API", "POC"}
+_THEME_NAME_STOP = {
+    "这一", "该", "板块", "两大", "三大", "多只", "个股", "产业链", "概念股",
+    "相关", "龙头", "题材", "全线",
+}
 DEFAULT_EVENT_LIMIT = 3
 MAX_CORROBORATING_REPORTS = 3
 MARKET_OPEN = time(9, 30)
@@ -537,7 +543,7 @@ def _direction(kind: str, rows: Sequence[dict], category: str = "policy") -> dic
             "单方面免签延长，入境游和航空需求预期改善。",
             "政策已落地，但客流恢复还取决于航班和消费，不等于业绩立即兑现。", horizon,
         )
-    if "教育" in text:
+    if "教育" in text.replace("教育部", ""):
         return _direction_payload(
             "偏利好（政策）", ["教育", "教育信息化", "智慧教育"], [],
             "基础教育高质量发展意见出台，优质教育供给和信息化投入预期提升。",
@@ -796,13 +802,17 @@ def _theme_identity(title: str) -> str:
             if len(token) >= 4:
                 return f"theme:{token}"
         match = re.search(r"([\u4e00-\u9fff]{2,10})(?:概念|板块|产业链|题材)", text)
-        if match and match.group(1) not in ("这一", "该", "板块"):
+        if match and match.group(1) not in _THEME_NAME_STOP:
             return f"theme:{match.group(1)}"
     return f"headline:{normalize_title(text)}"
 
 
 def _hot_theme_groups(as_of: str) -> List[dict]:
-    """按题材聚合当日个股快讯；只有「多只票同时出现」或强热度词才保留。"""
+    """按题材聚合当日个股快讯；至少覆盖 2 只股票，且必须有可核事件词。
+
+    纯「急拉涨停 / 盘中走强 / 尾盘涨停 / 全线爆发」这类标题只是行情播报，
+    不构成题材线索；避免把媒体标题直接当事件卡。
+    """
     groups: Dict[str, dict] = {}
     for row in _company_news_rows(as_of):
         text = f"{row['title']} {row['summary']}"
@@ -810,9 +820,9 @@ def _hot_theme_groups(as_of: str) -> List[dict]:
             continue
         if _is_market_recap(row["title"]):
             continue
-        hot = {word for word in HOT_THEME_WORDS if word in text}
-        if not hot:
+        if not any(word in text for word in HOT_THEME_EVENT_WORDS):
             continue
+        hot = {word for word in HOT_THEME_WORDS if word in text}
         key = _theme_identity(row["title"])
         if not key.startswith("theme:"):
             continue
@@ -822,12 +832,12 @@ def _hot_theme_groups(as_of: str) -> List[dict]:
         group["hot"].update(hot)
     ranked: List[dict] = []
     for group in groups.values():
-        strong = any(word in group["hot"] for word in HOT_THEME_STRONG_WORDS)
-        if len(group["codes"]) < 2 and not strong:
+        if len(group["codes"]) < 2:
             continue
         group["score"] = (
             len(group["codes"]) * 4 + len(group["hot"]) * 2
-            + (3 if strong else 0) + min(len(group["rows"]), 5)
+            + (3 if any(word in group["hot"] for word in HOT_THEME_STRONG_WORDS) else 0)
+            + min(len(group["rows"]), 5)
         )
         ranked.append(group)
     ranked.sort(key=lambda group: (
@@ -940,11 +950,11 @@ def _build_hot_themes(
         note = (
             "个股快讯缓存未覆盖，题材热点为空。"
             if not COMPANY_NEWS_DIR.is_dir()
-            else "当日个股快讯里没有可聚合的题材热点。"
+            else "当日个股快讯里没有带可核事件词的同题材聚合（纯盘面异动/涨停标题不展示）。"
         )
         return [], note
     cards = [_hot_theme_card(group, as_of, review, watch_codes) for group in groups[:max(0, limit)]]
-    return cards, "同题材个股快讯聚合；消息/传闻只作炒作线索，不构成受益确认。"
+    return cards, "同题材个股快讯聚合，只收带上市/融资/政策/量产等事件词的报道；纯盘面异动不展示，消息/传闻只作炒作线索，不构成受益确认。"
 
 
 def _archive_path(as_of: str) -> Path:

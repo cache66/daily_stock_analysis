@@ -24,7 +24,7 @@ from __future__ import annotations
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Set
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CACHE_DIR = PROJECT_ROOT / "data" / "cache" / "focus_pool"
@@ -121,6 +121,7 @@ def build_focus_pool(
     lhb: Optional[Dict[str, Any]] = None,
     review: Optional[Dict[str, Any]] = None,
     structure: Optional[Iterable[Dict[str, Any]]] = None,
+    metrics: Optional[Mapping[str, Dict[str, Any]]] = None,
     size: int = DEFAULT_SIZE,
     concept_min_count: int = 2,
 ) -> Dict[str, Any]:
@@ -128,7 +129,9 @@ def build_focus_pool(
 
     **任一来源命中即可入围**（并集），再按权重加权排序；不是三线同时满足的交集。
     ``structure`` 是「结构候选」（可来自 ``hotspot`` 等方法的 candidates），
-    用来给不在热榜但结构好的票兜底；没有就只靠热榜 + 资金。
+    用来给不在热榜但结构好的票兜底；``metrics`` 是本地日线计算的
+    code→结构指标（20 日超额、MA20 偏离），覆盖所有热榜/资金候选，
+    避免非 hotspot 候选被误标成「结构未确认」。
     """
     hot = _index_hot(hot_board)
     lhb_index = _index_lhb(lhb)
@@ -138,6 +141,9 @@ def build_focus_pool(
         code = str(row.get("code") or "")
         if code:
             structure_index[code] = row
+    metrics_index: Dict[str, Dict[str, Any]] = {
+        str(code): row for code, row in (metrics or {}).items() if isinstance(row, dict)
+    }
     main_concepts = _top_concepts(hot_board, min_count=concept_min_count)
 
     universe: Set[str] = set(hot) | set(lhb_index) | set(limit_index)
@@ -149,7 +155,10 @@ def build_focus_pool(
         hot_row = hot.get(code) or {}
         lhb_row = lhb_index.get(code) or {}
         limit_row = limit_index.get(code) or {}
-        struct_row = structure_index.get(code) or {}
+        struct_row = {
+            **(structure_index.get(code) or {}),
+            **(metrics_index.get(code) or {}),
+        }
 
         score = 0.0
         reasons: List[str] = []
@@ -199,16 +208,23 @@ def build_focus_pool(
         dist = _f(struct_row.get("dist_ma20"))
         structure_confirmed = False
         structure_missing_ma20 = False
+        structure_state = "missing"
         if excess is not None and excess > 0:
             if dist is not None and dist >= 0:
                 # 只有「跑赢 + 站上 MA20」同时成立才给结构分
                 score += WEIGHTS["structure"]
                 reasons.append(f"20 日超额 +{excess:.1f}pp，站稳 MA20")
                 structure_confirmed = True
+                structure_state = "confirmed"
             elif dist is None:
                 # MA20 缺失：超额如实展示，但不能下「站稳」结论，也不加分（2026-12-07）
                 structure_missing_ma20 = True
+                structure_state = "missing_ma20"
                 reasons.append(f"20 日超额 +{excess:.1f}pp（MA20 数据缺失，结构未确认）")
+            else:
+                structure_state = "below_ma20"
+        elif excess is not None:
+            structure_state = "underperform"
 
         if not reasons:
             continue
@@ -231,9 +247,12 @@ def build_focus_pool(
                 "in_hot": bool(hot_row),
                 "in_lhb": bool(lhb_row),
                 "in_limit_up": bool(limit_row),
-                # 结构是否被确认（跑赢 + 站上 MA20）；MA20 缺失时另标，界面要按维度展示证据
+                # 结构是否被确认（跑赢 + 站上 MA20）；其余状态用于界面/优先核查写清缺口
                 "in_structure": structure_confirmed,
                 "structure_missing_ma20": structure_missing_ma20,
+                "structure_state": structure_state,
+                "excess20_pp": round(excess, 2) if excess is not None else None,
+                "dist_ma20": round(dist, 4) if dist is not None else None,
             }
         )
 
@@ -252,13 +271,14 @@ def build_focus_pool(
             "lhb": len(lhb_index),
             "limit_up": len(limit_index),
             "structure": len(structure_index),
+            "structure_metrics": len(metrics_index),
             "scored": len(rows),
         },
         "main_concepts": sorted(main_concepts),
         "limitations": [
             "只回答「今天先看哪几只」，不是买卖建议，也不给目标价",
             "热榜是注意力不是资金：人气高的票可能当天在跌（榜单里混有下跌票）",
-            "结构分只给不在热榜/资金面上的票兜底，权重最低；纯结构票进不了前列",
+            "结构分按本地日线的 20 日超额与 MA20 位置计算（权重最低）；纯结构票没有注意力/资金证据时进不了前列",
             "龙虎榜是盘后披露，只能用于次日及以后",
         ],
     }

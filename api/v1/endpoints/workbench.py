@@ -85,7 +85,11 @@ HOME_REBUILD_MIN_INTERVAL = 60  # 同一 key 60s 内只排一次后台重建，�
 # 24：复盘短名单（仅夜间终版生成，页面重算只读同日同输入快照）
 # 25：全量涨停/炸板、热榜解释覆盖率和可核对的催化时间线
 # 26：弱市防守 · 逆势慢牛（业绩资格 + 防守指标 + 画像标签 + 历史状态）
-HOME_CACHE_SCHEMA = 26
+# 27：⑦ 长线观察改为月度长线池（业绩+筹码+慢牛，老成员不因单日排名换股）
+# 28：复盘账本改为当日百日新高快照（不再展示历史验证样本）
+# 29：小涨连绵与弱市防守合并为一个列表（统一业绩分级，支持业绩优先排序）
+# 30：个股快讯补采集股票事件（立案/被抓/订单/大单）、风险码表与 AI 解释
+HOME_CACHE_SCHEMA = 30
 _HOME_MEMO: Dict[str, Any] = {}
 _HOME_REBUILD_LOCK = threading.Lock()
 _HOME_REBUILD_AT: Dict[str, float] = {}
@@ -1140,6 +1144,13 @@ def _build_home_payload(
     hot_codes = _hot_codes(review, hot_board_payload)
     from src.services.market_event_service import build_market_events
 
+    stock_news_section = _stock_news(
+        news_anchor,
+        _watch_codes(payload_todos, payload_observe, payload_scan),
+        hot_codes=hot_codes,
+    )
+    _attach_stock_events(stock_news_section, review_date)
+    defensive_moat_section = _defensive_moat(as_of, persist=_is_latest_view(date_str))
     payload = {
         "schema": HOME_CACHE_SCHEMA,
         "as_of": as_of,
@@ -1157,23 +1168,20 @@ def _build_home_payload(
             ),
             "hot_board": hot_board_payload,
             "strategy_picks": _strategy_picks(review_date),
-            "defensive_moat": _defensive_moat(as_of, persist=_is_latest_view(date_str)),
+            "defensive_moat": defensive_moat_section,
+            "slow_climb": _slow_climb_merged(as_of, payload_scan, defensive_moat_section),
             "strong_watch": _strong_watch(review_date),
             "focus_pool": _focus_pool(review_date),
             "broken_followup_brief": _broken_followup_brief(review_date),
             "news": _market_news(news_anchor),
-            "stock_news": _stock_news(
-                news_anchor,
-                _watch_codes(payload_todos, payload_observe, payload_scan),
-                hot_codes=hot_codes,
-            ),
+            "stock_news": stock_news_section,
             "source_health": _source_health(review_date),
             "lhb": _lhb(review_date),
-            "review_ledger": _review_ledger(review_date),
+            "hundred_day_high": _hundred_day_high(review_date),
             # 炸板→再涨停的交叉：今天涨停里有哪些票近 N 日炸过板
             "recent_breaks": _recent_breaks(as_of),
             "shortline": index.get("methods") or [],
-            "longterm_changes": _longterm_changes(as_of),
+            "longterm_pool": _longterm_pool(as_of),
             "research_observe": payload_observe,
             "trigger_scan": payload_scan,
             "receipts": receipts,
@@ -1206,6 +1214,10 @@ def _build_home_payload(
     payload["sections"]["stock_catalysts"] = build_stock_catalysts(
         review_date, payload["sections"], HOME_CACHE_DIR, refresh=refresh_companies, generate=ai_shortlist,
     )
+    _attach_positive_catalysts(payload["sections"]["stock_catalysts"], stock_news_section)
+    from src.services.stock_event_service import annotate_risk_flags
+
+    annotate_risk_flags(payload["sections"], stock_news_section.get("risk_codes") or {})
     payload["sections"]["review_shortlist"] = build_review_shortlist(
         review_date, payload["sections"], HOME_CACHE_DIR, generate=ai_shortlist,
     )
@@ -1265,6 +1277,175 @@ def _trigger_scan(as_of: str, limit: int = 100) -> Dict[str, Any]:
         "market_cap_as_of": payload.get("market_cap_as_of"),
         "items": items,
         "confirm": _breakout_confirm(as_of),
+        "limitations": limitations,
+    }
+
+
+def _slow_climb_merged(
+    as_of: str,
+    trigger_scan: Dict[str, Any],
+    defensive_moat: Dict[str, Any],
+) -> Dict[str, Any]:
+    """小涨连绵 + 弱市防守合并视图：统一业绩分级，有业绩的排前面。"""
+    empty = {
+        "status": "pending",
+        "as_of": as_of,
+        "reason": "尚无小涨连绵或弱市防守数据",
+        "stale": False,
+        "market": {},
+        "counts": {},
+        "rows": [],
+        "limitations": [],
+    }
+    if not isinstance(trigger_scan, dict) or not isinstance(defensive_moat, dict):
+        return empty
+    scan_as_of = str(trigger_scan.get("as_of") or as_of)[:10]
+    slow_items = [
+        item
+        for item in ((trigger_scan.get("items") or {}).get("slow_climb") or [])
+        if isinstance(item, dict) and item.get("code") and not _is_hidden_board_code(item.get("code"))
+    ]
+    moat_rows = [
+        row
+        for row in (defensive_moat.get("rows") or [])
+        if isinstance(row, dict) and row.get("code") and not _is_hidden_board_code(row.get("code"))
+    ]
+    if not slow_items and not moat_rows:
+        reason = trigger_scan.get("reason") or empty["reason"]
+        return {**empty, "reason": reason, "status": trigger_scan.get("status") or "pending"}
+
+    moat_by_code = {str(row["code"]).zfill(6): row for row in moat_rows}
+    slow_codes = [str(item["code"]).zfill(6) for item in slow_items]
+    missing_codes = [code for code in dict.fromkeys(slow_codes) if code not in moat_by_code]
+    evaluated: Dict[str, Dict[str, Any]] = {}
+    limitations: List[str] = []
+    if missing_codes:
+        try:
+            from src.services.defensive_moat_service import evaluate_codes
+
+            evaluated = evaluate_codes(scan_as_of, missing_codes)
+        except Exception as exc:  # noqa: BLE001 - 单只业绩补算失败不阻断合并列表
+            logger.warning("小涨连绵业绩补算失败 as_of=%s: %s", scan_as_of, exc, exc_info=True)
+            limitations.append("小涨连绵的业绩/防守指标补算失败，业绩未通过按数据不足展示")
+        if not evaluated and missing_codes:
+            limitations.append("部分小涨连绵股票缺少本地日线或财报，业绩未通过按数据不足展示")
+
+    rows_by_code: Dict[str, Dict[str, Any]] = {}
+    for item in slow_items:
+        code = str(item["code"]).zfill(6)
+        if code in rows_by_code:
+            continue
+        moat_row = moat_by_code.get(code)
+        base = moat_row or evaluated.get(code) or {}
+        name = base.get("name") or item.get("name") or code
+        industry = base.get("industry") or ""
+        business = base.get("business") or {
+            "qualified": False,
+            "hard_ok": False,
+            "growth_ok": False,
+            "growth_reasons": [],
+            "reasons": ["本地业绩数据不足"],
+        }
+        financial = base.get("financial") or {}
+        price = base.get("price") or {}
+        slow_payload = {
+            key: item.get(key)
+            for key in (
+                "chg20_pct", "up_day_ratio", "median_abs_ret", "max_pullback_pct",
+                "recovery_days", "ma10", "ma20", "from_high_pct", "phase", "stage",
+                "nmc_yi", "vol_ratio20_60", "lhb_days", "lhb_net_wan", "lhb_inst_wan",
+                "lhb_north_wan", "lhb_seat", "lhb_seat_short", "lhb_seat_days",
+                "lhb_seat_net_wan", "lhb_retail_days", "market_ret20_pct",
+                "market_weak", "why", "move", "spark", "spark_bars",
+            )
+            if item.get(key) is not None
+        }
+        slow_payload["slow_grade"] = item.get("grade")
+        rows_by_code[code] = {
+            "code": code,
+            "name": name,
+            "industry": industry,
+            "close": base.get("close") if base.get("close") is not None else item.get("close"),
+            "sources": ["slow_climb"] + (["moat"] if moat_row else []),
+            "is_slow_climb": True,
+            "is_moat": bool(moat_row),
+            "moat_main": bool(moat_row.get("is_main")) if moat_row else False,
+            "moat_status": moat_row.get("status") if moat_row else None,
+            "moat_streak": moat_row.get("streak") if moat_row else None,
+            "grade": base.get("grade") or "D",
+            "grade_label": base.get("grade_label") or "数据不足",
+            "grade_tone": base.get("grade_tone") or "muted",
+            "business": business,
+            "financial": financial,
+            "price": price,
+            "structure": base.get("structure") or {},
+            "labels": base.get("labels") or [],
+            "dimensions": base.get("dimensions") or [],
+            "multi_dimension": bool(base.get("multi_dimension")),
+            "ai_text": moat_row.get("ai_text") if moat_row else None,
+            "ai_generated_at": moat_row.get("ai_generated_at") if moat_row else None,
+            "reason": base.get("reason") or "",
+            "slow": slow_payload,
+        }
+
+    for moat_row in moat_rows:
+        code = str(moat_row["code"]).zfill(6)
+        if code in rows_by_code:
+            continue
+        copied = dict(moat_row)
+        copied.update(
+            {
+                "code": code,
+                "sources": ["moat"],
+                "is_slow_climb": False,
+                "is_moat": True,
+                "moat_main": bool(moat_row.get("is_main")),
+                "moat_status": moat_row.get("status") or "",
+                "moat_streak": moat_row.get("streak") or 0,
+                "slow": None,
+            }
+        )
+        rows_by_code[code] = copied
+
+    rows = list(rows_by_code.values())
+
+    def sort_key(row: Dict[str, Any]) -> tuple:
+        business = row.get("business") or {}
+        financial = row.get("financial") or {}
+        slow = row.get("slow") or {}
+        profit_yoy = financial.get("net_profit_yoy_pct")
+        return (
+            0 if business.get("qualified") else 1,
+            {"A": 0, "B": 1, "B?": 1.5, "C": 2}.get(row.get("grade"), 3),
+            1 if row.get("moat_status") in ("趋势转弱", "资格失效") else 0,
+            -(profit_yoy if isinstance(profit_yoy, (int, float)) else -9999.0),
+            -(slow.get("chg20_pct") if isinstance(slow.get("chg20_pct"), (int, float)) else -9999.0),
+            str(row.get("code") or ""),
+        )
+
+    rows.sort(key=sort_key)
+    slow_code_set = {str(item["code"]).zfill(6) for item in slow_items}
+    moat_code_set = {str(row["code"]).zfill(6) for row in moat_rows}
+    counts = {
+        "total": len(rows),
+        "slow_climb": len(slow_code_set),
+        "moat": len(moat_code_set),
+        "both": len(slow_code_set & moat_code_set),
+        "qualified": sum(1 for row in rows if (row.get("business") or {}).get("qualified")),
+        "grade_a": sum(1 for row in rows if row.get("grade") == "A"),
+        "grade_b": sum(1 for row in rows if row.get("grade") in ("B", "B?")),
+        "grade_c": sum(1 for row in rows if row.get("grade") == "C"),
+        "grade_d": sum(1 for row in rows if row.get("grade") == "D"),
+    }
+    if not any(r.get("is_slow_climb") for r in rows):
+        limitations.append("当日触发扫描没有小涨连绵结果，当前仅展示弱市防守名单")
+    return {
+        "status": "ok",
+        "as_of": scan_as_of,
+        "stale": bool(trigger_scan.get("stale")),
+        "market": defensive_moat.get("market") or {},
+        "counts": counts,
+        "rows": rows,
         "limitations": limitations,
     }
 
@@ -1568,7 +1749,7 @@ def _stock_news_section(review_date: str, sections: Dict[str, Any]) -> Dict[str,
     """按已缓存首页的同一批关注对象和热票重算个股快讯，不重算整页。"""
     latest_trade = _latest_trade_date()
     news_anchor = date.today().isoformat() if review_date >= latest_trade else review_date
-    return _stock_news(
+    section = _stock_news(
         news_anchor,
         _watch_codes(
             sections.get("todos"),
@@ -1577,6 +1758,100 @@ def _stock_news_section(review_date: str, sections: Dict[str, Any]) -> Dict[str,
         ),
         hot_codes=_hot_codes(sections.get("market_review") or {}, sections.get("hot_board") or {}),
     )
+    return _attach_stock_events(section, review_date)
+
+
+def _attach_stock_events(section: Dict[str, Any], review_date: str) -> Dict[str, Any]:
+    """把采集股票快讯事件（立案/被抓/订单/大单）挂到个股快讯分区；不改原有市场快讯 items。"""
+    try:
+        from src.services.stock_event_service import build_events
+
+        feed = build_events(review_date)
+    except Exception as exc:  # noqa: BLE001 - 事件快讯失败不阻断个股快讯
+        logger.warning("个股事件快讯生成失败 date=%s: %s", review_date, exc, exc_info=True)
+        feed = {
+            "status": "error", "as_of": review_date, "reason": f"事件快讯生成失败：{type(exc).__name__}",
+            "items": [], "risk_codes": {}, "counts": {}, "scanned_stocks": 0,
+            "limitations": [], "ai": {"status": "idle", "eligible": 0, "covered": 0},
+        }
+    section["collected_events"] = feed.get("items") or []
+    section["collected_as_of"] = feed.get("as_of") or review_date
+    section["collected_counts"] = feed.get("counts") or {}
+    section["collected_scanned"] = feed.get("scanned_stocks") or 0
+    section["collected_status"] = feed.get("status") or "empty"
+    section["collected_reason"] = feed.get("reason") or ""
+    section["collected_limitations"] = feed.get("limitations") or []
+    section["risk_codes"] = feed.get("risk_codes") or {}
+    section["event_ai"] = feed.get("ai") or {"status": "idle", "eligible": 0, "covered": 0}
+    return section
+
+
+def _stock_event_ai(review_date: str, *, force: bool = False) -> Dict[str, Any]:
+    from src.services.stock_event_service import generate_ai_analyses
+
+    return generate_ai_analyses(review_date, force=force)
+
+
+def _attach_positive_catalysts(catalysts: Dict[str, Any], stock_news: Dict[str, Any]) -> None:
+    """把采集事件里的增资/战投/并购等利好催化补到上涨线索行，避免把进行中利好写成「未找到催化」。"""
+    events = stock_news.get("collected_events") or []
+    by_code: Dict[str, List[Dict[str, Any]]] = {}
+    for event in events:
+        if not isinstance(event, dict) or event.get("event_type") != "catalyst":
+            continue
+        code = str(event.get("code") or "").zfill(6)
+        by_code.setdefault(code, []).append(
+            {
+                "event_id": event.get("event_id"),
+                "event_label": event.get("event_label"),
+                "catalyst_stage": event.get("catalyst_stage"),
+                "title": event.get("title"),
+                "analysis": event.get("analysis"),
+                "date": event.get("date"),
+            }
+        )
+    if not by_code or not isinstance(catalysts, dict):
+        return
+    for row in catalysts.get("rows") or []:
+        if not isinstance(row, dict):
+            continue
+        code = str(row.get("code") or "").zfill(6)
+        matches = by_code.get(code)
+        if matches:
+            row["positive_catalysts"] = sorted(matches, key=lambda item: str(item.get("date") or ""), reverse=True)[:2]
+
+
+def _patch_cached_stock_events(review_date: str, feed: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """AI 解释生成后写回首页缓存，并同步风险标红；不触发整页重算。"""
+    path = _home_disk_path(review_date)
+    payload = _load_json(path)
+    if not payload or payload.get("schema") != HOME_CACHE_SCHEMA:
+        return None
+    sections = payload.get("sections")
+    if not isinstance(sections, dict):
+        return None
+    news = sections.get("stock_news")
+    if not isinstance(news, dict):
+        news = {}
+        sections["stock_news"] = news
+    news["collected_events"] = feed.get("items") or []
+    news["collected_as_of"] = feed.get("as_of") or review_date
+    news["collected_counts"] = feed.get("counts") or {}
+    news["collected_scanned"] = feed.get("scanned_stocks") or 0
+    news["collected_status"] = feed.get("status") or "empty"
+    news["collected_reason"] = feed.get("reason") or ""
+    news["collected_limitations"] = feed.get("limitations") or []
+    news["risk_codes"] = feed.get("risk_codes") or {}
+    news["event_ai"] = feed.get("ai") or {"status": "idle", "eligible": 0, "covered": 0}
+    from src.services.stock_event_service import annotate_risk_flags
+
+    annotate_risk_flags(sections, news["risk_codes"])
+    try:
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError as exc:  # noqa: BLE001
+        logger.warning("个股事件快讯缓存写入失败: %s", exc)
+    _HOME_MEMO.clear()
+    return news
 
 
 def _patch_cached_stock_news(review_date: str) -> Optional[Dict[str, Any]]:
@@ -1590,6 +1865,9 @@ def _patch_cached_stock_news(review_date: str) -> Optional[Dict[str, Any]]:
         return None
     section = _stock_news_section(review_date, sections)
     sections["stock_news"] = section
+    from src.services.stock_event_service import annotate_risk_flags
+
+    annotate_risk_flags(sections, section.get("risk_codes") or {})
     try:
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError as exc:  # 写缓存失败不影响本次返回，只是下次打开看不到新条目
@@ -1737,6 +2015,108 @@ def _lhb(review_date: str) -> Dict[str, Any]:
     }
 
 
+def _hundred_day_high(review_date: str) -> Dict[str, Any]:
+    """当日百日新高：读 ``kline_signal_snapshot`` 的当日命中，不是历史验证账本。
+
+    2026-12-18 用户反馈：复盘账本里的「百日新高」实际是 11-30~12-02 的前向验证样本
+    （等 T+1/T+3 结果的历史名单），不是今天的百日新高。这里直接读当日收盘后生成的
+    百日新高快照，展示当天真正创近 N 日新高的股票；历史页只读同一复盘日的快照。
+    """
+    import sqlite3
+
+    db_path = PROJECT_ROOT / "data" / "stock_analysis.db"
+    if not db_path.is_file():
+        return {"status": "pending", "as_of": review_date, "rows": [], "reason": "数据库不存在"}
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    except sqlite3.Error as exc:
+        return {"status": "pending", "as_of": review_date, "rows": [], "reason": f"数据库读取失败：{exc}"}
+    try:
+        raw_rows = conn.execute(
+            "select code, name, metrics_payload, cause_payload, history_payload, updated_at "
+            "from kline_signal_snapshot where signal_type = 'hundred_day_high' and signal_date = ? "
+            "order by code",
+            (review_date,),
+        ).fetchall()
+        rows: List[Dict[str, Any]] = []
+        for code, name, metrics_raw, cause_raw, history_raw, updated_at in raw_rows:
+            code_text = str(code or "")
+            if not code_text or _is_hidden_board_code(code_text):
+                continue
+            try:
+                metrics = json.loads(metrics_raw or "{}")
+            except (TypeError, ValueError):
+                metrics = {}
+            try:
+                cause = json.loads(cause_raw or "{}")
+            except (TypeError, ValueError):
+                cause = {}
+            try:
+                history = json.loads(history_raw or "{}")
+            except (TypeError, ValueError):
+                history = {}
+            quote = conn.execute(
+                "select date, close, pct_chg from stock_daily where code = ? and date <= ? "
+                "order by date desc limit 1",
+                (code_text, review_date),
+            ).fetchone()
+            day_pct = quote[2] if quote else None
+            market_cap = metrics.get("total_market_cap")
+            rows.append(
+                {
+                    "code": code_text,
+                    "name": str(name or ""),
+                    "industry": cause.get("industry") or metrics.get("industry") or "",
+                    "theme": cause.get("theme_label") or "",
+                    "close": metrics.get("close") if metrics.get("close") is not None else (quote[1] if quote else None),
+                    "day_pct": day_pct,
+                    "latest_high": metrics.get("latest_high"),
+                    "window_high": metrics.get("window_high"),
+                    "new_high_window": metrics.get("new_high_window"),
+                    "market_cap_yi": round(market_cap / 1e8, 1) if isinstance(market_cap, (int, float)) else None,
+                    "breakout_quality_score": metrics.get("breakout_quality_score"),
+                    "chart_pattern_label": metrics.get("chart_pattern_label"),
+                    "chart_pattern_summary": metrics.get("chart_pattern_summary"),
+                    "breakout_volume_ratio": metrics.get("breakout_volume_ratio"),
+                    "distance_to_new_high_pct": metrics.get("distance_to_new_high_pct"),
+                    "minervini_template_passed": metrics.get("minervini_template_passed"),
+                    "previous_hit_count": history.get("previous_hit_count"),
+                    "latest_previous_hit_date": history.get("latest_previous_hit_date"),
+                    "recent_hit_dates": history.get("recent_hit_dates") or [],
+                    "reason": cause.get("reason_summary") or "",
+                    "cause_tags": cause.get("cause_tags") or [],
+                    "updated_at": str(updated_at)[:19] if updated_at else None,
+                }
+            )
+    except sqlite3.Error as exc:
+        return {"status": "pending", "as_of": review_date, "rows": [], "reason": f"百日新高快照读取失败：{exc}"}
+    finally:
+        conn.close()
+    if not rows:
+        return {
+            "status": "pending",
+            "as_of": review_date,
+            "rows": [],
+            "reason": f"{review_date} 没有百日新高快照（当日收盘后运行百日新高筛选，或该日非交易日）",
+        }
+    rows.sort(
+        key=lambda item: (
+            -(float(item.get("breakout_quality_score") or 0)),
+            str(item.get("code") or ""),
+        )
+    )
+    window = rows[0].get("new_high_window") or 80
+    return {
+        "status": "ok",
+        "as_of": review_date,
+        "signal_type": "hundred_day_high",
+        "window": window,
+        "rows": rows,
+        "count": len(rows),
+        "limitation": "百日新高只看价格位置，不等于业绩或买点；突破质量分与图形标签来自当日信号快照，按质量分排序；历史日只读当日快照。",
+    }
+
+
 def _review_ledger(review_date: str, limit: int = 12) -> Dict[str, Any]:
     """复盘验证账本（观察档命中率 + 情绪分层），读 ``build_review_ledger.py`` 产物。
 
@@ -1797,7 +2177,17 @@ def _review_ledger(review_date: str, limit: int = 12) -> Dict[str, Any]:
         }
 
     rows = payload.get("rows") or []
-    replay = payload.get("replay_rows") or []
+    replay_rows = payload.get("replay_rows") or []
+    # 2026-12-18 用户口径：复盘账本只看百日新高前向验证；龙虎榜分档回溯样本多、基本不看，
+    # 不再下发（生成端账本保留，周总结等仍直接读服务层）。
+    replay = [
+        row
+        for row in replay_rows
+        if not (
+            str(row.get("source") or "").startswith("lhb")
+            or str(row.get("label") or "").startswith("龙虎榜")
+        )
+    ]
     # 「筛选·趋势质量 / 双低 / 缩量回踩」是 screening 引擎的价值/质量口径策略：
     # 双低要求 PE 0~15 + PB ≤2，天然全是银行（仓库自己的 preview 也这么提示）。
     # 它们不是短线口径，不能和龙虎榜分档混在一张「后来赚没赚」的账本里，单独分组折叠。
@@ -2091,6 +2481,29 @@ def workbench_stock_news_refresh(
     if section is not None:
         result["stock_news"] = section
     return result
+
+
+class StockNewsAiRequest(BaseModel):
+    date: Optional[str] = None
+    force: bool = False
+
+
+@router.post("/stock-news/ai")
+def workbench_stock_news_ai(payload: StockNewsAiRequest = Body(default_factory=StockNewsAiRequest)) -> Dict[str, Any]:
+    """按需对采集股票事件做 AI 分析；hard rule 仍优先，模型不可用时保留规则分析。"""
+    review_date, _fallback = _home_review_date(payload.date)
+    try:
+        feed = _stock_event_ai(review_date, force=payload.force)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("个股事件 AI 分析失败 date=%s: %s", review_date, exc, exc_info=True)
+        return {"ok": False, "reason": f"AI 分析失败：{type(exc).__name__}", "review_date": review_date}
+    updated = _patch_cached_stock_events(review_date, feed)
+    return {
+        "ok": True,
+        "review_date": review_date,
+        "ai": feed.get("ai") or {},
+        "stock_news": updated,
+    }
 
 
 @router.post("/defensive-moat/ai")
@@ -2470,6 +2883,65 @@ def _longterm_fingerprint(as_of: str, codes: Sequence[str], revisions: Sequence[
     return "|".join(
         [as_of, ",".join(codes), ",".join(revisions), price_stamp(codes, as_of), *stamps]
     )
+
+
+def _longterm_pool(as_of: str) -> Dict[str, Any]:
+    """⑦ 长线观察：读月度长线池快照（月度复核，不是每日轮动；历史日不读未来）。
+
+    规则与生成见 ``src/services/longterm_pool_service.py`` 和
+    ``scripts/build_longterm_pool.py``；这里只读快照并补上选区日之后的最新收盘/涨跌。
+    """
+    import sqlite3
+
+    from src.services.longterm_pool_service import latest_snapshot
+
+    snapshot_dir = PROJECT_ROOT / "data" / "cache" / "workbench" / "longterm_pool"
+    snapshot = latest_snapshot(as_of, directory=snapshot_dir)
+    if not snapshot:
+        return {
+            "status": "pending",
+            "as_of": None,
+            "rows": [],
+            "exits": [],
+            "reason": (
+                "还没有长线池快照：运行 scripts/build_longterm_pool.py --as-of "
+                f"{as_of} --force（月度复核；池内未破硬门槛不换股）"
+            ),
+        }
+    rows = [dict(row) for row in snapshot.get("rows") or []]
+    quotes: Dict[str, Dict[str, Any]] = {}
+    db_path = PROJECT_ROOT / "data" / "stock_analysis.db"
+    if db_path.is_file():
+        try:
+            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+                for row in rows:
+                    hit = conn.execute(
+                        "select date, close, pct_chg from stock_daily "
+                        "where code = ? and date <= ? order by date desc limit 1",
+                        (row.get("code"), as_of),
+                    ).fetchone()
+                    if hit:
+                        quotes[str(row.get("code"))] = {
+                            "date": str(hit[0]),
+                            "close": hit[1],
+                            "day_pct": hit[2],
+                        }
+        except sqlite3.Error:
+            quotes = {}
+    for row in rows:
+        row["live"] = quotes.get(str(row.get("code"))) or {}
+    out = dict(snapshot)
+    out.update(
+        {
+            "status": "ok",
+            "rows": rows,
+            "snapshot_as_of": snapshot.get("as_of"),
+            "needs_review": bool(
+                snapshot.get("as_of") and str(as_of)[:7] > str(snapshot.get("as_of"))[:7]
+            ),
+        }
+    )
+    return out
 
 
 def _longterm_changes(as_of: str, limit: int = 20) -> Dict[str, Any]:
@@ -2934,7 +3406,14 @@ def _attach_break_windows(review: Dict[str, Any], review_date: str) -> Dict[str,
                     "break_time": window.get("break_time"),
                     "moment_amount": window.get("moment_amount"),
                     "moment_ratio": window.get("moment_ratio"),
+                    "open_amount": window.get("open_amount"),
                     "open_ratio": window.get("open_ratio"),
+                    "seal_trade_amount": window.get("seal_trade_amount"),
+                    "seal_trade_ratio": window.get("seal_trade_ratio"),
+                    "seal_buy_amount": window.get("seal_buy_amount"),
+                    "seal_sell_amount": window.get("seal_sell_amount"),
+                    "seal_big_buy_amount": window.get("seal_big_buy_amount"),
+                    "seal_big_sell_amount": window.get("seal_big_sell_amount"),
                     "super_net": window.get("super_net"),
                     "big_net": window.get("big_net"),
                     "seal_time": window.get("seal_time"),
@@ -3081,11 +3560,10 @@ def _resample(bars: List[Dict[str, Any]], period: str) -> List[Dict[str, Any]]:
     for bar in bars:
         grouped.setdefault(bucket(bar["date"]), []).append(bar)
     out = []
-    for key in sorted(grouped):
-        chunk = grouped[key]
+    for _, chunk in sorted(grouped.items()):
         out.append(
             {
-                "date": key,
+                "date": chunk[-1]["date"],
                 "open": chunk[0]["open"],
                 "high": max(b["high"] for b in chunk if b["high"] is not None),
                 "low": min(b["low"] for b in chunk if b["low"] is not None),

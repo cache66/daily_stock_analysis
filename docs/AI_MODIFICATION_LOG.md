@@ -2,6 +2,82 @@
 
 本文件保留已有工作台变更记录；个人策略的详细变更记在 `个人策略文档/个人策略修改记录.md`，不再复述旧规划的阅读顺序与施工状态。
 
+## 2026-12-18 长名单分页与个股采集事件
+
+- 分页：新增 `ListPager.tsx`；`SlowClimbMerged.tsx`（20 只/页）、`WorkbenchPage.tsx` 触发扫描（5 只/页）、④ 涨停（15 只/页）、个股快讯（10 条/页）、`StockCatalysts.tsx`（3 组/页、组内 10 只/页）全部由展开改为上一页/下一页。
+- 个股事件：新增 `src/services/stock_event_service.py`，扫描 `data/cache/stock_news/<日期>/` 与 `company_news/`，分类 `risk_critical` / `risk` / `order_cancel` / `order_big` / `order`；立案/被抓/留置等 hard rule 超级利空并生成 `risk_codes`，`annotate_risk_flags` 把风险传给其它策略行；订单/大单标「待验证」并分析金额/毛利率/营收占比。新增 `StockEventNews.tsx` 与 `POST /api/v1/workbench/stock-news/ai`，`stock_news` 增加 `collected_events`/`risk_codes`/`event_ai`，首页 schema 30。
+- 验证：`tests/test_stock_event_service.py` 4 passed；后端相关 26 passed；前端 WorkbenchInteractions + StockCatalysts 44 passed；lint 0 error；build 通过；12-18 事件 32 条（重大风险 8、订单/大单 6、其它风险 18），risk_codes 13；8000 服务已重启并校验 API schema 30。
+- 回滚：前端恢复展开按钮并删除 `StockEventNews` 入口；后端停止 `_attach_stock_events` 和 `stock-news/ai` 路由即可，`stock_news.items` 原市场快讯逻辑不变。
+
+## 2026-12-18 小涨连绵合并列表排版调整
+
+- 需求：用户反馈列表数字全红看着累、三行指标挤在一起，且「详情与口径」里的财报公告日/ROE 口径/防守状态/画像标签没有价值。
+- 实现：`SlowClimbMerged.tsx` 将指标拆成固定标签列（业绩/小涨/防守）+ `gap-x-4` 的指标项，数值统一中性字体取消红绿涨跌色；删除 `Detail` 折叠块和详情渲染，仅保留业绩未通过时的简短原因；AI 缓存解读若存在仍展示。
+- 验证：WorkbenchInteractions 36 passed；lint 0 error；build 通过；8000 服务已重启。
+
+## 2026-12-18 小涨连绵与弱市防守合并
+
+- 需求：合并「小涨连绵」与「弱市防守 · 逆势慢牛」到一个地方，补业绩逻辑并按业绩优先排序；暂不做交易/T 规则。
+- 实现：`defensive_moat_service.py` 抽出 `_evaluate_ticker` 并新增 `evaluate_codes`；`workbench.py` 新增 `_slow_climb_merged` 生成 `sections.slow_climb`（slow climb + moat 并集、双重重合去重、统一业绩 A/B/C/D，默认有业绩在前；`HOME_CACHE_SCHEMA` 29）。前端新增 `SlowClimbMerged.tsx` 替换独立弱市防守卡片，并从 `TRIGGER_GROUPS` 移除小涨连绵；保留 `sections.defensive_moat`、`trigger_scan.items.slow_climb` 和导出/上涨线索读取路径。
+- 验证：`tests/test_workbench_slow_climb_merged.py` 2 passed；`test_defensive_moat_service.py` 等 29 passed；前端 WorkbenchInteractions 36 passed；真实 12-18 合并数据 124 只、有业绩 62、双重重合 6。
+- 回滚：移除 `sections.slow_climb` 装配和前端合并分区，恢复原独立弱市防守卡片及触发扫描小涨连绵分组即可。
+
+## 2026-12-18 每日复盘隐藏策略矩阵观察
+
+- 需求：用户询问「策略矩阵观察」是否还有必要，考虑去掉。
+- 实现：核对当天 8 只命中里 6 只重复百日新高、2 只趋势且质检全部偏弱；`WorkbenchPage.tsx` 删除「策略矩阵观察」卡片及 `strategyPicksQuality/strategyPicksSummary` 辅助函数；导出脚本移除该分类；后端 `_strategy_picks` 仍在首页载荷中供优先核查候选合并，`/personal-strategies` 完整卡片保持。
+- 验证：前端测试改为断言该区块不渲染，lint/build 通过；未改矩阵产物和后台接口。
+- 回滚：恢复前端区块及导出分类即可。
+
+## 2026-12-18 复盘账本改为当日百日新高
+
+- 需求：用户查看「复盘账本」中的百日新高，发现全是 12-02 等历史日期的样本，不是今天的新高名单。
+- 实现：`api/v1/endpoints/workbench.py` 新增 `_hundred_day_high(review_date)`，读 `kline_signal_snapshot` 当日 `hundred_day_high` 并补 `stock_daily` 涨跌，首页 sections 用 `hundred_day_high` 替换 `review_ledger`（schema 27→28）；`WorkbenchPage.tsx` 改为「百日新高」当日卡片，展示质量分/图形标签/量比/市值/距高点/此前命中次数/理由；旧账本函数与生成数据保留给周总结。
+- 验证：新增后端测试 2 项 + 旧账本 4 项、前端 34 项通过，lint/build 通过；2026-12-18 读取到 6 只当日百日新高并重建首页、重启服务。
+- 回滚：恢复首页 `review_ledger` 渲染与旧账本区块即可。
+
+## 2026-12-18 ⑦ 长线观察改为月度长线选股池
+
+- 需求：用户指出长线不是每日扫描后显示一下就消失、每次换股票；要按业绩、股东下降、小涨连绵图形等明确规则选出真正的长线并持续跟踪。
+- 实现：新增 `src/services/longterm_pool_service.py`（业绩连续3期正增长、ROE≥8%、股东户数下降、收盘>MA120、月线正收益≥50%、12月涨幅 0~80%、250日回撤≤30%，业绩40+筹码25+趋势35 打分，12只/行业上限2，月度复核且老成员未破门槛不换股）、`scripts/build_longterm_pool.py`、`config/longterm_pool.json`；`api/v1/endpoints/workbench.py` 新增 `_longterm_pool` 读快照并补最新价，首页 ⑦ 由 `longterm_changes` 换成 `longterm_pool`（`HOME_CACHE_SCHEMA` 27）；`WorkbenchPage.tsx` 改为长线池卡片，显示规则、首次入选/在池月数、理由、退出与备选；`run_workbench_postprocess.sh` 增加 `longterm_pool --if-due` 并默认关闭旧每日自动建案；`.env.example`、`scripts/export_eastmoney_watchlist.py` 同步。
+- 验证：2026-12-18 实际生成 `data/cache/workbench/longterm_pool/longterm_pool_20261218.json`：28 只合格候选、入池 12 只（卫星化学、瑞芯微、春风动力、药明康德、亿联网络、申通快递、密尔克卫、益丰药房、中国船舶、老百姓、海康威视、新集能源）；新增后端测试 6 项、前端 WorkbenchInteractions 测试通过；重建 12-18 首页并重启服务后可看到 ⑦ 长线观察。
+- 回滚：删除新服务/脚本/配置并恢复前端旧 `⑦ 长线变化` 区块与旧自动建案默认值即可；不改其它策略和账本。
+
+## 2026-12-18 复盘账本只保留百日新高前向验证
+
+- 需求：每日复盘「复盘账本」中只有百日新高有价值，龙虎榜分档回溯基本不看，页面每次展开后信息过多。
+- 实现：`api/v1/endpoints/workbench.py` `_review_ledger` 过滤 `replay_rows` 中的龙虎榜档位（`source` 以 `lhb` 开头或 `label` 以「龙虎榜」开头），接口返回空 `replay`，不再下发约 1100 条龙虎榜明细；`WorkbenchPage.tsx` 删除「补录回溯」展示与 `LedgerSpread` 组件，账本只显示「百日新高」前向验证，筛选类仍在折叠区；`WorkbenchReviewLedger.replay` 标注为兼容空字段。生成端 `review_ledger_service`、周总结和账本快照不变。
+- 验证：`tests/test_workbench_review_ledger.py` 4 passed（新增隐藏龙虎榜回溯用例）；`WorkbenchInteractions.test.tsx` 35 passed；Web lint 0 error（2 个既有 warning）、build 通过；重建 `home_20261218.json` 后 `review_ledger.replay` 为空、页面只显示百日新高。
+- 回滚：移除过滤逻辑并恢复前端补录回溯区块及 `LedgerSpread` 即可；不改账本生成与历史数据。
+
+## 2026-12-16 ③ 炸板改为统计封板成交额与封板大单买
+
+- 需求：用户说明统计炸板的目的是看**封板时多少资金在涨停价成交**，再结合大单判断是否有大资金封板买入；此前展示炸板后回落/开板累计成交没有意义。以中央商场为例核对分笔：封板期间在 3.49 涨停价成交 2.96 亿（占全天 39.0%），其中主动买盘 4534 万（3 笔均 ≥100 万，同时也是 ≥20 万大单买），主动卖盘 2.50 亿；此前主列显示的是首次炸板后 5 分钟低于涨停价成交 2402 万（3.2%），既不是封板成交，也遗漏后续封板/炸板。
+- 实现：`src/services/break_window_service.py` 新增 `_seal_stats()`：分笔口径统计首次封板后所有在涨停价成交的累计金额 `seal_trade_amount / seal_trade_ratio`，以及主动买/卖盘 `seal_buy_amount / seal_sell_amount`、其中 ≥20 万快照的 `seal_big_buy_amount / seal_big_sell_amount`；历史 5 分钟线按收在涨停价的 bar 近似封板成交额，方向字段为 None。同步修正东财分笔 09:15~09:25 集合竞价虚拟撮合快照被计入成交额的问题（中央商场 EM 合计 14.87 亿 → 过滤后与腾讯 7.58 亿一致）。`api/v1/endpoints/workbench.py` 透传新字段；`WorkbenchPage.tsx` ③ 表主列改为「封板成交额 / 占全天 / 封板大单买」，列名「首次炸板 / 封板成交额 / 占全天 / 封板大单买」，说明文案明确只算涨停价成交、不是封单也不是净流入。保留 `moment_* / open_*` 字段供炸板跟踪页和历史研究，不改评分、阈值或 schema 版本。
+- 验证：`tests/test_break_window.py` 新增封板成交/买卖方向/大单分类、多炸板开板累计及集合竞价过滤用例；相关后端 27 项、前端 34 项通过，lint/build 通过；刷新 12-16 20 只炸板窗口缓存、重建首页并重启服务后，中央商场显示封板成交额 2.96 亿 / 39.0% / 封板大单买 4534 万。
+- 回滚：移除 `_seal_stats`/新字段计算与透传，恢复 ③ 表旧列（`炸板时资金` = moment 或 `开板成交额`）及文档即可；不改评分/阈值/历史研究口径。
+
+## 2026-12-16 聚焦池补齐结构指标与优先核查规则说明
+
+- 需求：每日复盘「优先核查」规则预览里出现大量「未确认」，需要说明选择规则并补齐缺失的结构确认。根因是聚焦池此前只给 `hotspot` 方法候选（8 只）提供 20 日超额/MA20，热榜/龙虎榜/涨停候选即使实际站上 MA20 也被判 `in_structure=False`，统一显示成「结构未确认」。
+- 实现：`scripts/build_focus_pool.py` 新增 `_structure_metrics()`，用本地复权日线 `coalesce(close_adj, close)` 为全部候选计算 20 日超额与 MA20 偏离并传入 `build_focus_pool(metrics=...)`；`src/services/focus_pool_service.py` 新增结构状态 `confirmed / below_ma20 / underperform / missing_ma20 / missing` 与 `excess20_pp/dist_ma20` 字段，结构分仍只在「跑赢 + 站稳 MA20」时计 12 分；`review_shortlist_service` 与 `ReviewShortlist.tsx` 将结构缺口写成具体原因（扣 MA20 偏离/超额/数据缺失），并在优先核查下增加「怎么排的」规则说明；聚焦池行内证据维度显示低于 MA20 / 超额缺口和悬停详情。
+- 验证：`tests/test_hot_board_focus.py` 新增全候选结构指标用例，`tests/test_review_shortlist.py` 新增结构缺口文案用例，相关后端 61 项通过；前端 Vitest 33 项、lint（0 error，2 个既有 warning）、build 通过；重建 12-16 聚焦池后 12 只中 11 只结构确认、仅青山纸业明确为「低于 MA20 1.2%」，优先核查规则预览前三为双环传动、二六三、浙大网新，结构风险消失，剩余均为催化/风险公告事实。
+- 回滚：移除 `metrics` 入参与 `_structure_metrics`，恢复 `ReviewShortlist.tsx` 规则说明/精细风险文案及聚焦池结构维度旧展示即可；不改阈值、候选并集或其它策略。
+
+## 2026-12-16 触发扫描下跌榜排序对齐当前平均日跌幅
+
+- 需求：每日复盘「短期急跌榜」按短期跌幅与用时排序，但不能取下跌途中某几天的历史跌速：已横盘多日或今日已反弹的票不应继续靠前（如卡莱特今日反弹后无价值），长虹美菱这类当前自高点 3 天跌约 25% 的票应进入前列；「急涨急跌后止跌」按峰至谷短期跌幅优先。
+- 实现：`scripts/scan_triggers.py` 的 `sharp_drop_sort_key` 改为今日是否收跌（今日上涨/反弹排后）→ `drop_pct / peak_age_days`（当前未修复跌幅 ÷ 高点以来交易日数，越负越前）→ 当前 `drop_pct` → `peak_age_days` → `breach_drop_pct` → 快速拉升 → 代码；`detect_sharp_drop` 新增 `today_pct`，`build_reason` 补当前平均日跌幅与今日涨跌；`decline_sort_key` 对 `crash_stall` 先按 `drop_pct`（峰至谷跌幅深优先）、同跌幅再看 `move.pct_per_day`（跌速），已失效仍排最后。`WorkbenchPage.tsx` 短期急跌行摘要改为显示当前跌幅、高点以来交易日、平均日跌幅和今日涨跌（不再用跌破段 `move` 做主摘要），分组说明改为「当前平均日跌幅多的靠前，今日反弹靠后」；`config/triggers.json` 与个人策略/扫描文档同步。
+- 验证：pytest `tests/test_scan_triggers.py`（更新 sharp_drop 当前平均日跌幅优先、今日反弹排后、同日均看当前跌幅用例，新增 crash_stall 深度优先/同跌幅看跌速/失效置后用例）通过；Web lint/build 与 WorkbenchInteractions 测试通过。已重算 12-16/12-15 触发扫描与首页缓存并重启服务。
+- 回滚：恢复旧排序键与页面旧摘要/文档文案即可；不改阈值、名单和数据结构。
+
+## 2026-12-15 个股详情页专业 K 线与 AI 分析
+
+- 需求：个股页需要像专业软件一样查看 K 线和个股信息，同页完成 AI 分析，不再来回切换。
+- 实现：引入 `lightweight-charts`，新增 `StockKlineChart`（OHLC 蜡烛、成交量独立副图、MA5/10/20/60、十字光标行情条、日/周/月线与 60/120/250/500 交易日区间）与 `StockAiPanel`（自动读最近报告、展示操作建议/趋势/核心结论/关键点位、按需调用 `analysisApi.analyzeAsync` 并轮询任务、打开 `ReportMarkdownDrawer`）。`StockProfilePage` 重排为「顶部收盘与估值摘要 + K 线/AI 双栏 + 个股资料页签 + 长线跟踪/研究过程」；周/月线聚合日期改为周期内最后交易日；K 线工具函数放 `src/utils/kline.ts`。
+- 验证：`npm run lint`（0 error，2 个既有 warning）、`npm run build` 通过；Vitest `WorkbenchInteractions.test.tsx` + `kline.test.ts` 34 项通过；pytest `tests/test_workbench_kline_resample.py` 通过；重启 Web 服务后无头浏览器验证 600177/600519 页面画布与 AI 报告正常渲染、无控制台报错。
+- 回滚：移除 K 线/AI 组件与页面改动，卸载 `lightweight-charts`，恢复 `_resample` 日期键即可；不改数据库/策略/通知链路。
+
 ## 2026-12-15 每日复盘分类导出自选股 txt
 
 - 需求：每日复盘页面模块多，先按分类导出 txt，按需选择导入东方财富（例如炸板不导入）。

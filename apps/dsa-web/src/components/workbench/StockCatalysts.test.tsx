@@ -44,7 +44,7 @@ describe('每日复盘上涨线索', () => {
   it('默认只显示三组，搜索可直达未明股并核对各窗口和风险，不接受不安全的来源链接', () => {
     show();
     expect(screen.queryByText('未找到明确催化')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: '查看全部 4 组' }));
+    fireEvent.click(screen.getByRole('button', { name: '下一页' }));
     expect(screen.getByText('未找到明确催化')).toBeTruthy();
     expect(screen.queryByText('仅有后续材料')).toBeNull();
     fireEvent.change(screen.getByRole('searchbox'), { target: { value: '600797' } });

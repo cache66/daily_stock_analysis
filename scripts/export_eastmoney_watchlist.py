@@ -103,18 +103,26 @@ def build_categories(payload: Dict[str, Any]) -> List[Category]:
     add("强势观察_主榜", _rows(payload, "strong_watch"))
     add("强势观察_领涨参照", _rows(payload, "strong_watch", "leader_rows"))
 
-    moat = _section(payload, "defensive_moat")
-    moat_rows = [row for row in (moat.get("rows") or []) if isinstance(row, dict)]
-    add("弱市防守_主榜", [row for row in moat_rows if row.get("is_main", True)])
-    add("弱市防守_转弱失效", [row for row in moat_rows if row.get("is_main") is False])
-    add("弱市防守_固定观察", moat.get("watch_rows") or [])
-    add("弱市防守_业绩待验证", moat.get("pending_rows") or [])
+    merged = _section(payload, "slow_climb")
+    merged_rows = merged.get("rows") if isinstance(merged.get("rows"), list) else None
+    if merged_rows is not None:
+        add("小涨连绵_合并", merged_rows)
+        add("小涨连绵_有业绩", [row for row in merged_rows if isinstance(row, dict) and (row.get("business") or {}).get("qualified")])
+        add("小涨连绵_双重重合", [row for row in merged_rows if isinstance(row, dict) and row.get("is_slow_climb") and row.get("is_moat")])
+    else:
+        moat = _section(payload, "defensive_moat")
+        moat_rows = [row for row in (moat.get("rows") or []) if isinstance(row, dict)]
+        add("弱市防守_主榜", [row for row in moat_rows if row.get("is_main", True)])
+        add("弱市防守_转弱失效", [row for row in moat_rows if row.get("is_main") is False])
+        add("弱市防守_固定观察", moat.get("watch_rows") or [])
+        add("弱市防守_业绩待验证", moat.get("pending_rows") or [])
 
-    add("策略矩阵观察", _rows(payload, "strategy_picks"))
 
     trigger_items = _section(payload, "trigger_scan").get("items") or {}
     known_groups = dict(TRIGGER_GROUPS)
     for group, _label in TRIGGER_GROUPS:
+        if merged_rows is not None and group == "slow_climb":
+            continue
         add(f"触发扫描_{_label}", trigger_items.get(group) or [])
     for group, rows in trigger_items.items():
         if group not in known_groups:
@@ -130,8 +138,11 @@ def build_categories(payload: Dict[str, Any]) -> List[Category]:
 
     add("龙虎榜", _section(payload, "lhb").get("today") or [])
 
-    longterm = _section(payload, "longterm_changes")
-    add("长线变化", longterm.get("rows") or [])
+    # 长线观察：优先读 2026-12-18 起的月度长线池，旧首页载荷回退 longterm_changes
+    longterm = _section(payload, "longterm_pool")
+    if not longterm.get("rows"):
+        longterm = _section(payload, "longterm_changes")
+    add("长线观察", longterm.get("rows") or [])
     add("长线变化_无启动隐藏", longterm.get("hidden_rows") or [])
 
     add("近期炸板再涨停", _rows(payload, "recent_breaks"))

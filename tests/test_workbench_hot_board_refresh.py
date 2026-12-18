@@ -47,8 +47,8 @@ def context(tmp_path, monkeypatch):
     monkeypatch.setattr(discovery, "CACHE_ROOT", tmp_path)
     for name in (
         "_methods_index", "_market_snapshot", "_data_coverage", "_research_observe", "_trigger_scan",
-        "_strategy_picks", "_defensive_moat", "_strong_watch", "_focus_pool", "_broken_followup_brief", "_market_news",
-        "_stock_news", "_source_health", "_lhb", "_review_ledger", "_recent_breaks", "_longterm_changes",
+        "_strategy_picks", "_defensive_moat", "_slow_climb_merged", "_strong_watch", "_focus_pool", "_broken_followup_brief", "_market_news",
+        "_stock_news", "_source_health", "_lhb", "_review_ledger", "_recent_breaks", "_longterm_changes", "_longterm_pool", "_hundred_day_high",
     ):
         monkeypatch.setattr(wb, name, lambda *args, **kwargs: {})
     monkeypatch.setattr(wb, "_complete_trade_date", lambda day: day)

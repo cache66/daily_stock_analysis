@@ -1,11 +1,14 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import type { CatalystEvent, CatalystStock, StockCatalystReview } from '../../api/workbench';
+import type { CatalystEvent, CatalystStock, StockCatalystReview, WorkbenchStockRisk } from '../../api/workbench';
 import { safeUrl } from '../../pages/workbenchDisplay';
 import { Card } from '../common';
+import { ListPager } from './ListPager';
+import { StockRiskBadge } from './StockRiskBadge';
 
 const PREVIEW_GROUPS = 3;
 const PAGE_SIZE = 10;
+const GROUP_PAGE_SIZE = 3;
 const LABELS: Record<string, string> = {
   limit_up: '涨停', broken: '炸板', strong: '近 5 日', slow_climb: '阶段上涨', wave_up: '近 20 日',
   hot: '热榜', strategy_picks: '策略矩阵观察', focus_pool: '聚焦池', follow: '跟进',
@@ -34,7 +37,7 @@ function Source({ event }: { event: CatalystEvent }) {
   );
 }
 
-function StockRow({ row, link }: { row: CatalystStock; link: string }) {
+function StockRow({ row, link, risk }: { row: CatalystStock; link: string; risk?: WorkbenchStockRisk }) {
   const primary = row.events.find(e => e.event_id === row.primary_event_id);
   const warnings = row.events.filter(e => e.counter);
   const later = row.events.find(e => row.post_hoc_event_ids.includes(e.event_id) && !e.counter && e.relation === 'direct');
@@ -42,6 +45,7 @@ function StockRow({ row, link }: { row: CatalystStock; link: string }) {
     <li className="space-y-1.5 py-3 text-sm leading-relaxed [overflow-wrap:anywhere]">
       <div className="flex flex-wrap items-baseline gap-x-3">
         <Link to={link} className="font-semibold text-primary hover:underline">{row.name} {row.code}</Link>
+        <StockRiskBadge risk={risk} />
         <span className="text-xs text-muted-foreground">{row.tags.map(tag => LABELS[tag]).join(' · ')}</span>
       </div>
       {row.windows.map((w, index) => (
@@ -57,7 +61,21 @@ function StockRow({ row, link }: { row: CatalystStock; link: string }) {
       {row.window_missing && <p className="text-xs text-muted-foreground">部分区间缺少日线，未推断起点。</p>}
       {primary ? (
         <p>{row.mode === 'ai' ? 'AI 选出' : '规则匹配'}{primary.timings[0] === 'old' ? '旧闻' : '前置线索'}：<Source event={primary} /></p>
+      ) : row.positive_catalysts?.length ? (
+        <p>前置线索未确认；但采集到进行中利好催化，见下方（仍待验证）。</p>
       ) : <p>{row.unknown_reason}</p>}
+      {row.positive_catalysts?.map((item) => (
+        <div key={item.event_id || `${item.date}-${item.event_label}`} className="rounded border border-primary/25 bg-primary/5 px-2 py-1.5 text-xs leading-relaxed">
+          <p>
+            <span className="font-medium text-primary">利好催化：</span>
+            {item.event_label || '利好催化'}
+            {item.catalyst_stage ? ` · ${item.catalyst_stage}` : ''}
+            {item.date ? ` · ${item.date}` : ''}
+            {item.title ? ` · ${item.title}` : ''}
+          </p>
+          {item.analysis ? <p className="mt-0.5 text-muted-foreground">{item.analysis}</p> : null}
+        </div>
+      ))}
       {row.events.filter(e => row.secondary_event_ids.includes(e.event_id)).map(e => <p key={e.event_id}>次要线索：<Source event={e} /></p>)}
       {later && <p>{row.windows[0].first_seal ? `${row.windows[0].kind === 'broken' ? '炸板' : '首封'}后材料` : '起点后材料'}（不解释启动）：<Source event={later} /></p>}
       {warnings.map(e => <p key={e.event_id}><span className="font-medium text-amber-700 dark:text-amber-400">风险或反证：</span><Source event={e} /></p>)}
@@ -87,9 +105,12 @@ function StockRow({ row, link }: { row: CatalystStock; link: string }) {
   );
 }
 
-function Group({ rows, expand, query }: { rows: CatalystStock[]; expand: boolean; query: string }) {
+function Group({ rows, expand, query, risks }: { rows: CatalystStock[]; expand: boolean; query: string; risks?: Record<string, WorkbenchStockRisk> }) {
   const [open, setOpen] = useState(expand);
-  const [limit, setLimit] = useState(PAGE_SIZE);
+  const [page, setPage] = useState(1);
+  const pageCount = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
+  const safePage = Math.min(Math.max(1, page), pageCount);
+  const pageRows = rows.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
   const first = rows[0];
   const primary = first.events.find(e => e.event_id === first.primary_event_id);
   return (
@@ -102,10 +123,19 @@ function Group({ rows, expand, query }: { rows: CatalystStock[]; expand: boolean
       </summary>
       {open && (
         <ul className="divide-y divide-border/60 border-t border-border/60">
-          {rows.slice(0, limit).map(row => <StockRow key={row.code} row={row} link={`/workbench/stock/${row.code}?${query}`} />)}
+          {pageRows.map(row => <StockRow key={row.code} row={row} link={`/workbench/stock/${row.code}?${query}`} risk={risks?.[row.code]} />)}
         </ul>
       )}
-      {limit < rows.length && <button type="button" className="mb-3 text-sm text-primary hover:underline" onClick={() => setLimit(limit + PAGE_SIZE)}>再看 {Math.min(rows.length - limit, PAGE_SIZE)} 只</button>}
+      {open && (
+        <ListPager
+          page={safePage}
+          pageCount={pageCount}
+          total={rows.length}
+          unit="只"
+          onPageChange={setPage}
+          className="mb-3"
+        />
+      )}
     </details>
   );
 }
@@ -114,9 +144,9 @@ function priority(row: CatalystStock) {
   return row.primary_event_id ? 0 : row.driver_type === 'sector' ? 1 : row.windows.length ? 2 : 3;
 }
 
-export function StockCatalysts({ review, asOf, contextDate }: { review?: StockCatalystReview; asOf: string; contextDate: string }) {
+export function StockCatalysts({ review, asOf, contextDate, risks }: { review?: StockCatalystReview; asOf: string; contextDate: string; risks?: Record<string, WorkbenchStockRisk> }) {
   const [search, setSearch] = useState('');
-  const [all, setAll] = useState(false);
+  const [groupPage, setGroupPage] = useState(1);
   const [filter, setFilter] = useState('');
   if (!review || review.as_of !== asOf) return null;
   const { rows, coverage } = review;
@@ -137,6 +167,11 @@ export function StockCatalysts({ review, asOf, contextDate }: { review?: StockCa
   }
   const sorted = [...groups.values()].sort((a, b) => priority(a[0]) - priority(b[0]) || b.length - a.length);
   const filtered = Boolean(keyword || filter);
+  const groupPageCount = Math.max(1, Math.ceil(sorted.length / GROUP_PAGE_SIZE));
+  const safeGroupPage = Math.min(Math.max(1, groupPage), groupPageCount);
+  const visibleGroups = filtered
+    ? sorted
+    : sorted.slice((safeGroupPage - 1) * GROUP_PAGE_SIZE, safeGroupPage * GROUP_PAGE_SIZE);
   return (
     <section aria-label="上涨线索">
       <Card>
@@ -158,8 +193,8 @@ export function StockCatalysts({ review, asOf, contextDate }: { review?: StockCa
           </details>
         ) : null}
         <div className="mt-3 flex flex-wrap gap-2 text-sm">
-          <input type="search" aria-label="搜索代码、名称、主线或消息标题" placeholder="搜股票、主线或消息" value={search} onChange={e => setSearch(e.target.value)} className="min-w-0 flex-1 rounded-md border border-border bg-background px-3 py-2 placeholder:text-muted-foreground sm:max-w-xs" />
-          <select aria-label="核查范围" value={filter} onChange={e => setFilter(e.target.value)} className="rounded-md border border-border bg-background px-2 py-2">
+          <input type="search" aria-label="搜索代码、名称、主线或消息标题" placeholder="搜股票、主线或消息" value={search} onChange={e => { setSearch(e.target.value); setGroupPage(1); }} className="min-w-0 flex-1 rounded-md border border-border bg-background px-3 py-2 placeholder:text-muted-foreground sm:max-w-xs" />
+          <select aria-label="核查范围" value={filter} onChange={e => { setFilter(e.target.value); setGroupPage(1); }} className="rounded-md border border-border bg-background px-2 py-2">
             <option value="">全部线索</option>
             <option value="primary">有前置线索</option>
             <option value="ai">AI 已选出</option>
@@ -174,13 +209,19 @@ export function StockCatalysts({ review, asOf, contextDate }: { review?: StockCa
           </p>
         )}
         <div className="mt-2 divide-y divide-border/60">
-          {(filtered || all ? sorted : sorted.slice(0, PREVIEW_GROUPS)).map(group => (
-            <Group key={`${group[0].group}:${keyword}:${filter}`} rows={group} expand={!!keyword && group.length <= PREVIEW_GROUPS} query={`as_of=${asOf}&date=${contextDate}`} />
+          {visibleGroups.map(group => (
+            <Group key={`${group[0].group}:${keyword}:${filter}`} rows={group} expand={!!keyword && group.length <= PREVIEW_GROUPS} query={`as_of=${asOf}&date=${contextDate}`} risks={risks} />
           ))}
           {!sorted.length && <p className="py-3 text-sm text-muted-foreground">{filtered ? '没有匹配的股票，请换个关键词或核查范围。' : '暂无同日候选。'}</p>}
         </div>
-        {!filtered && sorted.length > PREVIEW_GROUPS && (
-          <button type="button" className="py-1 text-sm text-primary hover:underline" aria-expanded={all} onClick={() => setAll(!all)}>{all ? '收起其他组' : `查看全部 ${sorted.length} 组`}</button>
+        {!filtered && (
+          <ListPager
+            page={safeGroupPage}
+            pageCount={groupPageCount}
+            total={sorted.length}
+            unit="组"
+            onPageChange={setGroupPage}
+          />
         )}
       </Card>
     </section>

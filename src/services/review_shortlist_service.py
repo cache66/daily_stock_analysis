@@ -27,6 +27,26 @@ def _labels(value: Any) -> list[str]:
     return [label.strip() for label in value if isinstance(label, str) and label.strip()]
 
 
+def _structure_risk(row: dict[str, Any]) -> str:
+    if row.get('structure_missing_ma20') or row.get('structure_state') == 'missing_ma20':
+        return 'MA20 数据缺失'
+    state = row.get('structure_state')
+    excess = row.get('excess20_pp')
+    dist = row.get('dist_ma20')
+    if state == 'below_ma20' and _number(dist):
+        return f'结构未确认：低于 MA20 {abs(dist) * 100:.1f}%'
+    if state == 'underperform' and _number(excess):
+        return f'结构未确认：20 日超额 {excess:+.1f}pp'
+    if state == 'missing' and not _number(excess) and not _number(dist):
+        return '结构数据缺失'
+    if state is None:
+        if _number(excess) and _number(dist) and excess > 0 and dist < 0:
+            return f'结构未确认：低于 MA20 {abs(dist) * 100:.1f}%'
+        if _number(excess) and excess <= 0:
+            return f'结构未确认：20 日超额 {excess:+.1f}pp'
+    return '结构未确认'
+
+
 def _candidates(day: str, sections: dict[str, Any]) -> list[dict[str, Any]]:
     """只合并三张当日观察名单；领涨参照、自然日热榜、回溯收益不参与。"""
     by_code = {}
@@ -55,7 +75,7 @@ def _candidates(day: str, sections: dict[str, Any]) -> list[dict[str, Any]]:
                 if _number(row.get('net_buy')) and row['net_buy'] < 0:
                     risks.append('龙虎榜净卖')
                 if row.get('in_structure') is False:
-                    risks.append('MA20 数据缺失' if row.get('structure_missing_ma20') else '结构未确认')
+                    risks.append(_structure_risk(row))
             elif source == 'strategy_picks':
                 evidence.extend(_labels(row.get('strategies')))
                 if isinstance(row.get('quality_label'), str) and row['quality_label']:

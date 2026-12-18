@@ -164,6 +164,11 @@ export type WorkbenchFocusRow = {
   in_structure?: boolean;
   /** 超额为正但 MA20 缺失：结构未确认，且不计结构分 */
   structure_missing_ma20?: boolean;
+  /** 结构指标状态：confirmed / below_ma20 / underperform / missing_ma20 / missing */
+  structure_state?: 'confirmed' | 'below_ma20' | 'underperform' | 'missing_ma20' | 'missing';
+  /** 20 日超额（百分点）与相对 MA20 偏离 */
+  excess20_pp?: number | null;
+  dist_ma20?: number | null;
 };
 
 export type CatalystEvent = {
@@ -196,6 +201,14 @@ export type CatalystStock = {
   post_hoc_event_ids: string[];
   events: CatalystEvent[];
   follow: Array<{ day: string; offset: number; event_ids: string[] }>;
+  positive_catalysts?: Array<{
+    event_id?: string;
+    event_label?: string;
+    catalyst_stage?: string | null;
+    title?: string;
+    analysis?: string;
+    date?: string;
+  }>;
   window_missing?: boolean;
   windows: Array<{
     kind: string;
@@ -452,7 +465,15 @@ export type WorkbenchReviewItem = {
     break_time?: string | null;
     moment_amount?: number | null;
     moment_ratio?: number | null;
+    open_amount?: number | null;
     open_ratio?: number | null;
+    /** 封板成交额：首次封板后在涨停价成交的累计金额；封板大单买只统计主动买盘中 ≥20 万的快照 */
+    seal_trade_amount?: number | null;
+    seal_trade_ratio?: number | null;
+    seal_buy_amount?: number | null;
+    seal_sell_amount?: number | null;
+    seal_big_buy_amount?: number | null;
+    seal_big_sell_amount?: number | null;
     super_net?: number | null;
     big_net?: number | null;
     seal_time?: string | null;
@@ -773,6 +794,37 @@ export type WorkbenchStockNewsItem = {
   hot?: boolean;
 };
 
+export type WorkbenchStockRisk = {
+  code: string;
+  name?: string;
+  level: string;
+  label: string;
+  title: string;
+  date?: string;
+};
+
+export type WorkbenchStockEvent = {
+  event_id: string;
+  code: string;
+  name: string;
+  date: string;
+  published_at?: string;
+  title: string;
+  summary?: string;
+  source?: string;
+  url?: string;
+  event_type: 'risk_critical' | 'risk' | 'order_big' | 'order' | 'order_cancel' | string;
+  event_label: string;
+  polarity: string;
+  risk_level?: 'critical' | 'medium' | string | null;
+  catalyst_stage?: string | null;
+  order_amount_yi?: number | null;
+  confidence?: string;
+  analysis?: string;
+  ai_analysis?: string | null;
+  ai_generated_at?: string | null;
+};
+
 export type WorkbenchStockNews = {
   status: string;
   reason?: string | null;
@@ -790,6 +842,25 @@ export type WorkbenchStockNews = {
   hidden_count?: number;
   hidden?: WorkbenchStockNewsItem[];
   items: WorkbenchStockNewsItem[];
+  /** 采集股票里的事件（立案/被抓/订单/大单），独立于市场快讯 items */
+  collected_events?: WorkbenchStockEvent[];
+  collected_as_of?: string | null;
+  collected_counts?: Record<string, number>;
+  collected_scanned?: number;
+  collected_status?: string;
+  collected_reason?: string;
+  collected_limitations?: string[];
+  /** critical 风险代码表：其它策略行命中时标红 */
+  risk_codes?: Record<string, WorkbenchStockRisk>;
+  event_ai?: {
+    status: string;
+    prompt_version?: string;
+    generated_at?: string | null;
+    model?: string | null;
+    covered?: number;
+    eligible?: number;
+    reason?: string;
+  };
 };
 
 export type WorkbenchNews = {
@@ -938,6 +1009,7 @@ export type WorkbenchReviewLedger = {
   /** 筛选类（趋势质量/双低/缩量回踩）：价值与质量口径，不是短线口径，默认折叠 */
   other?: WorkbenchLedgerRow[];
   other_note?: string;
+  /** 旧字段：龙虎榜回溯已于 2026-12-18 下线，接口固定返回空数组 */
   replay?: WorkbenchLedgerRow[];
   generated_from?: string;
 };
@@ -1286,6 +1358,179 @@ export type WorkbenchDefensiveMoat = {
   };
 };
 
+export type WorkbenchSlowClimbRow = {
+  code: string;
+  name: string;
+  industry?: string;
+  close?: number | null;
+  sources?: string[];
+  is_slow_climb?: boolean;
+  is_moat?: boolean;
+  moat_main?: boolean;
+  moat_status?: string | null;
+  moat_streak?: number | null;
+  grade: string;
+  grade_label: string;
+  grade_tone?: string;
+  business?: WorkbenchDefensiveMoatRow['business'];
+  financial?: WorkbenchDefensiveMoatRow['financial'];
+  price?: WorkbenchDefensiveMoatRow['price'];
+  structure?: WorkbenchDefensiveMoatRow['structure'];
+  labels?: string[];
+  fixed_watch?: boolean;
+  fixed_groups?: string[];
+  ai_text?: string | null;
+  reason?: string;
+  spark_bars?: Array<[number, number, number, number]>;
+  slow?: {
+    chg20_pct?: number | null;
+    up_day_ratio?: number | null;
+    median_abs_ret?: number | null;
+    max_pullback_pct?: number | null;
+    recovery_days?: number | null;
+    ma10?: number | null;
+    ma20?: number | null;
+    from_high_pct?: number | null;
+    phase?: string | null;
+    stage?: string | null;
+    slow_grade?: string | null;
+    nmc_yi?: number | null;
+    vol_ratio20_60?: number | null;
+    lhb_days?: number | null;
+    lhb_net_wan?: number | null;
+    lhb_seat?: string | null;
+    lhb_seat_short?: string | null;
+    lhb_seat_days?: number | null;
+    lhb_seat_net_wan?: number | null;
+    market_ret20_pct?: number | null;
+    market_weak?: boolean | null;
+    why?: string | null;
+    move?: WorkbenchTriggerItem['move'];
+    spark?: number[];
+    spark_bars?: Array<[number, number, number, number]>;
+  } | null;
+};
+
+export type WorkbenchSlowClimb = {
+  status: string;
+  reason?: string;
+  as_of?: string;
+  stale?: boolean;
+  market?: {
+    label?: string;
+    hs300_ret20_pct?: number | null;
+    note?: string;
+  };
+  counts?: {
+    total?: number;
+    slow_climb?: number;
+    moat?: number;
+    both?: number;
+    qualified?: number;
+    grade_a?: number;
+    grade_b?: number;
+    grade_c?: number;
+    grade_d?: number;
+  };
+  rows: WorkbenchSlowClimbRow[];
+  limitations?: string[];
+};
+
+export type WorkbenchLongtermPoolRow = {
+  code: string;
+  name?: string | null;
+  industry?: string | null;
+  score?: number;
+  rank?: number;
+  status?: string;
+  first_selected?: string;
+  last_selected?: string;
+  months_in_pool?: number;
+  days_in_pool?: number;
+  tags?: string[];
+  thesis?: string;
+  score_parts?: Record<string, number>;
+  metrics?: {
+    close?: number | null;
+    ma120?: number | null;
+    avg_amount_20d?: number | null;
+    positive_month_ratio?: number | null;
+    return_12m_pct?: number | null;
+    max_drawdown_250d_pct?: number | null;
+    slow_climb?: boolean;
+    report_period?: string;
+    net_profit?: number | null;
+    net_profit_yoy?: number | null;
+    revenue_yoy?: number | null;
+    roe?: number | null;
+    net_profit_yoy_prev1?: number | null;
+    net_profit_yoy_prev2?: number | null;
+    holder_period?: string;
+    holder_change_pct?: number | null;
+    holders?: number | null;
+    prev_holders?: number | null;
+    institution_period?: string;
+    institution_change_pct?: number | null;
+    institution_holder_count?: number | null;
+  };
+  live?: { date?: string; close?: number | null; day_pct?: number | null };
+};
+
+export type WorkbenchLongtermPool = {
+  status: string;
+  reason?: string;
+  as_of?: string | null;
+  snapshot_as_of?: string | null;
+  rule_version?: string;
+  rebalance?: string;
+  next_review_month?: string;
+  pool_size?: number;
+  qualified_count?: number;
+  pool_count?: number;
+  needs_review?: boolean;
+  rule_texts?: string[];
+  rows?: WorkbenchLongtermPoolRow[];
+  exits?: Array<{ code: string; name?: string | null; industry?: string; reason?: string; exit_date?: string; first_selected?: string }>;
+  alternatives?: Array<{ code: string; name?: string | null; industry?: string; score?: number; tags?: string[] }>;
+  limitations?: string[];
+};
+
+export type WorkbenchHundredDayHighRow = {
+  code: string;
+  name?: string | null;
+  industry?: string | null;
+  theme?: string | null;
+  close?: number | null;
+  day_pct?: number | null;
+  latest_high?: number | null;
+  window_high?: number | null;
+  new_high_window?: number | null;
+  market_cap_yi?: number | null;
+  breakout_quality_score?: number | null;
+  chart_pattern_label?: string | null;
+  chart_pattern_summary?: string | null;
+  breakout_volume_ratio?: number | null;
+  distance_to_new_high_pct?: number | null;
+  minervini_template_passed?: boolean | null;
+  previous_hit_count?: number | null;
+  latest_previous_hit_date?: string | null;
+  recent_hit_dates?: string[];
+  reason?: string;
+  cause_tags?: string[];
+  updated_at?: string | null;
+};
+
+export type WorkbenchHundredDayHigh = {
+  status: string;
+  reason?: string;
+  as_of?: string;
+  signal_type?: string;
+  window?: number;
+  count?: number;
+  rows: WorkbenchHundredDayHighRow[];
+  limitation?: string;
+};
+
 export type WorkbenchHome = {
   as_of: string;
   /** 复盘（涨停/炸板）所用交易日；日线未同步完时与 as_of 不同 */
@@ -1312,6 +1557,8 @@ export type WorkbenchHome = {
     strategy_picks?: WorkbenchStrategyPicks;
     /** 弱市防守 · 逆势慢牛：业绩资格 + 防守指标 + 画像标签 + 历史状态 */
     defensive_moat?: WorkbenchDefensiveMoat;
+    /** 小涨连绵 × 弱市防守合并列表：统一业绩分级，可按业绩/涨幅/回撤/抗跌率排序 */
+    slow_climb?: WorkbenchSlowClimb;
     /** ⑧ 强势票：近 5 日涨得最好的票（本地行情库计算，价格事实） */
     strong_watch?: WorkbenchStrongWatch;
     /** 今日聚焦池：注意力 × 资金 × 结构三线交集，只出 10~15 只 */
@@ -1329,6 +1576,10 @@ export type WorkbenchHome = {
     /** 近 N 日炸过板、今天涨停的交叉名单（炸板跟踪能不能低吸的第一层事实） */
     recent_breaks?: WorkbenchRecentBreaks;
     research_observe?: WorkbenchResearchObserve;
+    /** 当日百日新高（kline_signal_snapshot，不是历史验证账本） */
+    hundred_day_high?: WorkbenchHundredDayHigh;
+    /** ⑦ 长线观察：月度长线池（业绩+筹码+慢牛；老成员未破硬门槛不换股） */
+    longterm_pool?: WorkbenchLongtermPool;
   trigger_scan?: WorkbenchTriggerScan;
     /** §5.1 步骤回执：失败/缺失会同时进 limitations */
     receipts?: {
@@ -1357,7 +1608,7 @@ export type WorkbenchHome = {
       reason?: string;
     };
     shortline: WorkbenchMethodSummary[];
-    longterm_changes: {
+    longterm_changes?: {
       status: string;
       reason?: string;
       count?: number;
@@ -1561,6 +1812,9 @@ export type WorkbenchTriggerItem = {
   drop_pct?: number;
   drop_days?: number;
   peak_age_days?: number;
+  /** sharp_drop：高点日期 / 高点收盘（今日涨跌复用下方 today_pct） */
+  peak_date?: string | null;
+  peak_close?: number;
   /** sharp_drop：下跌过程中的失败反弹（低点反弹 ≥6%、次一交易日收跌） */
   rebound_flags?: string[];
   rebound_note?: string | null;
@@ -1832,6 +2086,21 @@ export const workbenchApi = {
   }> {
     const { data } = await apiClient.post('/api/v1/workbench/stock-news/refresh', null, {
       params: { ...(date ? { date } : {}) },
+    });
+    return data;
+  },
+
+  /** 对采集股票事件（立案/被抓/订单/大单）做 AI 解释；硬规则始终优先 */
+  async stockNewsAi(params?: { date?: string; force?: boolean }): Promise<{
+    ok: boolean;
+    reason?: string;
+    review_date?: string;
+    ai?: WorkbenchStockNews['event_ai'];
+    stock_news?: WorkbenchStockNews;
+  }> {
+    const { data } = await apiClient.post('/api/v1/workbench/stock-news/ai', {
+      date: params?.date,
+      force: params?.force ?? false,
     });
     return data;
   },

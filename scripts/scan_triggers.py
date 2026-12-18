@@ -10,7 +10,7 @@
 - ``slide_stall``：**长期跌太多后跌不动**（40 日回撤 ≤ -45%、20 日阴跌、当日小 K 线止跌）；
   只有小盘 + 高换手才列——大盘/机构股跌得再多也弹不动。
 - ``sharp_drop``：**短期急跌榜（纯展示）**——从近 N 日最高收盘到今跌了多少、用了几个交易日，
-  5 个交易日内跌破 20% 即入榜，按扫描日未修复跌幅优先、再看时间排序；不等止跌、不判反弹，
+  5 个交易日内跌破 20% 即入榜，按平均日跌幅（跌速）优先、再看未修复短期跌幅与时间排序；不等止跌、不判反弹，
   也不做市值/换手/事件过滤，是不是机会由人判断。
 - ``stall``：横盘/跌不动（≥10 天、区间振幅 ≤5%、近 3 日没再创新低），且要求「能动」：
   剔除券商/银行/保险等金融名，以及建筑/煤炭/钢铁/水泥/地产等行业；流通 <100 亿
@@ -501,22 +501,25 @@ def detect_flow_dip(
 
 
 def sharp_drop_sort_key(item: Dict[str, Any]) -> Tuple[Any, ...]:
-    """短期急跌榜排序（2026-12-13 用户口径）。
+    """短期急跌榜排序（2026-12-16 用户口径修订）。
 
-    先看扫描日仍未修复的跌幅（从局部高点到现在越深越前），再看到今天的时间
-    （越短越前），最后才看跌破 20% 那段跌速、起涨幅度和代码。这样不会把
-    「急跌后已经修复」的票排在「仍在深跌」的票前面。
+    按当前自高点以来的平均日跌幅排序（当前未修复跌幅 ÷ 高点以来交易日数，
+    越陡越前）；当日已上涨/反弹的排到当日仍收跌的后面；同日均再看当前
+    未修复跌幅（越深越前）、高点以来时间（越短越前），最后看跌破 20%
+    时的深度、起涨幅度和代码。不使用下跌途中某几天的历史跌速。
     """
-    speed = item.get("crash_speed_pct_per_day")
-    if speed is None:
-        speed = 0.0
+    drop = float(item.get("drop_pct") or 0.0)
+    age = max(1, int(item.get("peak_age_days") or 1))
+    avg_daily = drop / age
+    today_pct = item.get("today_pct")
+    rebound_today = 0 if today_pct is None or float(today_pct) <= 0 else 1
     fast = 0 if item.get("fast_rise") else 1
     return (
-        0,
-        item.get("drop_pct") or 0.0,
+        rebound_today,
+        avg_daily,
+        drop,
         int(item.get("peak_age_days") or 0),
         item.get("breach_drop_pct") or 0.0,
-        -float(speed),
         fast,
         -(item.get("run_up_pct") or 0.0),
         item["code"],
@@ -531,7 +534,19 @@ def decline_sort_key(item: Dict[str, Any]) -> Tuple[Any, ...]:
     move = item["move"]
     if trigger == "crash_stall":
         tie = (BOUNCE_STATE_ORDER.get(item.get("bounce_state"), 9), not item.get("cross"))
-    elif trigger == "flow_dip":
+        drop = item.get("drop_pct")
+        if drop is None:
+            drop = move.get("change_pct") or 0.0
+        # 先按峰至谷短期跌幅（越深越前），同跌幅再看跌速。
+        return (
+            item.get("bounce_state") == "失效",
+            float(drop),
+            move["pct_per_day"],
+            *tie,
+            move["change_pct"],
+            item["code"],
+        )
+    if trigger == "flow_dip":
         tie = (-((item.get("lhb_inst_wan") or 0) * 2 + (item.get("lhb_net_wan") or 0)),)
     else:
         tie = (item.get("severity") != "extreme",)
@@ -643,9 +658,11 @@ def detect_sharp_drop(
     - 当前至少比高点低 10%；
     - 5 个交易日内跌破 20% 即进榜（不再设 3/4/5 天 25%/30%/35% 阶梯）；
     - 按 ``exclude_boards`` 剔除指定板块（当前剔除科创板 ``star``）；
-    - 排序先看扫描日仍未修复的跌幅（越深越前），再看高点到今天的时间（越短越前），
-      最后才看跌破 20% 那段跌速；不再让「跌得快但已经修复」压过「仍在深跌」；
-    - 展示 1~5 日逐日跌幅、第几天跌破 20%、跌速、起涨幅度；
+    - 排序先看当前自高点以来的平均日跌幅（当前未修复跌幅 ÷ 高点以来交易日数，
+      越陡越前），今日已上涨/反弹的排在今日仍收跌的后面；同日均再看当前
+      未修复跌幅（越深越前）、高点以来时间（越短越前）；
+    - 展示当前自高点跌幅、今日涨跌、高点以来平均日跌幅、第几天跌破 20%、
+      峰值后 1~5 日累计跌幅、起涨幅度；
     - 慢慢阴跌（例如几个月跌 30%）不会进榜，交给长期下跌榜。
     """
     excluded_boards = {str(item) for item in (cfg.get("exclude_boards") or [])}
@@ -730,6 +747,11 @@ def detect_sharp_drop(
         "peak_date": bars[peak_index].get("date"),
         "peak_age_days": peak_age_days,
         "drop_pct": round(drop_path[-1], 2),
+        "today_pct": (
+            round((closes[-1] / closes[-2] - 1.0) * 100.0, 2)
+            if len(closes) >= 2 and closes[-2] > 0
+            else None
+        ),
         "drop_1d_pct": _drop(1),
         "drop_2d_pct": _drop(2),
         "drop_3d_pct": _drop(3),
@@ -1719,10 +1741,18 @@ def build_reason(item: Dict[str, Any]) -> str:
         lookback = item.get("lookback_days") or 10
         peak = item.get("peak_close")
         close = item.get("close")
+        drop = item.get("drop_pct")
+        age_days = item.get("peak_age_days")
         if peak is not None and close is not None:
-            parts = [f"近 {lookback} 日内的局部高点 {peak} → 扫描日收盘 {close}（{item.get('drop_pct')}%）"]
+            parts = [f"近 {lookback} 日内的局部高点 {peak} → 扫描日收盘 {close}（{drop}%）"]
         else:
-            parts = [f"今较峰值 {item.get('drop_pct')}%"]
+            parts = [f"今较峰值 {drop}%"]
+        if drop is not None and age_days:
+            avg_daily = abs(float(drop)) / max(1, int(age_days))
+            current = f"高点以来 {age_days} 个交易日，平均日跌幅 {avg_daily:.2f}%/日"
+            if item.get("today_pct") is not None:
+                current += f"；今日 {item.get('today_pct')}%"
+            parts.append(current)
         days = item.get("days_to_20")
         if days is not None:
             breach = item.get("breach_drop_pct")
@@ -1731,7 +1761,7 @@ def build_reason(item: Dict[str, Any]) -> str:
             if breach is not None:
                 extra = f"自高点累计 {breach}%"
                 if speed is not None:
-                    extra += f"，跌速 {speed}%/天"
+                    extra += f"，跌破段跌速 {speed}%/天"
                 detail += f"（{extra}）"
             parts.append(detail)
         day_drops = []

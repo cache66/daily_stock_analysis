@@ -1,0 +1,39 @@
+{
+  "_comment": "长线观察池 v1（2026-12-18 用户口径）：真正的长线选股池，不是每天轮动的观察名单。月度复核：业绩连续3期正增长 + ROE门槛 + 股东户数下降 + 慢牛趋势；老成员硬门槛不破不换股，只在候选更好或破位时退出/补位。",
+  "version": "longterm-pool-v1",
+  "rebalance": "monthly",
+  "pool_size": 12,
+  "industry_cap": 2,
+  "exclude_prefixes": [
+    "688",
+    "689",
+    "8",
+    "4",
+    "920",
+    "900",
+    "200"
+  ],
+  "min_bars": 250,
+  "min_avg_amount_20d": 100000000.0,
+  "min_net_profit": 100000000.0,
+  "min_revenue_yoy": 0.0,
+  "min_profit_yoy": 5.0,
+  "max_profit_yoy": 200.0,
+  "min_roe": 8.0,
+  "profit_streak_periods": 3,
+  "min_streak_profit_yoy": 0.0,
+  "max_holder_change_pct": 0.0,
+  "min_close_vs_ma120": 1.0,
+  "min_positive_month_ratio": 0.5,
+  "min_return_12m_pct": 0.0,
+  "max_return_12m_pct": 80.0,
+  "max_drawdown_250d_pct": -30.0,
+  "slow_climb": {
+    "lookback_days": 20,
+    "up_ratio_min": 0.55,
+    "median_abs_ret_max": 2.5,
+    "return_min_pct": 3.0
+  },
+  "preferred_return_12m_low": 10.0,
+  "preferred_return_12m_high": 50.0
+}

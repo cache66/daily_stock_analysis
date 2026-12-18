@@ -1,8 +1,11 @@
 import type React from 'react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { RefreshCw } from 'lucide-react';
 import { AppPage, Badge, Card, InlineAlert, Loading, PageHeader } from '../components/common';
+import { StockAiPanel } from '../components/workbench/StockAiPanel';
+import { StockKlineChart } from '../components/workbench/StockKlineChart';
+import { normalizeKlineBars } from '../utils/kline';
 import { TrackReviewActions, TrackReviewFeedback } from '../components/workbench/TrackReviewActions';
 import { useTrackReviewActions } from '../hooks/useTrackReviewActions';
 import { useWorkbenchBack } from '../hooks/useWorkbenchBack';
@@ -191,24 +194,41 @@ function SectionBlock({ name, section }: { name: string; section: WorkbenchCardS
   );
 }
 
-/** 收盘线（明确标注非完整 K 线）：完整 OHLC 在下方表格与接口里都能拿到。 */
-function CloseLine({ bars }: { bars: WorkbenchKline['bars'] }) {
-  const closes = bars.map((bar) => bar.close).filter((value): value is number => typeof value === 'number');
-  if (closes.length < 2) return null;
-  const min = Math.min(...closes);
-  const max = Math.max(...closes);
-  const span = max - min || 1;
-  const points = closes
-    .map((value, index) => `${(index / (closes.length - 1)) * 100},${40 - ((value - min) / span) * 38}`)
-    .join(' ');
-  return (
-    <div>
-      <svg viewBox="0 0 100 40" preserveAspectRatio="none" className="h-24 w-full">
-        <polyline points={points} fill="none" stroke="currentColor" strokeWidth="0.8" className="text-primary" />
-      </svg>
-      <p className="text-xs text-muted-foreground">收盘价折线（示意，不是 K 线；完整 OHLC 见下表）</p>
-    </div>
-  );
+const SECTION_ORDER = ['basic', 'valuation', 'earnings', 'holders', 'institution', 'sector', 'price'];
+const PERIOD_OPTIONS = [
+  { value: 'daily', label: '日线' },
+  { value: 'weekly', label: '周线' },
+  { value: 'monthly', label: '月线' },
+] as const;
+const KLINE_LIMIT_OPTIONS = [
+  { value: 60, label: '近 60 交易日' },
+  { value: 120, label: '近 120 交易日' },
+  { value: 250, label: '近 250 交易日' },
+  { value: 500, label: '近 500 交易日' },
+];
+const KEY_METRIC_KEYS = ['market_cap', 'pe_ttm', 'pb', 'roe', 'revenue_yoy', 'profit_yoy', 'turnover'];
+
+function collectProfileFields(sections: Record<string, WorkbenchCardSection>): Record<string, unknown> {
+  const merged: Record<string, unknown> = {};
+  Object.values(sections).forEach((section) => {
+    Object.entries(section.data ?? {}).forEach(([key, value]) => {
+      if (value !== null && value !== undefined && merged[key] === undefined) {
+        merged[key] = value;
+      }
+    });
+  });
+  return merged;
+}
+
+function formatQuotePrice(value: number | null | undefined): string {
+  return typeof value === 'number' && Number.isFinite(value) ? value.toFixed(2) : '—';
+}
+
+function formatQuoteVolume(value: number | null | undefined): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
+  if (value >= 1e8) return `${(value / 1e8).toFixed(2)} 亿`;
+  if (value >= 1e4) return `${(value / 1e4).toFixed(2)} 万`;
+  return Math.round(value).toLocaleString('zh-CN');
 }
 
 /** 建长线跟踪：长线区（首页 ⑦）的建案入口，写入 horizon=long 的跟踪记录。 */function LongtermTrackForm({
@@ -368,31 +388,50 @@ export const StockProfilePage: React.FC = () => {
   const [profile, setProfile] = useState<WorkbenchProfile | null>(null);
   const [kline, setKline] = useState<WorkbenchKline | null>(null);
   const [period, setPeriod] = useState<'daily' | 'weekly' | 'monthly'>('daily');
-  const [loading, setLoading] = useState(true);
+  const [limit, setLimit] = useState(250);
+  const [activeSection, setActiveSection] = useState('basic');
+  const [loadingProfile, setLoadingProfile] = useState(true);
+  const [loadingKline, setLoadingKline] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [klineError, setKlineError] = useState<string | null>(null);
   const [hypotheses, setHypotheses] = useState<WorkbenchLongtermHypothesis[]>([]);
   const [defaultReviewDays, setDefaultReviewDays] = useState(90);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const loadProfile = useCallback(async () => {
+    setLoadingProfile(true);
     setError(null);
     try {
-      const [card, bars] = await Promise.all([
-        workbenchApi.getProfile(code, asOf),
-        workbenchApi.getKline(code, period, 120, asOf),
-      ]);
-      setProfile(card);
-      setKline(bars);
+      setProfile(await workbenchApi.getProfile(code, asOf));
     } catch (exc) {
       setError(exc instanceof Error ? exc.message : String(exc));
     } finally {
-      setLoading(false);
+      setLoadingProfile(false);
     }
-  }, [code, period, asOf]);
+  }, [code, asOf]);
+
+  const loadKline = useCallback(async () => {
+    setLoadingKline(true);
+    setKlineError(null);
+    try {
+      setKline(await workbenchApi.getKline(code, period, limit, asOf));
+    } catch (exc) {
+      setKlineError(exc instanceof Error ? exc.message : String(exc));
+    } finally {
+      setLoadingKline(false);
+    }
+  }, [code, period, limit, asOf]);
+
+  const reload = useCallback(async () => {
+    await Promise.all([loadProfile(), loadKline()]);
+  }, [loadProfile, loadKline]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void loadProfile();
+  }, [loadProfile]);
+
+  useEffect(() => {
+    void loadKline();
+  }, [loadKline]);
 
   useEffect(() => {
     let alive = true;
@@ -412,13 +451,63 @@ export const StockProfilePage: React.FC = () => {
   }, []);
 
   const basic = profile?.sections.basic?.data as { name?: string; industry?: string } | undefined;
-  const trackActions = useTrackReviewActions(() => load());
+  const trackActions = useTrackReviewActions(() => reload());
+
+  const normalizedBars = useMemo(() => normalizeKlineBars(kline?.bars ?? []), [kline]);
+  const quote = useMemo(() => {
+    if (normalizedBars.length === 0) return null;
+    const last = normalizedBars[normalizedBars.length - 1];
+    const previous = normalizedBars.length > 1 ? normalizedBars[normalizedBars.length - 2] : null;
+    const changePct = previous && previous.close !== 0 ? ((last.close - previous.close) / previous.close) * 100 : null;
+    return { bar: last, prevClose: previous?.close ?? null, changePct };
+  }, [normalizedBars]);
+  const changePct = quote?.changePct ?? null;
+  const changeTone = changePct === null || Math.abs(changePct) < 1e-9
+    ? 'text-muted-foreground'
+    : changePct > 0
+      ? 'text-rose-500'
+      : 'text-emerald-500';
+
+  const detailRows = useMemo(
+    () => normalizedBars
+      .map((bar, index) => {
+        const previous = index > 0 ? normalizedBars[index - 1].close : null;
+        return {
+          ...bar,
+          changePct: previous && previous !== 0 ? ((bar.close - previous) / previous) * 100 : null,
+        };
+      })
+      .slice(-60)
+      .reverse(),
+    [normalizedBars],
+  );
+
+  const availableSections = useMemo(() => {
+    if (!profile) return [];
+    const known = SECTION_ORDER.filter((name) => profile.sections[name]);
+    const extra = Object.keys(profile.sections).filter((name) => !SECTION_ORDER.includes(name));
+    return [...known, ...extra];
+  }, [profile]);
+
+  const effectiveSection = profile?.sections[activeSection] ? activeSection : availableSections[0];
+  const activeSectionData = effectiveSection ? profile?.sections[effectiveSection] : undefined;
+
+  const keyMetrics = useMemo(() => {
+    if (!profile) return [];
+    const fields = collectProfileFields(profile.sections);
+    return KEY_METRIC_KEYS.flatMap((key) => {
+      const value = fields[key];
+      if (value === null || value === undefined || value === '') return [];
+      const rendered = renderField(key, value);
+      return [{ key, label: rendered.label, text: rendered.text, hint: FIELD_META[key]?.hint }];
+    });
+  }, [profile]);
 
   return (
     <AppPage>
       <PageHeader
         title={`${code} ${basic?.name ?? ''}`}
-        description={`${basic?.industry ? `行业：${basic.industry}｜` : ''}${asOf ? `历史视角：截至 ${asOf}｜` : ''}固定信息卡 + 价格 + 研究过程`}
+        description={`${basic?.industry ? `行业：${basic.industry}｜` : ''}${asOf ? `截至 ${asOf}｜` : ''}行情、资料与 AI 分析`}
         actions={
           <div className="flex items-center gap-2">
             <Link
@@ -430,7 +519,7 @@ export const StockProfilePage: React.FC = () => {
             </Link>
             <button
               type="button"
-              onClick={() => void load()}
+              onClick={() => void reload()}
               className="inline-flex items-center gap-1 rounded-md border border-input px-2 py-1 text-sm hover:bg-accent"
             >
               <RefreshCw className="h-3.5 w-3.5" /> 刷新
@@ -439,129 +528,250 @@ export const StockProfilePage: React.FC = () => {
         }
       />
 
-      {loading ? <Loading /> : null}
+      {loadingProfile && !profile ? <Loading /> : null}
       {error ? <InlineAlert variant="danger" title="加载失败" message={error} /> : null}
 
-      {profile ? (
+      {profile || normalizedBars.length > 0 ? (
         <div className="space-y-4">
-          <Card title={`固定信息卡（截至 ${profile.as_of}）`}>
-            <div className="grid gap-3 md:grid-cols-2">
-              {Object.entries(profile.sections).map(([name, section]) => (
-                <SectionBlock key={name} name={name} section={section} />
-              ))}
-            </div>
-            {profile.limitations.length > 0 ? (
-              <ul className="mt-3 list-disc pl-5 text-xs text-muted-foreground">
-                {profile.limitations.map((item) => (
-                  <li key={item}>{item}</li>
-                ))}
-              </ul>
-            ) : null}
-          </Card>
-
-          <Card title="价格">
-            <div className="mb-2 flex gap-2">
-              {(['daily', 'weekly', 'monthly'] as const).map((item) => (
-                <button
-                  key={item}
-                  type="button"
-                  onClick={() => setPeriod(item)}
-                  className={`rounded-full border px-3 py-0.5 text-xs ${period === item ? 'border-primary text-primary' : 'border-border text-muted-foreground'}`}
-                >
-                  {item === 'daily' ? '日线' : item === 'weekly' ? '周线' : '月线'}
-                </button>
-              ))}
-              <span className="text-xs text-muted-foreground">复权：{kline?.adjusted ?? '—'}</span>
-            </div>
-            {kline ? <CloseLine bars={kline.bars} /> : null}
-            {kline ? <p className="mt-1 text-xs text-muted-foreground">{kline.limitation}</p> : null}
-            {kline ? (
-              <div className="mt-2 max-h-64 overflow-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="sticky top-0 bg-background text-muted-foreground">
-                    <tr>
-                      <th className="py-1">日期</th>
-                      <th>开</th>
-                      <th>高</th>
-                      <th>低</th>
-                      <th>收</th>
-                      <th>成交量</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {[...kline.bars].reverse().slice(0, 60).map((bar) => (
-                      <tr key={bar.date} className="border-t border-border/50">
-                        <td className="py-0.5">{bar.date}</td>
-                        <td>{renderValue(bar.open)}</td>
-                        <td>{renderValue(bar.high)}</td>
-                        <td>{renderValue(bar.low)}</td>
-                        <td>{renderValue(bar.close)}</td>
-                        <td>{renderValue(bar.volume)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+          <Card padding="sm">
+            <div className="flex flex-wrap items-end justify-between gap-4">
+              <div>
+                <div className="flex flex-wrap items-baseline gap-3">
+                  <span className="text-3xl font-semibold tabular-nums text-foreground">
+                    {quote ? formatQuotePrice(quote.bar.close) : '—'}
+                  </span>
+                  {changePct !== null ? (
+                    <span className={`text-sm font-medium tabular-nums ${changeTone}`}>
+                      {`${changePct > 0 ? '+' : ''}${changePct.toFixed(2)}%`}
+                      {quote?.prevClose !== null && quote?.prevClose !== undefined ? (
+                        <span className="ml-1 text-xs font-normal text-muted-foreground">
+                          较上期 {formatQuotePrice(quote.prevClose)}
+                        </span>
+                      ) : null}
+                    </span>
+                  ) : null}
+                </div>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {quote ? (
+                    <>
+                      {quote.bar.date} · 开 {formatQuotePrice(quote.bar.open)} · 高 {formatQuotePrice(quote.bar.high)} · 低 {formatQuotePrice(quote.bar.low)} · 量 {formatQuoteVolume(quote.bar.volume)}
+                    </>
+                  ) : '暂无行情数据'}
+                  {basic?.industry ? ` · ${basic.industry}` : ''}
+                </p>
               </div>
-            ) : null}
-          </Card>
-
-          <Card title="长线跟踪（horizon=long）">
-            <LongtermTrackForm
-              code={code}
-              options={hypotheses}
-              defaultReviewDays={defaultReviewDays}
-              onCreated={() => void load()}
-            />
-          </Card>
-
-          <Card title={`研究过程（${profile.tracks.length} 条假设）`}>
-            <TrackReviewFeedback actions={trackActions} />
-            {profile.tracks.length === 0 ? (
-              <p className="text-sm text-muted-foreground">该票还没有跟踪记录；方法发现后会自动建跟踪。</p>
-            ) : (
-              <ul className="space-y-3">
-                {profile.tracks.map((track) => (
-                  <li key={track.track_id} className="rounded-lg border border-border p-3">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Badge variant={track.status === 'tracking' ? 'success' : 'default'}>
-                        {labelOf(TRACK_STATUS_LABEL, track.status)}
-                      </Badge>
-                      <span className="text-sm font-medium">{track.hypothesis_key}</span>
-                      <span className="text-xs text-muted-foreground">
-                        {trackScopeLabel(track)}
-                      </span>
-                      {track.next_review_at ? <span className="text-xs text-muted-foreground">复核 {track.next_review_at.slice(0, 10)}</span> : null}
+              {keyMetrics.length > 0 ? (
+                <dl className="grid grid-cols-2 gap-x-5 gap-y-2 text-sm sm:grid-cols-3 lg:grid-cols-4">
+                  {keyMetrics.map((metric) => (
+                    <div key={metric.key} title={metric.hint}>
+                      <dt className="text-[11px] text-muted-foreground">{metric.label}</dt>
+                      <dd className="mt-0.5 font-medium tabular-nums text-foreground">{metric.text}</dd>
                     </div>
-                    {track.hypothesis ? <p className="mt-1 text-sm">{track.hypothesis}</p> : null}
-                    {track.invalidation ? <p className="mt-1 text-xs text-rose-600">失效条件：{track.invalidation}</p> : null}
-                    {['pending', 'tracking', 'quiescent'].includes(track.status) ? (
-                      <div className="mt-2">
-                        <TrackReviewActions
-                          track={{
-                            track_id: track.track_id,
-                            hypothesis_key: track.hypothesis_key,
-                            status: track.status,
-                            revision: track.revision,
-                          }}
-                          actions={trackActions}
-                        />
-                      </div>
-                    ) : null}
-                    <ol className="mt-2 space-y-0.5 text-xs text-muted-foreground">
-                      {track.events.map((event, index) => (
-                        <li key={`${track.track_id}-${index}`}>
-                          {event.observed_at?.slice(0, 19).replace('T', ' ') ?? '—'}{' '}
-                          {labelOf(EVENT_LABEL, event.event_type)}
-                          {event.source_type ? `（${labelOf(SOURCE_LABEL, event.source_type)}）` : ''}
-                          {event.summary ? `｜${event.summary}` : ''}
+                  ))}
+                </dl>
+              ) : null}
+            </div>
+          </Card>
+
+          <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_360px]">
+            <Card className="min-w-0">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-semibold text-foreground">K 线走势</h3>
+                  <p className="mt-0.5 text-xs text-muted-foreground">复权：{kline?.adjusted ?? '—'} · 成交量与均线</p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="inline-flex items-center rounded-md border border-border p-0.5">
+                    {PERIOD_OPTIONS.map((option) => (
+                      <button
+                        key={option.value}
+                        type="button"
+                        onClick={() => setPeriod(option.value)}
+                        className={`rounded px-2.5 py-1 text-xs transition-colors ${period === option.value ? 'bg-primary/10 font-medium text-primary' : 'text-muted-foreground hover:bg-accent hover:text-foreground'}`}
+                      >
+                        {option.label}
+                      </button>
+                    ))}
+                  </div>
+                  <select
+                    aria-label="K 线区间"
+                    value={limit}
+                    onChange={(event) => setLimit(Number(event.target.value))}
+                    className="rounded-md border border-input bg-background px-2 py-1 text-xs text-foreground"
+                  >
+                    {KLINE_LIMIT_OPTIONS.map((option) => (
+                      <option key={option.value} value={option.value}>{option.label}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {klineError ? (
+                <div className="mt-3">
+                  <InlineAlert variant="warning" title="K 线加载失败" message={klineError} />
+                </div>
+              ) : null}
+
+              <div className="mt-3">
+                <StockKlineChart bars={kline?.bars ?? []} period={period} loading={loadingKline} />
+              </div>
+
+              {kline?.limitation ? (
+                <p className="mt-2 text-[11px] leading-4 text-muted-foreground">{kline.limitation}</p>
+              ) : null}
+
+              {detailRows.length > 0 ? (
+                <details className="mt-3 text-xs text-muted-foreground">
+                  <summary className="cursor-pointer select-none hover:text-foreground">
+                    行情数据明细（最近 {detailRows.length} 条）
+                  </summary>
+                  <div className="mt-2 max-h-64 overflow-auto rounded-md border border-border/60">
+                    <table className="w-full text-left text-xs">
+                      <thead className="sticky top-0 bg-background text-muted-foreground">
+                        <tr>
+                          <th className="px-2 py-1.5">日期</th>
+                          <th className="px-2 py-1.5 text-right">开</th>
+                          <th className="px-2 py-1.5 text-right">高</th>
+                          <th className="px-2 py-1.5 text-right">低</th>
+                          <th className="px-2 py-1.5 text-right">收</th>
+                          <th className="px-2 py-1.5 text-right">涨跌</th>
+                          <th className="px-2 py-1.5 text-right">成交量</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {detailRows.map((bar) => (
+                          <tr key={bar.date} className="border-t border-border/50">
+                            <td className="px-2 py-1">{bar.date}</td>
+                            <td className="px-2 py-1 text-right tabular-nums">{formatQuotePrice(bar.open)}</td>
+                            <td className="px-2 py-1 text-right tabular-nums">{formatQuotePrice(bar.high)}</td>
+                            <td className="px-2 py-1 text-right tabular-nums">{formatQuotePrice(bar.low)}</td>
+                            <td className="px-2 py-1 text-right tabular-nums">{formatQuotePrice(bar.close)}</td>
+                            <td className={`px-2 py-1 text-right tabular-nums ${bar.changePct === null ? 'text-muted-foreground' : bar.changePct > 0 ? 'text-rose-500' : bar.changePct < 0 ? 'text-emerald-500' : 'text-muted-foreground'}`}>
+                              {bar.changePct === null ? '—' : `${bar.changePct > 0 ? '+' : ''}${bar.changePct.toFixed(2)}%`}
+                            </td>
+                            <td className="px-2 py-1 text-right tabular-nums">{formatQuoteVolume(bar.volume)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </details>
+              ) : null}
+            </Card>
+
+            <div className="xl:sticky xl:top-4">
+              <StockAiPanel key={code} code={code} stockName={basic?.name} />
+            </div>
+          </div>
+
+          {profile ? (
+            <>
+              <Card>
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <h3 className="text-base font-semibold text-foreground">个股资料</h3>
+                    <p className="mt-0.5 text-xs text-muted-foreground">固定信息卡 · 截至 {profile.as_of}</p>
+                  </div>
+                </div>
+                {availableSections.length > 0 ? (
+                  <div className="mt-3 flex flex-wrap gap-1.5 border-b border-border/60 pb-2">
+                    {availableSections.map((name) => (
+                      <button
+                        key={name}
+                        type="button"
+                        onClick={() => setActiveSection(name)}
+                        className={`rounded-md px-2.5 py-1 text-xs transition-colors ${effectiveSection === name ? 'bg-primary/10 font-medium text-primary' : 'text-muted-foreground hover:bg-accent hover:text-foreground'}`}
+                      >
+                        {SECTION_TITLES[name] ?? name}
+                        {profile.sections[name]?.status ? (
+                          <span className="ml-1 opacity-70">
+                            {STATUS_LABEL[profile.sections[name].status] ?? profile.sections[name].status}
+                          </span>
+                        ) : null}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+                <div className="mt-3">
+                  {effectiveSection && activeSectionData ? (
+                    <SectionBlock name={effectiveSection} section={activeSectionData} />
+                  ) : null}
+                </div>
+                {profile.limitations.length > 0 ? (
+                  <details className="mt-3 text-xs text-muted-foreground">
+                    <summary className="cursor-pointer select-none hover:text-foreground">
+                      口径与限制（{profile.limitations.length}）
+                    </summary>
+                    <ul className="mt-2 list-disc space-y-0.5 pl-5">
+                      {profile.limitations.map((item) => (
+                        <li key={item}>{item}</li>
+                      ))}
+                    </ul>
+                  </details>
+                ) : null}
+              </Card>
+
+              <div className="grid items-start gap-4 lg:grid-cols-2">
+                <Card title="长线跟踪（horizon=long）">
+                  <LongtermTrackForm
+                    code={code}
+                    options={hypotheses}
+                    defaultReviewDays={defaultReviewDays}
+                    onCreated={() => void reload()}
+                  />
+                </Card>
+
+                <Card title={`研究过程（${profile.tracks.length} 条假设）`}>
+                  <TrackReviewFeedback actions={trackActions} />
+                  {profile.tracks.length === 0 ? (
+                    <p className="text-sm text-muted-foreground">该票还没有跟踪记录；方法发现后会自动建跟踪。</p>
+                  ) : (
+                    <ul className="space-y-3">
+                      {profile.tracks.map((track) => (
+                        <li key={track.track_id} className="rounded-lg border border-border p-3">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Badge variant={track.status === 'tracking' ? 'success' : 'default'}>
+                              {labelOf(TRACK_STATUS_LABEL, track.status)}
+                            </Badge>
+                            <span className="text-sm font-medium">{track.hypothesis_key}</span>
+                            <span className="text-xs text-muted-foreground">
+                              {trackScopeLabel(track)}
+                            </span>
+                            {track.next_review_at ? <span className="text-xs text-muted-foreground">复核 {track.next_review_at.slice(0, 10)}</span> : null}
+                          </div>
+                          {track.hypothesis ? <p className="mt-1 text-sm">{track.hypothesis}</p> : null}
+                          {track.invalidation ? <p className="mt-1 text-xs text-rose-600">失效条件：{track.invalidation}</p> : null}
+                          {['pending', 'tracking', 'quiescent'].includes(track.status) ? (
+                            <div className="mt-2">
+                              <TrackReviewActions
+                                track={{
+                                  track_id: track.track_id,
+                                  hypothesis_key: track.hypothesis_key,
+                                  status: track.status,
+                                  revision: track.revision,
+                                }}
+                                actions={trackActions}
+                              />
+                            </div>
+                          ) : null}
+                          <ol className="mt-2 space-y-0.5 text-xs text-muted-foreground">
+                            {track.events.map((event, index) => (
+                              <li key={`${track.track_id}-${index}`}>
+                                {event.observed_at?.slice(0, 19).replace('T', ' ') ?? '—'}{' '}
+                                {labelOf(EVENT_LABEL, event.event_type)}
+                                {event.source_type ? `（${labelOf(SOURCE_LABEL, event.source_type)}）` : ''}
+                                {event.summary ? `｜${event.summary}` : ''}
+                              </li>
+                            ))}
+                          </ol>
                         </li>
                       ))}
-                    </ol>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </Card>
+                    </ul>
+                  )}
+                </Card>
+              </div>
+            </>
+          ) : null}
         </div>
       ) : null}
     </AppPage>

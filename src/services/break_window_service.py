@@ -1,16 +1,16 @@
 # -*- coding: utf-8 -*-
 """炸板窗口分析：炸板瞬间成交、开板后累计成交、以及分档买卖结构。
 
-## 口径（2026-11-11 修正）
+## 口径（2026-12-16 补充封板成交）
 
-旧版把「首封之后、价格低于涨停价」的**全部成交**都算成"炸板成交"，对于
-「封板很久后打开、之后再没回封」的票会把整个下午的成交都算进去（实测慈文传媒
-被算成 56%，而真正炸板瞬间 5 分钟只有约 5%），严重失真。现在区分三个指标：
-
-- `moment_amount` / `moment_ratio`：**炸板瞬间**——首次跌破涨停价后 5 分钟内的成交额及其占全天比例，
-  这才是"炸板时有多少钱在换手"；
-- `open_amount` / `open_ratio`：开板后**至收盘**的累计成交（旧口径，仅作参考，不参与打分）；
-- `super_net` / `big_net`：分档买卖净额（超大单 ≥100 万、大单 20~100 万），用来判断
+- `seal_trade_amount` / `seal_trade_ratio`：**封板成交额**——首次封板后，在涨停价上成交的累计金额
+  及其占全天比例；只统计涨停价成交，不含炸板回落。它是买卖双边成交额，不是未成交封单，也不是净流入；
+- `seal_buy_amount` / `seal_sell_amount`、`seal_big_buy_amount` / `seal_big_sell_amount`：封板期间主动买/卖盘
+  和其中 ≥20 万的 3 秒快照成交额（近似大单方向，历史 5 分钟线无方向）；
+- `moment_amount` / `moment_ratio`：**首次炸板瞬间**——首次跌破涨停价后 5 分钟内、价格低于涨停价的成交额
+  及其占全天比例（2026-11-11 口径，仅作短时参考）；
+- `open_amount` / `open_ratio`：开板后**至收盘**价格低于涨停价的累计成交（旧口径，仅作参考，不参与打分）；
+- `super_net` / `big_net`：开板后分档买卖净额（超大单 ≥100 万、大单 20~100 万），用来判断
   「是大单在接，还是大单在卖、散户在接」。
 
 ## 取数
@@ -141,12 +141,15 @@ def _tick_rows(frame: Any, source: str) -> List[Tuple[str, float, float, str]]:
     if source == "em":
         for _, row in frame.iterrows():
             try:
+                moment = str(row.get("时间"))
+                if moment < "09:25:00":
+                    continue  # 东财分笔含 09:15~09:25 集合竞价虚拟撮合快照，不是真实成交
                 price = float(row.get("成交价"))
                 amount = price * float(row.get("手数")) * 100
             except (TypeError, ValueError):
                 continue
             if amount > 0:
-                rows.append((str(row.get("时间")), price, amount, str(row.get("买卖盘性质") or "")))
+                rows.append((moment, price, amount, str(row.get("买卖盘性质") or "")))
     else:
         for _, row in frame.iterrows():
             try:
@@ -160,12 +163,50 @@ def _tick_rows(frame: Any, source: str) -> List[Tuple[str, float, float, str]]:
     return rows
 
 
+def _seal_stats(
+    rows: List[Tuple[str, float, float, str]], limit_price: float, start_time: str
+) -> Dict[str, Any]:
+    """首次封板后在涨停价成交的金额，以及主动买/卖和大单方向。
+
+    ``amount`` 是买卖双边成交额（不是未成交封单，也不是净流入）；``side`` 来自分笔的
+    买卖盘性质，3 秒快照会放大单笔金额，大单只作方向参考。
+    """
+    seal_amount = 0.0
+    buy_amount = 0.0
+    sell_amount = 0.0
+    big_buy_amount = 0.0
+    big_sell_amount = 0.0
+    for moment, price, amount, side in rows:
+        if start_time and moment < start_time:
+            continue
+        if price < limit_price - 1e-6:
+            continue
+        seal_amount += amount
+        if side == "买盘":
+            buy_amount += amount
+            if amount >= BIG_THRESHOLD:
+                big_buy_amount += amount
+        elif side == "卖盘":
+            sell_amount += amount
+            if amount >= BIG_THRESHOLD:
+                big_sell_amount += amount
+    return {
+        "seal_trade_amount": seal_amount,
+        "seal_buy_amount": buy_amount,
+        "seal_sell_amount": sell_amount,
+        "seal_big_buy_amount": big_buy_amount,
+        "seal_big_sell_amount": big_sell_amount,
+    }
+
+
 def _analyze_ticks(rows: List[Tuple[str, float, float, str]], limit_price: float, seal_t: str) -> Dict[str, Any]:
     total = sum(amount for _, _, amount, _ in rows)
     if not rows or not total:
         return {"status": "missing", "reason": "分笔为空"}
 
     touched_time = next((moment for moment, price, _, _ in rows if price >= limit_price - 1e-6), "")
+    seal_stats = _seal_stats(rows, limit_price, seal_t or touched_time)
+    seal_ratio = round(seal_stats["seal_trade_amount"] / total, 4) if total else None
     break_time = ""
     start_index = 0
     # 只有「封上过再跌回涨停价下方」才算炸板：开盘/盘中低于涨停价但从未触板，
@@ -194,6 +235,12 @@ def _analyze_ticks(rows: List[Tuple[str, float, float, str]], limit_price: float
             "open_ratio": 0.0,
             "super_net": None,
             "big_net": None,
+            "seal_trade_amount": seal_stats["seal_trade_amount"],
+            "seal_trade_ratio": seal_ratio,
+            "seal_buy_amount": seal_stats["seal_buy_amount"],
+            "seal_sell_amount": seal_stats["seal_sell_amount"],
+            "seal_big_buy_amount": seal_stats["seal_big_buy_amount"],
+            "seal_big_sell_amount": seal_stats["seal_big_sell_amount"],
         }
 
     try:
@@ -231,6 +278,12 @@ def _analyze_ticks(rows: List[Tuple[str, float, float, str]], limit_price: float
         "open_ratio": round(open_amount / total, 4) if total else None,
         "super_net": buckets["super"]["buy"] - buckets["super"]["sell"],
         "big_net": buckets["big"]["buy"] - buckets["big"]["sell"],
+        "seal_trade_amount": seal_stats["seal_trade_amount"],
+        "seal_trade_ratio": seal_ratio,
+        "seal_buy_amount": seal_stats["seal_buy_amount"],
+        "seal_sell_amount": seal_stats["seal_sell_amount"],
+        "seal_big_buy_amount": seal_stats["seal_big_buy_amount"],
+        "seal_big_sell_amount": seal_stats["seal_big_sell_amount"],
     }
 
 
@@ -257,6 +310,16 @@ def _analyze_min5(frame: Any, date: str, limit_price: float, seal_t: str) -> Dic
         if sealed and close < limit_price - 1e-6:
             break_index = index
             break
+    seal_amount = 0.0
+    for row in records:
+        moment = str(getattr(row, "时间"))[11:]
+        if seal_t and moment < seal_t:
+            continue
+        high = float(getattr(row, "最高") or 0)
+        close = float(getattr(row, "收盘") or 0)
+        if high >= limit_price - 1e-6 and close >= limit_price - 1e-6:
+            seal_amount += float(getattr(row, "成交额") or 0)
+    seal_ratio = round(seal_amount / total, 4) if total else None
     if break_index is None:
         return {
             "status": "ok",
@@ -268,6 +331,12 @@ def _analyze_min5(frame: Any, date: str, limit_price: float, seal_t: str) -> Dic
             "open_ratio": 0.0,
             "super_net": None,
             "big_net": None,
+            "seal_trade_amount": seal_amount,
+            "seal_trade_ratio": seal_ratio,
+            "seal_buy_amount": None,
+            "seal_sell_amount": None,
+            "seal_big_buy_amount": None,
+            "seal_big_sell_amount": None,
         }
     moment_amount = float(getattr(records[break_index], "成交额") or 0)
     open_amount = 0.0
@@ -287,6 +356,12 @@ def _analyze_min5(frame: Any, date: str, limit_price: float, seal_t: str) -> Dic
         "open_ratio": round(open_amount / total, 4) if total else None,
         "super_net": None,
         "big_net": None,
+        "seal_trade_amount": seal_amount,
+        "seal_trade_ratio": seal_ratio,
+        "seal_buy_amount": None,
+        "seal_sell_amount": None,
+        "seal_big_buy_amount": None,
+        "seal_big_sell_amount": None,
     }
 
 
@@ -361,10 +436,11 @@ def analyze_break_window(
     )
     if payload.get("status") == "ok":
         payload["limitations"] = [
+            "封板成交额 = 首次封板后在涨停价成交的累计金额（买卖双边，不是未成交封单/净流入）；封板大单买 = 主动买盘中 ≥20 万的 3 秒快照成交额（近似）",
             "炸板瞬间 = 首次跌破涨停价后 5 分钟内成交；开板累计 = 开板至收盘（旧口径，仅参考）"
-            + ("；首封时间缺失，按 09:30 处理" if not seal_t else ""),
-            "分笔为 3 秒快照聚合，单笔金额被放大，小单统计不可靠；只用超大单/大单净额判方向",
-            "历史交易日用 5 分钟线，只有金额、没有买卖方向",
+            + ("；首封时间缺失，按首次触板时间处理" if not seal_t else ""),
+            "分笔为 3 秒快照聚合，单笔金额被放大，小单统计不可靠；只用超大单/大单方向与封板大单买近似",
+            "历史交易日用 5 分钟线，只有金额、没有买卖方向；封板成交额按收在涨停价的 5 分钟 bar 近似",
         ]
         _save(path, payload)
     return payload

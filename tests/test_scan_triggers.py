@@ -196,11 +196,13 @@ def test_sharp_drop_2d20_qualifies(config) -> None:
     assert hit["days_to_20"] == 2
     assert hit["breach_drop_pct"] == pytest.approx(-20.0, abs=0.1)
     assert hit["crash_speed_pct_per_day"] == pytest.approx(10.0, abs=0.1)
+    assert hit["today_pct"] == pytest.approx(-13.6, abs=0.1)
     assert "days_to_25" not in hit, "不再保留多档阶梯"
     assert hit["drop_1d_pct"] == pytest.approx(-7.41, abs=0.1)
     assert hit["drop_2d_pct"] == pytest.approx(-20.0, abs=0.1)
     reason = st.build_reason({**hit, "trigger": "sharp_drop", "close": 8.64, "code": "600200"})
     assert "第 2 天跌破 20%" in reason and "跌速 10.0%/天" in reason
+    assert "平均日跌幅 10.00%/日" in reason and "今日 -13.6%" in reason
     assert "1日 -7.41%" in reason and "2日 -20.0%" in reason
 
 
@@ -319,41 +321,43 @@ def test_sharp_drop_marks_small_yang_repair(config) -> None:
     assert "反弹失败" not in (hit["rebound_note"] or "")
 
 
-def test_sharp_drop_sort_prefers_unrepaired_drop_then_short_time() -> None:
-    """先看扫描日仍未修复的跌幅，再看高点到今天的时间，最后才看跌速。"""
-    recovered_fast = {
-        "code": "600001", "drop_pct": -12.0, "peak_age_days": 3,
-        "breach_drop_pct": -25.0, "crash_speed_pct_per_day": 12.5,
-        "fast_rise": False, "run_up_pct": 10.0,
+def test_sharp_drop_sort_prefers_current_daily_drop_and_penalizes_today_rebound() -> None:
+    """按当前自高点平均日跌幅排序；今日反弹排到仍下跌的后面；同日均再看当前跌幅。"""
+    changhong = {
+        "code": "000521", "drop_pct": -25.57, "peak_age_days": 3,
+        "today_pct": -10.02, "breach_drop_pct": -25.57,
+        "fast_rise": False, "run_up_pct": 26.0,
     }
-    deep_older = {
-        "code": "600002", "drop_pct": -31.0, "peak_age_days": 7,
-        "breach_drop_pct": -31.0, "crash_speed_pct_per_day": 6.2,
-        "fast_rise": True, "run_up_pct": 100.0,
+    jinke = {
+        "code": "000656", "drop_pct": -35.71, "peak_age_days": 7,
+        "today_pct": -10.0, "breach_drop_pct": -20.41,
+        "fast_rise": False, "run_up_pct": 30.0,
     }
-    shallow_recent = {
-        "code": "600003", "drop_pct": -22.0, "peak_age_days": 3,
-        "breach_drop_pct": -22.0, "crash_speed_pct_per_day": 7.0,
+    kalait = {
+        "code": "301391", "drop_pct": -14.24, "peak_age_days": 3,
+        "today_pct": 19.99, "breach_drop_pct": -28.53,
         "fast_rise": True, "run_up_pct": 50.0,
     }
-    shallow_older = {
-        "code": "600004", "drop_pct": -22.0, "peak_age_days": 8,
-        "breach_drop_pct": -22.0, "crash_speed_pct_per_day": 7.0,
-        "fast_rise": True, "run_up_pct": 50.0,
-    }
-    assert st.sharp_drop_sort_key(deep_older) < st.sharp_drop_sort_key(recovered_fast)
-    assert st.sharp_drop_sort_key(shallow_recent) < st.sharp_drop_sort_key(shallow_older)
+    assert st.sharp_drop_sort_key(changhong) < st.sharp_drop_sort_key(jinke)
+    assert st.sharp_drop_sort_key(jinke) < st.sharp_drop_sort_key(kalait)
 
-    recent = {**deep_older, "drop_pct": -25.0, "peak_age_days": 3, "fast_rise": False}
-    older = {**deep_older, "drop_pct": -25.0, "peak_age_days": 8, "fast_rise": False}
-    assert st.sharp_drop_sort_key(recent) < st.sharp_drop_sort_key(older)
+    # -32%/4 天与 -24%/3 天都是 8%/日：当前累计跌幅更深优先
+    same_avg_deeper = {**changhong, "code": "600003", "drop_pct": -32.0, "peak_age_days": 4}
+    same_avg_shallower = {**changhong, "code": "600004", "drop_pct": -24.0, "peak_age_days": 3}
+    assert st.sharp_drop_sort_key(same_avg_deeper) < st.sharp_drop_sort_key(same_avg_shallower)
 
-    deeper_breach = {**recent, "code": "600005", "breach_drop_pct": -30.0, "crash_speed_pct_per_day": 10.0}
-    shallower_breach = {**recent, "code": "600006", "breach_drop_pct": -24.0, "crash_speed_pct_per_day": 8.0}
+    # 今日反弹的即使历史跌得急，也排在今日仍下跌的后面
+    rebound = {**changhong, "code": "600005", "drop_pct": -30.0, "peak_age_days": 2, "today_pct": 5.0}
+    still_falling = {**jinke, "code": "600006", "drop_pct": -20.0, "peak_age_days": 5, "today_pct": -1.0}
+    assert st.sharp_drop_sort_key(still_falling) < st.sharp_drop_sort_key(rebound)
+
+    deeper_breach = {**changhong, "code": "600007", "breach_drop_pct": -28.0}
+    shallower_breach = {**changhong, "code": "600008", "breach_drop_pct": -24.0}
     assert st.sharp_drop_sort_key(deeper_breach) < st.sharp_drop_sort_key(shallower_breach)
 
-    fast_rise = {**recent, "code": "600007", "fast_rise": True}
-    assert st.sharp_drop_sort_key(fast_rise) < st.sharp_drop_sort_key(recent)
+    fast_rise = {**changhong, "code": "600009", "fast_rise": True}
+    normal_rise = {**changhong, "code": "600010", "fast_rise": False}
+    assert st.sharp_drop_sort_key(fast_rise) < st.sharp_drop_sort_key(normal_rise)
 
 
 def _quick_pullback_bars(*, pullback=(12.6, 12.2, 12.0), last_close=12.8):
@@ -530,15 +534,32 @@ def test_breakout_split_by_quality(config) -> None:
     assert strong[0]["quality"] == "strong"
 
 
-@pytest.mark.parametrize("trigger", ["flow_dip", "crash_stall", "slide_stall"])
+@pytest.mark.parametrize("trigger", ["flow_dip", "slide_stall"])
 def test_decline_groups_rank_speed_before_secondary_evidence(trigger) -> None:
     fast = {"trigger": trigger, "code": "601000", "move": {"change_pct": -20, "pct_per_day": -10}}
     slow = {**fast, "code": "600000", "move": {"change_pct": -30, "pct_per_day": -6},
             "bounce_state": "二波启动", "severity": "extreme", "cross": "flow+oversold", "lhb_inst_wan": 9000}
     assert st.decline_sort_key(fast) < st.decline_sort_key(slow)
     assert st.decline_sort_key(fast) < st.decline_sort_key({**fast, "code": "601001"})
-    if trigger == "crash_stall":
-        assert st.decline_sort_key(slow) < st.decline_sort_key({**fast, "bounce_state": "失效"})
+
+
+def test_crash_stall_ranks_deeper_drop_before_speed_and_keeps_invalid_last() -> None:
+    deep_slow = {
+        "trigger": "crash_stall", "code": "600000", "drop_pct": -32.76,
+        "move": {"change_pct": -32.76, "pct_per_day": -5.46}, "bounce_state": "未反弹",
+    }
+    shallow_fast = {
+        "trigger": "crash_stall", "code": "601000", "drop_pct": -26.98,
+        "move": {"change_pct": -26.98, "pct_per_day": -6.74}, "bounce_state": "未反弹",
+    }
+    assert st.decline_sort_key(deep_slow) < st.decline_sort_key(shallow_fast)
+
+    same_drop_faster = {
+        **shallow_fast, "code": "601001", "drop_pct": -32.76,
+        "move": {"change_pct": -32.76, "pct_per_day": -6.74},
+    }
+    assert st.decline_sort_key(same_drop_faster) < st.decline_sort_key(deep_slow)
+    assert st.decline_sort_key(deep_slow) < st.decline_sort_key({**deep_slow, "bounce_state": "失效"})
 
 
 def test_stall_reports_net_change_and_range_separately(config, monkeypatch) -> None:

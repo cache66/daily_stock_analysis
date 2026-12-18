@@ -99,3 +99,24 @@ def test_main_uses_latest_home_when_date_not_given(tmp_path, monkeypatch):
     out = tmp_path / "out"
     assert mod.main(["--out-dir", str(out)]) == 0
     assert any(path.name.endswith("_炸板.txt") for path in (out / "import").glob("*.txt"))
+
+
+def test_export_uses_merged_slow_climb_section_when_present(tmp_path):
+    payload = _payload()
+    payload["sections"]["slow_climb"] = {
+        "status": "ok",
+        "rows": [
+            {"code": "600201", "name": "无业绩", "business": {"qualified": False}},
+            {"code": "600202", "name": "有业绩", "is_slow_climb": True, "business": {"qualified": True}},
+            {"code": "600203", "name": "双重重合", "is_slow_climb": True, "is_moat": True, "business": {"qualified": True}},
+        ],
+    }
+    payload["sections"]["trigger_scan"]["items"]["slow_climb"] = [{"code": "600299", "name": "旧触发样本"}]
+    result = export.export(payload, tmp_path)
+    files = {item["label"]: item for item in result["files"]}
+    assert files["小涨连绵_合并"]["count"] == 3
+    assert files["小涨连绵_有业绩"]["count"] == 2
+    assert files["小涨连绵_双重重合"]["count"] == 1
+    assert "弱市防守_主榜" not in files
+    assert "触发扫描_小涨连绵" not in files
+    assert (tmp_path / "import" / files["小涨连绵_有业绩"]["file"]).read_text(encoding="utf-8") == "600202\n600203\n"

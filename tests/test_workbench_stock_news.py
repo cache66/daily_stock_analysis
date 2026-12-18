@@ -67,3 +67,52 @@ def test_refresh_patches_cached_stock_news_without_rebuilding_home(tmp_path, mon
     assert saved["sections"]["stock_news"] == section
     assert wb._HOME_MEMO == {}
     assert wb._patch_cached_stock_news("2026-12-01") is None
+
+
+def test_attach_stock_events_keeps_market_items_and_adds_risk_codes(monkeypatch) -> None:
+    from src.services import stock_event_service as events
+
+    feed = {
+        "status": "ok",
+        "as_of": "2026-11-30",
+        "scanned_stocks": 12,
+        "counts": {"risk_critical": 1, "order_big": 1},
+        "items": [
+            {"event_id": "evt-1", "code": "603578", "name": "三星新材", "event_type": "risk_critical"},
+            {"event_id": "evt-2", "code": "000810", "name": "创维数字", "event_type": "order_big"},
+        ],
+        "risk_codes": {"603578": {"code": "603578", "level": "critical", "label": "立案/被抓"}},
+        "limitations": ["采集快照范围"],
+        "ai": {"status": "idle", "eligible": 2, "covered": 0},
+    }
+    monkeypatch.setattr(events, "build_events", lambda day: feed)
+    section = {"status": "ok", "items": [{"title": "原有市场快讯", "polarity": "中性"}]}
+
+    result = wb._attach_stock_events(section, "2026-11-30")
+
+    assert result["items"] == [{"title": "原有市场快讯", "polarity": "中性"}]
+    assert [item["event_id"] for item in result["collected_events"]] == ["evt-1", "evt-2"]
+    assert result["collected_scanned"] == 12
+    assert result["collected_counts"]["risk_critical"] == 1
+    assert result["risk_codes"]["603578"]["label"] == "立案/被抓"
+    assert result["event_ai"]["eligible"] == 2
+
+
+def test_attach_positive_catalysts_marks_rising_clue_rows() -> None:
+    catalysts = {"rows": [{"code": "002364", "name": "中恒电气", "unknown_reason": "仅有后续材料"}]}
+    news = {
+        "collected_events": [
+            {
+                "event_id": "evt-cat", "code": "002364", "event_type": "catalyst",
+                "event_label": "增资/战投", "catalyst_stage": "推进中",
+                "title": "中恒电气：宁德时代拟增资控股股东", "analysis": "待验证", "date": "2026-12-15",
+            },
+            {"event_id": "evt-order", "code": "002364", "event_type": "order_big", "event_label": "重大订单"},
+        ]
+    }
+
+    wb._attach_positive_catalysts(catalysts, news)
+
+    row = catalysts["rows"][0]
+    assert row["positive_catalysts"][0]["event_label"] == "增资/战投"
+    assert row["positive_catalysts"][0]["catalyst_stage"] == "推进中"

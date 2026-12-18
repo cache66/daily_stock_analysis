@@ -61,9 +61,9 @@ if [ "${OBSERVE_TRACKS_ENABLED:-true}" = "true" ]; then
 else
   echo "[workbench_postprocess] step=observe_tracks skipped=disabled"
 fi
-# 长线候选自动建案：按「三个报告期累计净利同比改善 + ROE + 经营现金流为正」自己挑，
-# 口径复用 watch_earnings_divergence（同一份规则只有一个真源）；建出的是 pending 待确认
-if [ "${LONGTERM_CANDIDATES_ENABLED:-true}" = "true" ]; then
+# 长线候选自动建案（2026-12-18 起默认关闭）：旧逻辑每天把新候选塞成 pending，
+# 首页 ⑦ 已改为月度长线池（见下方 longterm_pool）；需要旧研究案候选时才手工开启。
+if [ "${LONGTERM_CANDIDATES_ENABLED:-false}" = "true" ]; then
   run_step longterm_candidates scripts/select_longterm_candidates.py \
     --as-of "$board_date" --limit "${LONGTERM_CANDIDATES_LIMIT:-5}" --allow-network --write || true
 else
@@ -117,6 +117,12 @@ run_step focus_pool scripts/build_focus_pool.py --as-of "$board_date" || true
 run_step strong_watch scripts/build_strong_watch.py --as-of "$board_date" || true
 # 炸板窗口（③ 卡片要看的首封后跌破时间与炸板瞬间成交额）：只补缺失，失败不阻断
 run_step break_windows scripts/fill_break_windows.py --date "$board_date" || true
+# 长线观察池（月度低频，不是每日轮动）：同月已有快照会直接跳过；老成员未破硬门槛不换股
+if [ "${LONGTERM_POOL_ENABLED:-true}" = "true" ]; then
+  run_step longterm_pool scripts/build_longterm_pool.py --as-of "$board_date" --if-due || true
+else
+  echo "[workbench_postprocess] step=longterm_pool skipped=disabled"
+fi
 # 首屏预热：复盘/热榜/聚焦池/强势票/快讯都已就绪，先建一版首页缓存，让晚上打开
 # 页面直接命中（页面只读缓存，缓存没有就只显示"生成中"）。后面那些慢步骤
 # （龙虎榜明细、账本、周总结、炸板跟踪、补炸板时段）跑完会在文件末尾再建一次。

@@ -55,3 +55,41 @@ def test_review_ledger_exact_day_is_not_stale(tmp_path, monkeypatch) -> None:
     out = wb._review_ledger("2026-11-19")
     assert out["status"] == "ok"
     assert out["stale"] is False
+
+
+def test_review_ledger_hides_lhb_replay_rows(tmp_path, monkeypatch) -> None:
+    """2026-12-18 用户口径：账本只保留百日新高前向，龙虎榜回溯不再下发。"""
+    monkeypatch.setattr(wb, "PROJECT_ROOT", tmp_path)
+    ledger_dir = tmp_path / "data" / "strategy_review" / "ledger"
+    ledger_dir.mkdir(parents=True, exist_ok=True)
+    body = {
+        "as_of": "2026-12-18",
+        "window": 20,
+        "coverage": {},
+        "rows": [
+            {
+                "source": "hundred_day_high",
+                "label": "百日新高",
+                "n": 60,
+                "matured": 40,
+                "ret3": {"mean": 1.2, "win": 0.55},
+                "details": [{"code": "600000", "name": "浦发银行"}],
+            },
+        ],
+        "replay_rows": [
+            {
+                "source": "lhb_distribution",
+                "label": "龙虎榜·大资金在撤",
+                "n": 338,
+                "matured": 300,
+                "ret3": {"mean": -0.5},
+                "details": [{"code": "000001", "name": "平安银行"}],
+            },
+        ],
+    }
+    (ledger_dir / "review_ledger_20261218.json").write_text(
+        json.dumps(body, ensure_ascii=False), encoding="utf-8"
+    )
+    out = wb._review_ledger("2026-12-18")
+    assert [row["label"] for row in out["forward"]] == ["百日新高"]
+    assert out["replay"] == []

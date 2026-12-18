@@ -1112,6 +1112,100 @@ def _build_funnel(
     ]
 
 
+def _evaluate_ticker(
+    code: str,
+    meta: Dict[str, str],
+    series: Dict[str, Tuple[float, float, float, float]],
+    metric_dates: Sequence[str],
+    metric_bench: Sequence[float],
+    reports: Dict[str, ReportSnapshot],
+    dividends: Dict[str, DividendSnapshot],
+    params: DefensiveMoatParams,
+    fixed: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """对单只股票按统一口径计算业绩/防守指标与画像。"""
+    if not series or any(day not in series for day in metric_dates):
+        return None
+    closes = [series[day][0] for day in metric_dates]
+    amounts = [series[day][1] for day in metric_dates]
+    yang_flags = [series[day][3] > series[day][2] > 0 for day in metric_dates]
+    metrics = compute_price_metrics(metric_dates, closes, amounts, metric_bench, yang_flags)
+    if metrics is None:
+        return None
+    report = reports.get(code)
+    dividend_yields = _dividend_yields(dividends.get(code), metrics["close"])
+    business = evaluate_business(
+        report, dividend_yields.get("dividend_yield_pct"), metrics.get("amount20_yi"), params
+    )
+    defense = evaluate_defense(metrics, params)
+    labels = classify_labels(
+        business, defense, metrics, dividend_yields.get("dividend_yield_pct")
+    )
+    row = _row_from_evaluation(
+        code,
+        {code: meta},
+        metrics,
+        report,
+        dividend_yields,
+        business,
+        defense,
+        labels,
+        fixed,
+    )
+    row["name"] = (report.name if report else meta.get("name")) or row["name"]
+    row["industry"] = (report.industry if report else meta.get("industry")) or row["industry"]
+    return {
+        "row": row,
+        "metrics": metrics,
+        "business": business,
+        "defense": defense,
+        "labels": labels,
+    }
+
+
+def evaluate_codes(
+    as_of: str,
+    codes: Sequence[str],
+    *,
+    params: Optional[DefensiveMoatParams] = None,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """对指定代码复算业绩/防守指标，返回与主榜同口径的行（不写快照）。"""
+    params = params or DefensiveMoatParams()
+    as_of = str(as_of)[:10]
+    wanted = list(dict.fromkeys(str(code).strip().zfill(6) for code in codes if str(code).strip()))
+    if not wanted:
+        return {}
+    universe = load_universe()
+    benchmark = _load_benchmark(as_of, params.lookback_bars + 5, db_path)
+    if len(benchmark) < params.metric_bars:
+        return {}
+    benchmark = benchmark[-params.lookback_bars :]
+    metric_dates = [day for day, _ in benchmark][-params.metric_bars :]
+    metric_bench = [close for _, close in benchmark][-params.metric_bars :]
+    prices = load_prices(wanted, benchmark[0][0], as_of, db_path)
+    reports = load_reports(as_of, universe)
+    dividends = load_dividends(as_of)
+    out: Dict[str, Dict[str, Any]] = {}
+    for code in wanted:
+        meta = universe.get(code)
+        if meta is None:
+            continue
+        evaluated = _evaluate_ticker(
+            code,
+            meta,
+            prices.get(code) or {},
+            metric_dates,
+            metric_bench,
+            reports,
+            dividends,
+            params,
+        )
+        if evaluated:
+            out[code] = evaluated["row"]
+    return out
+
+
 def build_section(
     as_of: str,
     *,
@@ -1177,42 +1271,25 @@ def build_section(
     evaluations: Dict[str, Dict[str, Any]] = {}
     base_count = business_count = excess_count = risk_count = defense_count = trend_count = 0
     for code, meta in universe.items():
-        series = prices.get(code) or {}
-        if not series or any(day not in series for day in metric_dates):
-            continue
-        closes = [series[day][0] for day in metric_dates]
-        amounts = [series[day][1] for day in metric_dates]
-        yang_flags = [
-            series[day][3] > series[day][2] > 0 for day in metric_dates
-        ]
-        metrics = compute_price_metrics(
-            metric_dates, closes, amounts, metric_bench, yang_flags
-        )
-        if metrics is None:
-            continue
-        base_count += 1
-        report = reports.get(code)
-        dividend_yields = _dividend_yields(dividends.get(code), metrics["close"])
-        business = evaluate_business(
-            report, dividend_yields.get("dividend_yield_pct"), metrics.get("amount20_yi"), params
-        )
-        defense = evaluate_defense(metrics, params)
-        labels = classify_labels(
-            business, defense, metrics, dividend_yields.get("dividend_yield_pct")
-        )
-        row = _row_from_evaluation(
+        evaluated = _evaluate_ticker(
             code,
-            universe,
-            metrics,
-            report,
-            dividend_yields,
-            business,
-            defense,
-            labels,
+            meta,
+            prices.get(code) or {},
+            metric_dates,
+            metric_bench,
+            reports,
+            dividends,
+            params,
             fixed_watch.get(code),
         )
-        row["name"] = (report.name if report else meta.get("name")) or row["name"]
-        row["industry"] = (report.industry if report else meta.get("industry")) or row["industry"]
+        if evaluated is None:
+            continue
+        base_count += 1
+        metrics = evaluated["metrics"]
+        business = evaluated["business"]
+        defense = evaluated["defense"]
+        labels = evaluated["labels"]
+        row = evaluated["row"]
         evaluations[code] = row
         if business["qualified"]:
             business_count += 1

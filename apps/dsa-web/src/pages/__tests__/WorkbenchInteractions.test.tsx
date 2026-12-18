@@ -1,14 +1,53 @@
 import { useState } from 'react';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TrackReviewTarget, WorkbenchHome, WorkbenchMethodDetail, WorkbenchTriggerItem } from '../../api/workbench';
 
 const api = vi.hoisted(() => ({
-  getHome: vi.fn(), refreshHotBoard: vi.fn(), refreshStockNews: vi.fn(), reviewTrack: vi.fn(), undoTrackReview: vi.fn(),
+  getHome: vi.fn(), refreshHotBoard: vi.fn(), refreshStockNews: vi.fn(), stockNewsAi: vi.fn(), reviewTrack: vi.fn(), undoTrackReview: vi.fn(),
   getMethods: vi.fn(), getMethod: vi.fn(), getProfile: vi.fn(), getKline: vi.fn(), getLongtermHypotheses: vi.fn(),
 }));
+const historyApiMock = vi.hoisted(() => ({ getList: vi.fn(), getDetail: vi.fn(), getMarkdown: vi.fn() }));
+const analysisApiMock = vi.hoisted(() => ({ analyzeAsync: vi.fn(), getStatus: vi.fn() }));
+const chartMock = vi.hoisted(() => ({ createChart: vi.fn() }));
+
 vi.mock('../../api/workbench', () => ({ workbenchApi: api, REVIEW_DELAY_DAYS: 7 }));
+vi.mock('../../api/history', () => ({ historyApi: historyApiMock }));
+vi.mock('../../api/analysis', () => ({
+  analysisApi: analysisApiMock,
+  DuplicateTaskError: class DuplicateTaskError extends Error {
+    stockCode: string;
+    existingTaskId: string;
+    constructor(stockCode: string, existingTaskId: string, message?: string) {
+      super(message || '股票正在分析中');
+      this.name = 'DuplicateTaskError';
+      this.stockCode = stockCode;
+      this.existingTaskId = existingTaskId;
+    }
+  },
+}));
+vi.mock('lightweight-charts', () => ({
+  createChart: chartMock.createChart,
+  CandlestickSeries: 'CandlestickSeries',
+  HistogramSeries: 'HistogramSeries',
+  LineSeries: 'LineSeries',
+  ColorType: { Solid: 'solid' },
+  CrosshairMode: { Normal: 0 },
+  LineStyle: { Dashed: 2 },
+}));
+
+function mockChartApi() {
+  const series = () => ({ setData: vi.fn(), priceScale: () => ({ applyOptions: vi.fn() }) });
+  return {
+    addSeries: vi.fn(series),
+    panes: () => [{ setHeight: vi.fn() }],
+    timeScale: () => ({ setVisibleLogicalRange: vi.fn() }),
+    subscribeCrosshairMove: vi.fn(),
+    unsubscribeCrosshairMove: vi.fn(),
+    remove: vi.fn(),
+  };
+}
 
 import WorkbenchPage from '../WorkbenchPage';
 import WorkbenchResearchPage from '../WorkbenchResearchPage';
@@ -30,7 +69,7 @@ function home(): WorkbenchHome {
         industry_limit_up: [], industry_broken: [], sectors: [], limitations: [],
       },
       stock_news: { status: 'pending', reason: '还没有快讯快照', items: [] },
-      shortline: [], longterm_changes: { status: 'limited', rows: [] }, todos: [],
+      shortline: [], longterm_pool: { status: 'limited', rows: [] }, hundred_day_high: { status: 'limited', rows: [] }, todos: [],
     }, intersections: [], limitations: [],
   };
 }
@@ -56,6 +95,10 @@ beforeEach(() => {
   api.getLongtermHypotheses.mockResolvedValue({ hypotheses: [], default_review_days: 90 });
   api.reviewTrack.mockResolvedValue({ ok: true, track_id: track.track_id, action_id: 'action-1', revision: 4 });
   api.undoTrackReview.mockResolvedValue({ ok: true, revision: 5 });
+  historyApiMock.getList.mockResolvedValue({ total: 0, page: 1, limit: 1, items: [] });
+  historyApiMock.getDetail.mockResolvedValue(null);
+  analysisApiMock.analyzeAsync.mockResolvedValue({ taskId: 'task-1', status: 'pending' });
+  analysisApiMock.getStatus.mockResolvedValue({ taskId: 'task-1', status: 'completed' });
 });
 afterEach(cleanup);
 
@@ -71,10 +114,13 @@ describe('每日复盘优先核查', () => {
     rows: Array.from({ length: 4 }, (_, i) => ({ code: `60000${i}`, name: `聚焦样本${i}`, score: 50, reasons: ['涨停'] })),
   };
 
-  it('只显示 AI 选中的原始依据和风险，保留双日期；聚焦池和账本可按需打开', async () => {
+  it('只显示 AI 选中的原始依据和风险，保留双日期；聚焦池和百日新高可按需打开', async () => {
     const payload = home();
     payload.sections.focus_pool = focus;
-    payload.sections.review_ledger = { status: 'ok', as_of: focus.as_of, window: 30 };
+    payload.sections.hundred_day_high = {
+      status: 'ok', as_of: focus.as_of, window: 80,
+      rows: [{ code: '300787', name: '海能实业', close: 14.88, day_pct: 2.1 }],
+    };
     payload.sections.review_shortlist = {
       as_of: focus.as_of, mode: 'ai', candidate_count: 5,
       rows: [{ code: '000012', name: '策略样本', sources: ['strategy_picks'], evidence: ['新高'], risks: ['单策略孤证'] }],
@@ -86,12 +132,34 @@ describe('每日复盘优先核查', () => {
     expect(screen.getByText('新高')).toBeVisible();
     expect(screen.getByText('留意：单策略孤证')).toBeVisible();
     expect(screen.queryByText(/聚焦样本/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/实盘前向/)).not.toBeInTheDocument();
-    await openSection('复盘账本');
-    expect(screen.getByText(/实盘前向/)).toBeVisible();
+    expect(screen.queryByText('海能实业')).not.toBeInTheDocument();
+    await openSection('百日新高');
+    expect(screen.getByText('海能实业')).toBeInTheDocument();
+    expect(screen.getByText(/当日快照，不是历史验证样本/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('link', { name: /查看聚焦池/ }));
     expect(await screen.findByRole('link', { name: '聚焦样本3' })).toBeVisible();
     expect(api.getHome).toHaveBeenCalledTimes(1);
+  });
+
+  it('百日新高展示当日快照而不是历史验证样本', async () => {
+    const payload = home();
+    payload.sections.hundred_day_high = {
+      status: 'ok', as_of: '2026-11-30', window: 80,
+      rows: [{
+        code: '300787', name: '海能实业', industry: '消费电子', theme: '', close: 14.88, day_pct: 2.1,
+        window_high: 15.28, new_high_window: 80, market_cap_yi: 36.6, breakout_quality_score: 4,
+        chart_pattern_summary: '健康慢涨型', breakout_volume_ratio: 0.85, distance_to_new_high_pct: 2.6,
+        previous_hit_count: 8, latest_previous_hit_date: '2026-11-27', reason: '海能实业 创出 80 日新高',
+      }],
+    };
+    api.getHome.mockResolvedValue(payload);
+    renderPage(<WorkbenchPage />, '/workbench');
+    await openSection('百日新高');
+    expect(screen.getByText('海能实业')).toBeInTheDocument();
+    expect(screen.getByText('健康慢涨型')).toBeInTheDocument();
+    expect(screen.getByText(/当日快照，不是历史验证样本/)).toBeInTheDocument();
+    expect(screen.getByText(/此前 8 次/)).toBeInTheDocument();
+    expect(screen.queryByText(/补录回溯/)).not.toBeInTheDocument();
   });
 
   it('AI 明确弃选时不拿规则名单补位', async () => {
@@ -112,6 +180,56 @@ describe('每日复盘优先核查', () => {
     expect(await screen.findByText(/规则预览/)).toBeVisible();
     expect(screen.queryAllByRole('link', { name: /聚焦样本/ })).toHaveLength(stale ? 0 : 3);
   });
+
+  it('规则预览说明选择规则，并把结构缺口写具体', async () => {
+    const payload = home();
+    payload.sections.focus_pool = {
+      status: 'ok', as_of: '2026-11-30',
+      rows: [{
+        code: '600103', name: '青山纸业', score: 54.3, reasons: ['涨停'],
+        in_structure: false, structure_state: 'below_ma20', excess20_pp: 12.53, dist_ma20: -0.012,
+      }],
+    };
+    api.getHome.mockResolvedValue(payload);
+    renderPage(<WorkbenchPage />, '/workbench');
+    expect(await screen.findByText(/AI 初筛未生成时，按同日聚焦池原顺序取前 3 只/)).toBeVisible();
+    expect(screen.getByText(/结构未确认：低于 MA20 1.2%/)).toBeVisible();
+    await openSection('⑥ 聚焦池');
+    expect(screen.getAllByText(/低于MA20 1.2%/).length).toBeGreaterThan(0);
+  });
+});
+
+describe('③ 炸板', () => {
+  it('展示封板成交额、全天占比和封板大单买，不把炸板回落成交当主值', async () => {
+    const payload = home();
+    payload.sections.market_review = {
+      as_of: '2026-12-16', status: 'ok', summary: { limit_up: 32, broken: 1 },
+      ladder: [], limit_up: [], industry_limit_up: [], industry_broken: [], sectors: [], limitations: [],
+      broken: [{
+        code: '600280', name: '中央商场', change_pct: 6.62, price: 3.38, limit_price: 3.49,
+        amount: 757623072, turnover: 19.66, float_mv: 3.81e9, break_count: 2, first_seal: '09:31:35',
+        industry: '一般零售',
+        break_window: {
+          status: 'ok', method: 'tick_tx', break_time: '09:35:05',
+          moment_amount: 24019395, moment_ratio: 0.0317,
+          open_amount: 312826919, open_ratio: 0.4127,
+          seal_trade_amount: 295828626, seal_trade_ratio: 0.3902,
+          seal_buy_amount: 45340000, seal_sell_amount: 250488626,
+          seal_big_buy_amount: 45340000, seal_big_sell_amount: 243370000,
+        },
+      }],
+    };
+    api.getHome.mockResolvedValue(payload);
+    renderPage(<WorkbenchPage />, '/workbench');
+    expect(await screen.findByText('封板成交额')).toBeVisible();
+    expect(screen.getByText('封板大单买')).toBeVisible();
+    const row = screen.getByRole('link', { name: '600280' }).closest('tr')!;
+    expect(row).toHaveTextContent('2.96亿');
+    expect(row).toHaveTextContent('39.0%');
+    expect(row).toHaveTextContent('4534万');
+    expect(row).not.toHaveTextContent('3.13亿');
+    expect(row.querySelector('[title*="封板成交额 2.96亿"]')).toBeTruthy();
+  });
 });
 
 describe('⑩ 今日触发扫描', () => {
@@ -123,6 +241,9 @@ describe('⑩ 今日触发扫描', () => {
     }));
     rows[0] = {
       ...rows[0],
+      peak_date: '2026-11-23',
+      peak_age_days: 2,
+      today_pct: -3.5,
       why: '触发证据 1 · 反弹失败：12-09 低点 → 12-10 反弹 +10.01% 后，次一交易日 -7.67%',
       rebound_flags: ['failed_rebound', 'small_yang_repair'],
       rebound_note: '反弹失败：12-09 低点 → 12-10 反弹 +10.01% 后，次一交易日 -7.67%；小阳修复：连续 3 日收红',
@@ -132,26 +253,27 @@ describe('⑩ 今日触发扫描', () => {
     api.getHome.mockResolvedValue(payload);
     renderPage(<WorkbenchPage />, '/workbench');
     await openSection('⑩ 今日触发扫描');
-    expect(await screen.findByText(/短期急跌榜 · 未修复跌幅优先/)).toBeInTheDocument();
+    expect(await screen.findByText(/短期急跌榜 · 当前平均日跌幅多的靠前/)).toBeInTheDocument();
     const row = screen.getByRole('link', { name: '600106' }).closest('li')!;
     const summary = row.querySelector('summary')!;
     expect(row).toHaveTextContent('反弹失败');
     expect(row).toHaveTextContent('小阳修复');
     expect(screen.getByTestId('candle-spark')).toBeInTheDocument();
-    expect(summary).toHaveTextContent('-22.00% / 2 个交易日 · 跌速 11.00%/日');
-    expect(summary).toHaveTextContent('2026-11-23 至 2026-11-25；截至扫描日 -18.00%');
+    expect(summary).toHaveTextContent('-18.00% / 2 个交易日 · 平均日跌幅 9.00%/日');
+    expect(summary).toHaveTextContent('今日 -3.50%');
+    expect(summary).toHaveTextContent('局部高点 → 扫描日：2026-11-23 至 2026-11-27');
     expect(row.querySelector('details')).not.toHaveAttribute('open');
     fireEvent.click(summary);
     expect(row.querySelector('details')).toHaveAttribute('open');
     expect(screen.getByText(/触发证据 1/)).toBeVisible();
     expect(screen.getByText(/反弹失败：12-09/)).toBeVisible();
     expect(screen.queryByRole('link', { name: '600101' })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '显示全部 6 只' }));
+    fireEvent.click(screen.getByRole('button', { name: '下一页' }));
     expect(screen.getByRole('link', { name: '600101' })).toBeVisible();
-    expect(screen.getByText(/显示 6 只 · 扫描命中 12 只/)).toBeVisible();
+    expect(screen.getByText(/有效 6 只 · 扫描命中 12 只/)).toBeVisible();
   });
 
-  it('横盘区分净涨跌、振幅和命中总数；旧版慢涨保留证据但不虚构区间', async () => {
+  it('横盘区分净涨跌、振幅和命中总数；小涨连绵已移出触发扫描', async () => {
     const payload = home();
     payload.sections.trigger_scan = { status: 'ok', counts: { stall: 30, slow_climb: 1 }, items: {
       stall: [{ code: '600111', board: 'main', range_pct: 4, move: {
@@ -169,34 +291,239 @@ describe('⑩ 今日触发扫描', () => {
     fireEvent.click(link);
     expect(stall.closest('details')).toHaveAttribute('open');
     expect(screen.getByRole('link', { name: '600111' }).closest('li')).toHaveTextContent('+1.00% / 9 个交易日 · 振幅 4.00%');
-    expect(screen.getByText('小涨连绵 · 按历史快照原序')).toBeVisible();
-    const legacy = screen.getByRole('link', { name: '600112' }).closest('li')!;
-    expect(legacy).toHaveTextContent('旧版观察理由 · 中段 · B 档');
-    expect(legacy).not.toHaveTextContent('日期缺失');
+    expect(screen.queryByText('小涨连绵 · 按历史快照原序')).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: '600112' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /小涨连绵/ })).not.toBeInTheDocument();
   });
 });
 
-describe('策略矩阵观察', () => {
-  it('默认折叠，质检全部偏弱时展开只显示摘要，不铺明细表', async () => {
+describe('小涨连绵 · 逆势慢牛合并', () => {
+  function mergedPayload(): WorkbenchHome {
+    const payload = home();
+    payload.sections.slow_climb = {
+      status: 'ok',
+      as_of: '2026-11-30',
+      counts: {
+        total: 3, slow_climb: 3, moat: 1, both: 1, qualified: 2,
+        grade_a: 2, grade_b: 0, grade_c: 0, grade_d: 1,
+      },
+      market: { label: '偏弱', hs300_ret20_pct: -0.66 },
+      rows: [
+        {
+          code: '600201', name: '无业绩样本', industry: '专用设备',
+          sources: ['slow_climb'], is_slow_climb: true, is_moat: false,
+          grade: 'D', grade_label: '不进入主榜', grade_tone: 'muted',
+          business: { qualified: false, reasons: ['最新报告期净利润为负'] },
+          financial: { report_period: '2026Q3', revenue_yoy_pct: -5, net_profit_yoy_pct: -20, roe_pct: 3 },
+          price: { win_rate_pct: 55, down_days: 33, win_days: 18, max_dd60_pct: -20, vol60_pct: 40 },
+          slow: {
+            chg20_pct: 12, up_day_ratio: 0.6, max_pullback_pct: -5, recovery_days: 2,
+            stage: 'mid', slow_grade: 'A', nmc_yi: 80, why: '无业绩样本 20 日 12%',
+            move: { start_date: '2026-11-03', end_date: '2026-11-30', trading_days: 20, change_pct: 12, pct_per_day: 0.6 },
+          },
+        },
+        {
+          code: '600202', name: '有业绩样本', industry: '专用设备',
+          sources: ['slow_climb'], is_slow_climb: true, is_moat: false,
+          grade: 'A', grade_label: '业绩增长', grade_tone: 'success',
+          business: { qualified: true, reasons: [] },
+          financial: { report_period: '2026Q3', revenue_yoy_pct: 20, net_profit_yoy_pct: 50, roe_pct: 15 },
+          price: { win_rate_pct: 80, down_days: 33, win_days: 26, max_dd60_pct: -6, vol60_pct: 28 },
+          slow: {
+            chg20_pct: 10, up_day_ratio: 0.65, max_pullback_pct: -4, recovery_days: 1,
+            stage: 'early', slow_grade: 'A', nmc_yi: 90, why: '有业绩样本 20 日 10%',
+          },
+        },
+        {
+          code: '600203', name: '双重重合样本', industry: '医药商业',
+          sources: ['slow_climb', 'moat'], is_slow_climb: true, is_moat: true,
+          moat_main: true, moat_status: '持续入选', moat_streak: 5,
+          grade: 'A', grade_label: '业绩增长', grade_tone: 'success',
+          business: { qualified: true, reasons: [] },
+          financial: { report_period: '2026Q3', revenue_yoy_pct: 5, net_profit_yoy_pct: 15, roe_pct: 10 },
+          price: { win_rate_pct: 85, down_days: 33, win_days: 28, max_dd60_pct: -6, vol60_pct: 25 },
+          slow: { chg20_pct: 40, stage: 'extended', slow_grade: 'B', why: '双重重合样本 20 日 40%' },
+        },
+      ],
+      limitations: [],
+    };
+    return payload;
+  }
+
+  function rowCodes(): string[] {
+    return screen.getAllByRole('link', { name: /^60020[123]$/ }).map((item) => item.textContent || '');
+  }
+
+  it('合并两个来源、默认业绩合格在前，并展示业绩与防守指标', async () => {
+    api.getHome.mockResolvedValue(mergedPayload());
+    renderPage(<WorkbenchPage />, '/workbench');
+    await openSection('小涨连绵 · 逆势慢牛');
+    expect(screen.getByText(/合并 3 只/)).toBeVisible();
+    expect(screen.getByText(/双重重合 1/)).toBeVisible();
+    expect(screen.getByText(/有业绩 2/)).toBeVisible();
+    expect(rowCodes()).toEqual(['600202', '600203', '600201']);
+    const bothRow = screen.getByRole('link', { name: '600203' }).closest('li')!;
+    expect(within(bothRow).getByText('双重重合')).toBeInTheDocument();
+    expect(within(bothRow).getByText('持续入选')).toBeInTheDocument();
+    expect(within(bothRow).getAllByText('高位').length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/业绩 A · 业绩增长/).length).toBeGreaterThanOrEqual(2);
+    const growthRow = screen.getByRole('link', { name: '600202' }).closest('li')!;
+    expect(growthRow).toHaveTextContent('净利同比 +50.00%');
+    expect(growthRow).toHaveTextContent('ROE 15.00%');
+    expect(growthRow).toHaveTextContent('抗跌率');
+    expect(growthRow).toHaveTextContent('80.0%');
+    expect(within(growthRow).getByText('+50.00%')).not.toHaveClass('text-rose-600');
+    expect(screen.queryByText('详情与口径')).not.toBeInTheDocument();
+    expect(screen.queryByText(/财报公告日/)).not.toBeInTheDocument();
+    expect(screen.queryByText('弱市防守 · 逆势慢牛')).not.toBeInTheDocument();
+  });
+
+  it('支持按业绩指标、涨幅、回撤排序与只看有业绩/双重重合', async () => {
+    api.getHome.mockResolvedValue(mergedPayload());
+    renderPage(<WorkbenchPage />, '/workbench');
+    await openSection('小涨连绵 · 逆势慢牛');
+    fireEvent.change(screen.getByLabelText('排序方式'), { target: { value: 'chg20' } });
+    await waitFor(() => expect(rowCodes()).toEqual(['600203', '600201', '600202']));
+    fireEvent.change(screen.getByLabelText('排序方式'), { target: { value: 'profit_yoy' } });
+    await waitFor(() => expect(rowCodes()).toEqual(['600202', '600203', '600201']));
+    fireEvent.change(screen.getByLabelText('筛选范围'), { target: { value: 'qualified' } });
+    await waitFor(() => expect(rowCodes()).toEqual(['600202', '600203']));
+    expect(screen.queryByRole('link', { name: '600201' })).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('筛选范围'), { target: { value: 'both' } });
+    await waitFor(() => expect(rowCodes()).toEqual(['600203']));
+    fireEvent.change(screen.getByLabelText('筛选范围'), { target: { value: 'all' } });
+    const noEarningsRow = screen.getByRole('link', { name: '600201' }).closest('li')!;
+    expect(await within(noEarningsRow).findByText(/业绩未通过：最新报告期净利润为负/)).toBeVisible();
+  });
+
+  it('长名单用分页而不是展开整页', async () => {
+    const payload = mergedPayload();
+    const base = payload.sections.slow_climb!.rows[1];
+    payload.sections.slow_climb = {
+      ...payload.sections.slow_climb!,
+      counts: { ...payload.sections.slow_climb!.counts, total: 21, qualified: 21 },
+      rows: Array.from({ length: 21 }, (_, index) => ({
+        ...base,
+        code: `6003${String(index).padStart(2, '0')}`,
+        name: `分页样本${index + 1}`,
+      })),
+    };
+    api.getHome.mockResolvedValue(payload);
+    renderPage(<WorkbenchPage />, '/workbench');
+    await openSection('小涨连绵 · 逆势慢牛');
+    expect(screen.getByText('第 1 / 2 页 · 共 21 只')).toBeVisible();
+    expect(screen.getByRole('link', { name: '600300' })).toBeVisible();
+    expect(screen.queryByRole('link', { name: '600320' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '下一页' }));
+    expect(screen.getByText('第 2 / 2 页 · 共 21 只')).toBeVisible();
+    expect(screen.getByRole('link', { name: '600320' })).toBeVisible();
+  });
+});
+
+describe('个股快讯采集事件与风险传播', () => {
+  function eventPayload(): WorkbenchHome {
+    const payload = home();
+    payload.sections.stock_news = {
+      status: 'ok', items: [], market_total: 100, matched: 0,
+      collected_scanned: 808, collected_status: 'ok',
+      collected_counts: { risk_critical: 1, order_big: 1, catalyst: 1 },
+      risk_codes: {
+        '603578': { code: '603578', name: '三星新材', level: 'critical', label: '立案/被抓', title: '603578，被证监会立案调查！', date: '2026-11-03' },
+      },
+      collected_events: [
+        {
+          event_id: 'evt-risk', code: '603578', name: '三星新材', date: '2026-12-18',
+          title: '603578，被证监会立案调查！', source: '证券时报',
+          event_type: 'risk_critical', event_label: '立案/被抓', polarity: '超级利空',
+          risk_level: 'critical', confidence: 'high',
+          analysis: '超级利空（硬风险）：立案/被抓属于公司治理/合规重大风险，后续即使其它策略选到也要先按问题股处理、标红提示。',
+        },
+        {
+          event_id: 'evt-catalyst', code: '002364', name: '中恒电气', date: '2026-12-15',
+          title: '中恒电气：宁德时代拟增资控股股东，需完成反垄断审查，推进中尚存不确定性', source: '同花顺直播',
+          event_type: 'catalyst', event_label: '增资/战投', polarity: '待验证',
+          catalyst_stage: '推进中', confidence: 'low',
+          analysis: '利好催化（增资/战投，推进中）：增资对象是控股股东/股东层面，需核对资金或资产是否真正落到上市公司；同时看金额、交易对手、审批/反垄断审查和生效时间。',
+        },
+        {
+          event_id: 'evt-order', code: '000810', name: '创维数字', date: '2026-12-16',
+          title: '创维数字：子公司签订2.04亿元产业园代建合同', source: '财联社',
+          event_type: 'order_big', event_label: '重大订单', polarity: '利好',
+          order_amount_yi: 2.04, confidence: 'medium',
+          analysis: '重大订单：披露金额约 2.04 亿元。是否能提升业绩要看金额占最近一年营收比例、毛利率、是否关联交易/已生效、交付周期与回款。',
+        },
+      ],
+      event_ai: { status: 'idle', eligible: 3, covered: 0 },
+      collected_limitations: ['个股快讯事件来自本地采集的个股新闻快照'],
+    };
+    payload.sections.slow_climb = {
+      status: 'ok', as_of: '2026-11-30', counts: { total: 1, slow_climb: 1, moat: 0, both: 0, qualified: 1 },
+      rows: [{
+        code: '603578', name: '三星新材', grade: 'A', grade_label: '业绩增长',
+        business: { qualified: true, reasons: [] }, financial: { report_period: '2026Q3', net_profit_yoy_pct: 10, roe_pct: 12 },
+        is_slow_climb: true, is_moat: false, sources: ['slow_climb'],
+        slow: { chg20_pct: 8, stage: 'early', slow_grade: 'A', up_day_ratio: 0.6 },
+      }],
+    };
+    return payload;
+  }
+
+  it('展示采集到的立案/订单事件，并把 critical 风险传播到其它策略列表', async () => {
+    api.getHome.mockResolvedValue(eventPayload());
+    renderPage(<WorkbenchPage />, '/workbench');
+    await openSection('个股快讯');
+    expect(screen.getByText('采集股票事件')).toBeVisible();
+    expect(screen.getByText(/采集 808 只 · 事件 3 条/)).toBeVisible();
+    expect(screen.getAllByText('风险：立案/被抓').length).toBeGreaterThan(0);
+    expect(screen.getByText(/其它策略选到也会标红/)).toBeVisible();
+    expect(screen.getByText(/规则：超级利空（硬风险）/)).toBeVisible();
+    expect(screen.getByText(/规则：重大订单：披露金额约 2\.04 亿元/)).toBeVisible();
+    expect(screen.getByText('增资/战投')).toBeVisible();
+    expect(screen.getByText('推进中')).toBeVisible();
+    expect(screen.getByText(/增资对象是控股股东/)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: /订单\/利好 2/ }));
+    expect(screen.queryByText('603578，被证监会立案调查！')).not.toBeInTheDocument();
+    expect(screen.getByText('创维数字：子公司签订2.04亿元产业园代建合同')).toBeVisible();
+    expect(screen.getByText('中恒电气：宁德时代拟增资控股股东，需完成反垄断审查，推进中尚存不确定性')).toBeVisible();
+    await openSection('小涨连绵 · 逆势慢牛');
+    const riskyRow = screen.getByRole('link', { name: '603578' }).closest('li')!;
+    expect(within(riskyRow).getByText('风险：立案/被抓')).toBeVisible();
+  });
+
+  it('点击 AI 分析事件后展示补充结果', async () => {
+    const payload = eventPayload();
+    const updated = payload.sections.stock_news!;
+    updated.collected_events = updated.collected_events!.map((item) => (
+      item.event_id === 'evt-order'
+        ? { ...item, ai_analysis: 'AI：订单金额需结合营收占比和毛利率核验，暂不能确认业绩提升。' }
+        : item
+    ));
+    updated.event_ai = { status: 'ready', eligible: 2, covered: 2, model: 'fake-model', generated_at: '2026-11-30T20:00:00' };
+    api.stockNewsAi.mockResolvedValue({ ok: true, stock_news: updated });
+    api.getHome.mockResolvedValue(payload);
+    renderPage(<WorkbenchPage />, '/workbench');
+    await openSection('个股快讯');
+    fireEvent.click(screen.getByRole('button', { name: /AI 分析事件/ }));
+    await waitFor(() => expect(api.stockNewsAi).toHaveBeenCalledWith({ date: '2026-11-30' }));
+    expect(await screen.findByText(/AI：订单金额需结合营收占比/)).toBeVisible();
+    expect(screen.getByText(/AI 已分析 2\/2/)).toBeVisible();
+  });
+});
+
+describe('策略矩阵观察已从每日复盘隐藏', () => {
+  it('即使载荷仍带 strategy_picks，页面也不展示该区块', async () => {
     const payload = home();
     payload.sections.strategy_picks = {
       status: 'ok', as_of: '2026-11-30', stale: false, total: 2,
       by_strategy: [{ id: 'hundred_day_high', label: '新高', count: 2 }],
       quality_summary: { bands: { 偏弱: 2 }, top_flags: [{ flag: '图形质检未通过', count: 2 }] },
-      rows: [{
-        code: '600001', name: '矩阵样本', strategies: ['新高'], lane: '短线主升',
-        quality_label: '偏弱', priority_score: 80, risks: ['图形质检未通过', '单策略孤证'],
-      }],
-      note: '策略矩阵观察：全部偏弱时不展开明细。',
+      rows: [{ code: '600001', name: '矩阵样本', strategies: ['新高'], quality_label: '偏弱' }],
     };
     api.getHome.mockResolvedValue(payload);
     renderPage(<WorkbenchPage />, '/workbench');
-    const title = await screen.findByText('策略矩阵观察');
-    expect(title.closest('details')).not.toHaveAttribute('open');
-    expect(screen.getByText(/命中 2 只 · 质检偏弱/)).toBeInTheDocument();
-    await openSection('策略矩阵观察');
-    expect(await screen.findByText(/质检全部为「偏弱」/)).toBeVisible();
-    expect(screen.queryByRole('link', { name: '600001' })).not.toBeInTheDocument();
+    expect(await screen.findByText('⑩ 今日触发扫描')).toBeInTheDocument();
+    expect(screen.queryByText('策略矩阵观察')).not.toBeInTheDocument();
+    expect(screen.queryByText('矩阵样本')).not.toBeInTheDocument();
   });
 });
 
@@ -258,20 +585,55 @@ describe('每日复盘日期与快讯', () => {
     expect(screen.getByText(/当前没有关注对象/)).toBeInTheDocument();
   });
 
-  it('⑦显示无case的人工确认入口，个股链接保留横截面及复盘两个日期', async () => {
+  it('⑦ 长线观察展示月度池、入选理由和稳定状态', async () => {
     const payload = home();
-    payload.sections.longterm_changes = { status: 'ok', tracking_count: 1, rows: [{
-      code: '600519', hypothesis_key: 'earnings_improve', hypothesis: '净利润改善',
-      status: 'pending', tracked: true, review_tracks: [track],
-    }] };
+    payload.sections.longterm_pool = {
+      status: 'ok', as_of: '2026-11-30', snapshot_as_of: '2026-11-30', rule_version: 'longterm-pool-v1',
+      pool_size: 12, qualified_count: 28, next_review_month: '2026-12',
+      rule_texts: ['业绩：近3期净利同比连续为正', '筹码：股东户数下降'],
+      rows: [{
+        code: '002648', name: '卫星化学', industry: '化工原料', score: 75.6, rank: 1,
+        status: 'new', first_selected: '2026-11-30', last_selected: '2026-11-30',
+        months_in_pool: 1, days_in_pool: 1, tags: ['小涨连绵'],
+        thesis: '2026-09-30 净利 90.6 亿、同比 +141.2%',
+        metrics: {
+          net_profit_yoy: 141.2, revenue_yoy: 33.5, roe: 24.4, holder_change_pct: -44.8,
+          return_12m_pct: 50.7, max_drawdown_250d_pct: -27, institution_change_pct: 44.7,
+          institution_holder_count: 4,
+        },
+        live: { date: '2026-11-30', close: 18.6, day_pct: 1.23 },
+      }],
+      exits: [{ code: '600000', name: '旧样本', reason: '股东户数未下降' }],
+      alternatives: [{ code: '600001', name: '备选样本', industry: '电子', score: 60 }],
+      limitations: ['不构成买卖建议'],
+    };
     api.getHome.mockResolvedValue(payload);
     renderPage(<WorkbenchPage />, '/workbench');
-    await openSection('⑦ 长线变化');
-    fireEvent.click(await screen.findByRole('button', { name: '确认跟踪' }));
-    await waitFor(() => expect(api.reviewTrack).toHaveBeenCalledWith(track, 'continue', undefined, undefined));
-    expect(screen.getByRole('link', { name: '600519' })).toHaveAttribute(
-      'href', '/workbench/stock/600519?as_of=2026-11-27&date=2026-11-30',
+    await openSection('⑦ 长线观察');
+    expect(await screen.findByText('卫星化学')).toBeInTheDocument();
+    expect(screen.getByText('本次新入池')).toBeInTheDocument();
+    expect(screen.getByText('小涨连绵')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: '002648' })).toHaveAttribute(
+      'href', '/workbench/stock/002648?as_of=2026-11-27&date=2026-11-30',
     );
+    expect(screen.getByText(/合格候选 28 只/)).toBeInTheDocument();
+    expect(screen.getByText(/本次退出 1 只/)).toBeInTheDocument();
+    expect(screen.getByText(/备选 1 只/)).toBeInTheDocument();
+    expect(screen.getByText(/首次入选 2026-11-30/)).toBeInTheDocument();
+  });
+
+  it('⑦ 长线池没有快照时说明原因和生成脚本，不显示旧长线列表', async () => {
+    const payload = home();
+    payload.sections.longterm_pool = {
+      status: 'pending', rows: [],
+      reason: '还没有长线池快照：运行 scripts/build_longterm_pool.py',
+    };
+    api.getHome.mockResolvedValue(payload);
+    renderPage(<WorkbenchPage />, '/workbench');
+    await openSection('⑦ 长线观察');
+    expect(await screen.findByText(/还没有长线池快照/)).toBeInTheDocument();
+    expect(screen.getByText(/池子固定12只/)).toBeInTheDocument();
+    expect(screen.queryByText('⑦ 长线变化')).not.toBeInTheDocument();
   });
 });
 
@@ -335,35 +697,16 @@ describe('热榜刷新反馈', () => {
   });
 });
 
-describe('⑦披露状态不把缺数当没有公告', () => {
-  it.each(['limited', 'error'])('%s状态显示待更新和原因，而非无新披露', async (status) => {
+describe('⑦ 长线观察月度复核', () => {
+  it('到新月复核窗口时提示更新，不静默换股', async () => {
     const payload = home();
-    payload.sections.longterm_changes = { status: 'ok', rows: [{
-      code: '600519', hypothesis_key: 'earnings_improve', hypothesis: '净利润改善', disclosure: {
-        status, has_new_disclosure: false, fingerprint_at: '2026-11-29T18:00:00',
-        description: '业绩报告期 2026-09-30', reason: '机构报告期缺失，待更新',
-      },
-    }] };
+    payload.sections.longterm_pool = {
+      status: 'ok', as_of: '2026-11-30', needs_review: true, pool_size: 12, rows: [], rule_texts: [],
+    };
     api.getHome.mockResolvedValue(payload);
     renderPage(<WorkbenchPage />, '/workbench');
-    await openSection('⑦ 长线变化');
-    expect(await screen.findByText('数据待更新')).toBeInTheDocument();
-    expect(screen.getByText(/业绩报告期 2026-09-30；机构报告期缺失，待更新/)).toBeInTheDocument();
-    expect(screen.queryByText(/无新披露/)).not.toBeInTheDocument();
-  });
-
-  it('正常基线只说明本地记录未变化，不宣称核实没有公告', async () => {
-    const payload = home();
-    payload.sections.longterm_changes = { status: 'ok', rows: [{
-      code: '600519', hypothesis_key: 'earnings_improve', hypothesis: '净利润改善', disclosure: {
-        status: 'ok', has_new_disclosure: false, last_checked_at: '2026-11-29T18:00:00',
-      },
-    }] };
-    api.getHome.mockResolvedValue(payload);
-    renderPage(<WorkbenchPage />, '/workbench');
-    await openSection('⑦ 长线变化');
-    expect(await screen.findByText('最近核验 2026-11-29 · 本地披露记录未变化')).toBeInTheDocument();
-    expect(screen.queryByText(/无新披露/)).not.toBeInTheDocument();
+    await openSection('⑦ 长线观察');
+    expect(await screen.findByText(/已到新的月度复核窗口/)).toBeInTheDocument();
   });
 });
 
@@ -470,6 +813,124 @@ describe('子页面保留日期上下文', () => {
     renderPage(<StockProfilePage />, `/workbench/stock/600519${query}`, '/workbench/stock/:code');
     await screen.findByText('无行情测试');
     expect(screen.getByRole('link', { name: /返回工作台/ })).toHaveAttribute('href', `/workbench?date=${expected}`);
+  });
+});
+
+describe('个股页行情与 AI 分析', () => {
+  it('展示 K 线工具栏和最近 AI 报告，切换周期重新取 K 线', async () => {
+    chartMock.createChart.mockReturnValue(mockChartApi());
+    api.getProfile.mockResolvedValue({
+      code: '600519',
+      as_of: '2026-12-15',
+      sections: {
+        basic: { status: 'ok', data: { name: '贵州茅台', industry: '白酒' } },
+        valuation: { status: 'ok', data: { market_cap: 20000, pe_ttm: 25.5 } },
+      },
+      limitations: [],
+      tracks: [],
+    });
+    api.getKline.mockResolvedValue({
+      code: '600519',
+      period: 'daily',
+      as_of: '2026-12-15',
+      adjusted: 'qfq',
+      limitation: '前复权',
+      bars: [
+        { date: '2026-12-14', open: 1500, high: 1520, low: 1490, close: 1505, volume: 10000 },
+        { date: '2026-12-15', open: 1505, high: 1530, low: 1500, close: 1525, volume: 12000 },
+      ],
+    });
+    historyApiMock.getList.mockResolvedValue({
+      total: 1,
+      page: 1,
+      limit: 1,
+      items: [{ id: 88, stockCode: '600519', createdAt: '2026-12-15T10:00:00Z' }],
+    });
+    historyApiMock.getDetail.mockResolvedValue({
+      meta: {
+        id: 88,
+        queryId: 'q-88',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        reportType: 'detailed',
+        createdAt: '2026-12-15T10:00:00Z',
+        modelUsed: 'test-model',
+      },
+      summary: {
+        analysisSummary: '核心结论样本',
+        operationAdvice: '持有观察',
+        actionLabel: '持有',
+        trendPrediction: '震荡偏强',
+        sentimentScore: 68,
+        sentimentLabel: '乐观',
+      },
+      strategy: { idealBuy: '1480', stopLoss: '1420' },
+    });
+
+    renderPage(<StockProfilePage />, '/workbench/stock/600519?as_of=2026-12-15', '/workbench/stock/:code');
+
+    expect(await screen.findByRole('heading', { name: 'K 线走势' })).toBeInTheDocument();
+    expect(await screen.findByText('持有观察')).toBeInTheDocument();
+    expect(screen.getByText('乐观')).toBeInTheDocument();
+    expect(screen.getAllByText(/\+1\.33%/).length).toBeGreaterThan(0);
+    expect(api.getKline).toHaveBeenCalledWith('600519', 'daily', 250, '2026-12-15');
+
+    fireEvent.click(screen.getByRole('button', { name: '周线' }));
+    await waitFor(() => expect(api.getKline).toHaveBeenLastCalledWith('600519', 'weekly', 250, '2026-12-15'));
+  });
+
+  it('生成 AI 分析后轮询任务并展示报告摘要', async () => {
+    api.getProfile.mockResolvedValue({
+      code: '600519',
+      as_of: '2026-12-15',
+      sections: { basic: { status: 'ok', data: { name: '贵州茅台' } } },
+      limitations: [],
+      tracks: [],
+    });
+    api.getKline.mockResolvedValue({
+      code: '600519',
+      period: 'daily',
+      as_of: '2026-12-15',
+      adjusted: 'qfq',
+      limitation: '',
+      bars: [],
+    });
+    analysisApiMock.analyzeAsync.mockResolvedValue({ taskId: 'task-9', status: 'pending' });
+    analysisApiMock.getStatus.mockResolvedValue({
+      taskId: 'task-9',
+      status: 'completed',
+      result: {
+        report: {
+          meta: {
+            id: 99,
+            queryId: 'q-99',
+            stockCode: '600519',
+            stockName: '贵州茅台',
+            reportType: 'detailed',
+            createdAt: '2026-12-15T11:00:00Z',
+          },
+          summary: {
+            analysisSummary: '新结论',
+            operationAdvice: 'AI 新建议',
+            trendPrediction: '偏强',
+            sentimentScore: 55,
+            sentimentLabel: '中性',
+          },
+        },
+      },
+    });
+
+    renderPage(<StockProfilePage />, '/workbench/stock/600519?as_of=2026-12-15', '/workbench/stock/:code');
+    expect(await screen.findByText('还没有 AI 分析报告')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '生成分析' }));
+    await waitFor(() => expect(analysisApiMock.analyzeAsync).toHaveBeenCalledWith(expect.objectContaining({
+      stockCode: '600519',
+      reportType: 'detailed',
+      forceRefresh: true,
+    })));
+    expect(await screen.findByText('AI 新建议', {}, { timeout: 4000 })).toBeInTheDocument();
+    expect(screen.getByText('中性')).toBeInTheDocument();
   });
 });
 

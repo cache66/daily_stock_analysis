@@ -83,6 +83,28 @@ def test_invalid_results_fall_back_to_rules_without_writing(tmp_path, sections, 
     assert not list(tmp_path.iterdir())
 
 
+def test_focus_structure_risks_describe_the_actual_gap(tmp_path):
+    day = '2026-12-11'
+    sections = {
+        'focus_pool': {
+            'status': 'ok', 'as_of': day,
+            'rows': [
+                {'code': '000001', 'name': '样本甲', 'reasons': ['涨停'], 'in_structure': False,
+                 'structure_state': 'below_ma20', 'excess20_pp': 12.53, 'dist_ma20': -0.012},
+                {'code': '000002', 'name': '样本乙', 'reasons': ['涨停'], 'in_structure': False,
+                 'structure_state': 'underperform', 'excess20_pp': -3.2, 'dist_ma20': 0.01},
+                {'code': '000003', 'name': '样本丙', 'reasons': ['涨停'], 'in_structure': False,
+                 'structure_state': 'missing'},
+            ],
+        },
+    }
+    result = shortlist.build_review_shortlist(day, sections, tmp_path)
+    risks = {row['code']: row['risks'] for row in result['rows']}
+    assert risks['000001'] == ['结构未确认：低于 MA20 1.2%']
+    assert risks['000002'] == ['结构未确认：20 日超额 -3.2pp']
+    assert risks['000003'] == ['结构数据缺失']
+
+
 def test_abstention_is_not_a_failure_and_corrupt_cache_cannot_supply_ids(tmp_path, sections, monkeypatch):
     generate = Mock(return_value='[]')
     monkeypatch.setattr(shortlist, '_generate', generate)

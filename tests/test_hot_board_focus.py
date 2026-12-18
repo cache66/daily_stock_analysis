@@ -117,6 +117,45 @@ def test_focus_pool_structure_confirmed_requires_ma20_above() -> None:
     assert payload["rows"] == []
 
 
+def test_focus_pool_uses_structure_metrics_for_all_hot_candidates() -> None:
+    """热榜/资金候选也要用本地结构指标确认，不能因为不在 hotspot 候选里就误标未确认。"""
+    payload = fp.build_focus_pool(
+        "2026-12-16",
+        hot_board=_hot_board(
+            [
+                {"code": "002472", "name": "双环传动", "rank": 14,
+                 "keywords": [{"concept": "减速器", "heat": 900}]},
+                {"code": "600103", "name": "青山纸业", "rank": 12,
+                 "keywords": [{"concept": "减速器", "heat": 800}]},
+            ],
+            [],
+            [("减速器", 2)],
+        ),
+        lhb=None,
+        review=None,
+        structure=None,
+        metrics={
+            "002472": {"excess20_pp": 34.64, "dist_ma20": 0.2284},
+            "600103": {"excess20_pp": 12.53, "dist_ma20": -0.012},
+        },
+        size=5,
+    )
+    rows = {row["code"]: row for row in payload["rows"]}
+    confirmed = rows["002472"]
+    assert confirmed["in_structure"] is True
+    assert confirmed["structure_state"] == "confirmed"
+    assert confirmed["excess20_pp"] == 34.64
+    assert confirmed["dist_ma20"] == 0.2284
+    assert "站稳 MA20" in " ".join(confirmed["reasons"])
+
+    below = rows["600103"]
+    assert below["in_structure"] is False
+    assert below["structure_state"] == "below_ma20"
+    assert below["dist_ma20"] == -0.012
+    assert confirmed["score"] > below["score"]
+    assert payload["coverage"]["structure_metrics"] == 2
+
+
 def test_focus_pool_scores_limit_up_and_lhb() -> None:
     payload = fp.build_focus_pool(
         "2026-11-27",

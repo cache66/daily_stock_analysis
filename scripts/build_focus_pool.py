@@ -19,8 +19,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import statistics
 import sys
-from datetime import date
+from collections import defaultdict, deque
+from datetime import date, timedelta
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -67,6 +70,72 @@ def _structure(as_of: str):
     return (payload or {}).get("candidates") or []
 
 
+def _finite(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _structure_metrics(as_of: str):
+    """本地复权日线的 20 日超额与 MA20 偏离，覆盖所有候选，不只 hotspot 候选。"""
+    from sqlalchemy import text
+
+    from src.storage import DatabaseManager
+
+    try:
+        since = (date.fromisoformat(as_of) - timedelta(days=80)).isoformat()
+        with DatabaseManager.get_instance().session_scope() as session:
+            columns = {str(row[1]) for row in session.execute(text("PRAGMA table_info(stock_daily)"))}
+            if "close_adj" in columns:
+                close_expr = "coalesce(close_adj, close)"
+                positive_expr = "coalesce(close_adj, close) > 0"
+            else:
+                close_expr = "close"
+                positive_expr = "close > 0"
+            rows = session.execute(
+                text(
+                    f"SELECT code, date, {close_expr} AS close FROM stock_daily "
+                    f"WHERE date <= :as_of AND date >= :since AND {positive_expr} "
+                    "ORDER BY code, date"
+                ),
+                {"as_of": as_of, "since": since},
+            ).fetchall()
+    except Exception as exc:  # noqa: BLE001 - 结构增强失败时退回 hotspot 结构候选
+        print(f"[focus-pool] 读取结构行情失败，仅用热点结构候选：{type(exc).__name__}", file=sys.stderr)
+        return {}
+
+    history = defaultdict(lambda: deque(maxlen=21))
+    for code, _day, close in rows:
+        value = _finite(close)
+        if value is not None and value > 0:
+            history[str(code)].append(value)
+    returns = {}
+    for code, closes in history.items():
+        if len(closes) < 21:
+            continue
+        values = list(closes)
+        if values[0] <= 0:
+            continue
+        returns[code] = values[-1] / values[0] - 1.0
+    if not returns:
+        return {}
+    market_median = float(statistics.median(returns.values()))
+    metrics = {}
+    for code, ret20 in returns.items():
+        values = list(history[code])
+        ma20 = sum(values[-20:]) / 20.0
+        if ma20 <= 0:
+            continue
+        metrics[code] = {
+            "ret20": round(ret20, 4),
+            "excess20_pp": round((ret20 - market_median) * 100.0, 2),
+            "dist_ma20": round(values[-1] / ma20 - 1.0, 4),
+        }
+    return metrics
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="生成今日聚焦池")
     parser.add_argument("--as-of", default=date.today().isoformat(), help="交易日 YYYY-MM-DD")
@@ -79,6 +148,7 @@ def main(argv=None) -> int:
         lhb=_lhb(args.as_of),
         review=_review(args.as_of),
         structure=_structure(args.as_of),
+        metrics=_structure_metrics(args.as_of),
         size=max(1, args.size),
     )
     path = save_focus_pool(args.as_of, payload)

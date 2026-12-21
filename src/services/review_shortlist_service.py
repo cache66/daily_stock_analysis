@@ -52,7 +52,9 @@ def _candidates(day: str, sections: dict[str, Any]) -> list[dict[str, Any]]:
     by_code = {}
     for source in SOURCES:
         section = sections.get(source) or {}
-        if section.get('status') != 'ok' or section.get('stale') or section.get('as_of') != day:
+        if section.get('status') not in ('ok', 'degraded'):
+            continue
+        if section.get('stale') or section.get('as_of') != day:
             continue
         for row in section.get('rows') or []:
             if not isinstance(row, dict):

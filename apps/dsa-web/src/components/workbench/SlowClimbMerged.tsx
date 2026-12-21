@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { Badge } from '../common';
 import type { WorkbenchSlowClimb, WorkbenchSlowClimbRow, WorkbenchStockRisk } from '../../api/workbench';
@@ -203,11 +203,13 @@ export function SlowClimbMerged({
   asOf,
   day,
   risks,
+  peerBadges,
 }: {
   section?: WorkbenchSlowClimb;
   asOf: string;
   day: string;
   risks?: Record<string, WorkbenchStockRisk>;
+  peerBadges?: (code: string) => ReactNode;
 }) {
   const [sortKey, setSortKey] = useState<SortKey>('performance');
   const [scope, setScope] = useState<ScopeKey>('all');
@@ -332,6 +334,7 @@ export function SlowClimbMerged({
                       {row.slow?.slow_grade ? <Badge>小涨 {row.slow.slow_grade} 档</Badge> : null}
                       {row.slow?.stage === 'extended' ? <Badge variant="warning">高位</Badge> : null}
                       {row.fixed_watch ? <Badge>固定观察</Badge> : null}
+                      {peerBadges?.(row.code)}
                     </div>
                     <RowMetrics row={row} />
                     {row.ai_text ? (

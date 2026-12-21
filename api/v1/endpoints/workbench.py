@@ -176,6 +176,47 @@ def _home_cache_put(key: str, review_date: str, payload: Dict[str, Any]) -> None
         logger.warning("工作台首页缓存写入失败: %s", exc)
 
 
+CLIENT_HIDDEN_SECTIONS = frozenset({
+    "defensive_moat",  # 2026-12-18 已并入 slow_climb；导出脚本直接读磁盘缓存
+    "strategy_picks",  # 每日复盘隐藏；优先核查生成端仍使用
+    "lhb",  # 龙虎榜只作证据，不单独出卡片
+    "news",  # 首页改用 stock_news；市场快讯缓存仍保留在磁盘
+})
+CLIENT_TRIGGER_GROUPS = frozenset({
+    "sharp_drop", "quick_pullback", "crash_stall", "flow_dip",
+    "slide_stall", "stall", "breakout", "breakout_pending",
+})
+
+
+def _client_home_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """裁剪浏览器首页载荷：去掉前端不展示的整块，保留磁盘缓存/导出所需完整数据。"""
+    sections = payload.get("sections")
+    if not isinstance(sections, dict):
+        return payload
+    slim = {key: value for key, value in sections.items() if key not in CLIENT_HIDDEN_SECTIONS}
+    trigger = sections.get("trigger_scan")
+    if isinstance(trigger, dict) and isinstance(trigger.get("items"), dict):
+        slim_trigger = dict(trigger)
+        slim_trigger["items"] = {
+            key: value for key, value in trigger["items"].items() if key in CLIENT_TRIGGER_GROUPS
+        }
+        slim["trigger_scan"] = slim_trigger
+    return {**payload, "sections": slim}
+
+
+def _home_disk_fallback(review_date: str) -> Optional[Dict[str, Any]]:
+    """自然日/热榜锚点变化导致缓存 key 不匹配时，先用同日旧载荷顶住首屏。"""
+    path = _home_disk_path(review_date)
+    if not path.is_file() or time.time() - path.stat().st_mtime > HOME_DISK_STALE_TTL:
+        return None
+    payload = _load_json(path)
+    if not payload or payload.get("schema") != HOME_CACHE_SCHEMA:
+        return None
+    if payload.get("review_as_of") != review_date and payload.get("as_of") != review_date:
+        return None
+    return payload
+
+
 def _latest_trade_date(as_of: Optional[str] = None) -> str:
     from src.storage import DatabaseManager
 
@@ -1011,10 +1052,12 @@ def _home_review_date(date_str: Optional[str]) -> tuple[str, Optional[str]]:
 def _build_home(date_str: Optional[str] = None, *, refresh: bool = False) -> Dict[str, Any]:
     """首页入口：**只读缓存，永不在请求里冷算**。
 
-    三种情况：
+    四种情况：
     1. 缓存新鲜 → 直接返回（实测 0.02s）；
     2. 缓存过期但存在 → 先返回上一轮，后台重算；
-    3. 压根没有缓存（新日期第一次打开）→ 排一个后台重算，立刻返回 ``pending``，
+    3. 缓存 key 因自然日/热榜锚点变化不匹配但同日磁盘缓存还在 → 先返回旧载荷
+       （stale + rebuilding），后台重算，前端继续轮询；
+    4. 压根没有缓存（新日期第一次打开）→ 排一个后台重算，立刻返回 ``pending``，
        前端每 3 秒自动重试一次。
 
     为什么不自算：冷算实测 15s（全市场日线 + 横截面），夜间链路又在抢 CPU，
@@ -1026,17 +1069,27 @@ def _build_home(date_str: Optional[str] = None, *, refresh: bool = False) -> Dic
     if not refresh:
         cached = _home_cache_get(key, review_date, HOME_DISK_TTL)
         if cached:
-            return cached
+            return _client_home_payload(cached)
         stale = _home_cache_get(key, review_date, HOME_DISK_STALE_TTL)
         if stale:
             scheduled = _schedule_home_rebuild(date_str)
-            return {
+            return _client_home_payload({
                 **stale,
                 "cached": True,
                 "stale": True,
                 "rebuilding": scheduled,
                 "stale_reason": "首页缓存已过期，正在后台重算；下面先显示上一轮结果，几秒后刷新即为最新",
-            }
+            })
+        fallback = _home_disk_fallback(review_date)
+        if fallback:
+            _schedule_home_rebuild(date_str)
+            return _client_home_payload({
+                **fallback,
+                "cached": True,
+                "stale": True,
+                "rebuilding": True,
+                "stale_reason": "已先显示上一份首页缓存（自然日或热榜口径可能不是今天），后台正在重算，完成后会自动刷新",
+            })
 
     scheduled = _schedule_home_rebuild(date_str)
     return {
@@ -1150,6 +1203,8 @@ def _build_home_payload(
         hot_codes=hot_codes,
     )
     _attach_stock_events(stock_news_section, review_date)
+    if ai_shortlist:
+        _preheat_stock_event_ai(stock_news_section, review_date)
     defensive_moat_section = _defensive_moat(as_of, persist=_is_latest_view(date_str))
     payload = {
         "schema": HOME_CACHE_SCHEMA,
@@ -1761,6 +1816,19 @@ def _stock_news_section(review_date: str, sections: Dict[str, Any]) -> Dict[str,
     return _attach_stock_events(section, review_date)
 
 
+def _apply_stock_event_feed(section: Dict[str, Any], feed: Dict[str, Any], review_date: str) -> Dict[str, Any]:
+    section["collected_events"] = feed.get("items") or []
+    section["collected_as_of"] = feed.get("as_of") or review_date
+    section["collected_counts"] = feed.get("counts") or {}
+    section["collected_scanned"] = feed.get("scanned_stocks") or 0
+    section["collected_status"] = feed.get("status") or "empty"
+    section["collected_reason"] = feed.get("reason") or ""
+    section["collected_limitations"] = feed.get("limitations") or []
+    section["risk_codes"] = feed.get("risk_codes") or {}
+    section["event_ai"] = feed.get("ai") or {"status": "idle", "eligible": 0, "covered": 0}
+    return section
+
+
 def _attach_stock_events(section: Dict[str, Any], review_date: str) -> Dict[str, Any]:
     """把采集股票快讯事件（立案/被抓/订单/大单）挂到个股快讯分区；不改原有市场快讯 items。"""
     try:
@@ -1774,17 +1842,20 @@ def _attach_stock_events(section: Dict[str, Any], review_date: str) -> Dict[str,
             "items": [], "risk_codes": {}, "counts": {}, "scanned_stocks": 0,
             "limitations": [], "ai": {"status": "idle", "eligible": 0, "covered": 0},
         }
-    section["collected_events"] = feed.get("items") or []
-    section["collected_as_of"] = feed.get("as_of") or review_date
-    section["collected_counts"] = feed.get("counts") or {}
-    section["collected_scanned"] = feed.get("scanned_stocks") or 0
-    section["collected_status"] = feed.get("status") or "empty"
-    section["collected_reason"] = feed.get("reason") or ""
-    section["collected_limitations"] = feed.get("limitations") or []
-    section["risk_codes"] = feed.get("risk_codes") or {}
-    section["event_ai"] = feed.get("ai") or {"status": "idle", "eligible": 0, "covered": 0}
-    return section
+    return _apply_stock_event_feed(section, feed, review_date)
 
+
+def _preheat_stock_event_ai(section: Dict[str, Any], review_date: str) -> None:
+    """夜间最终首页预热 critical + 近期利好催化的 AI 解释；失败保留规则分析。"""
+    if not section.get("collected_events"):
+        return
+    try:
+        feed = _stock_event_ai(review_date)
+    except Exception as exc:  # noqa: BLE001 - 预热失败不阻断首页
+        logger.warning("个股事件 AI 预热失败 date=%s: %s", review_date, exc, exc_info=True)
+        return
+    if isinstance(feed, dict) and feed.get("items") is not None:
+        _apply_stock_event_feed(section, feed, review_date)
 
 def _stock_event_ai(review_date: str, *, force: bool = False) -> Dict[str, Any]:
     from src.services.stock_event_service import generate_ai_analyses
@@ -1834,15 +1905,7 @@ def _patch_cached_stock_events(review_date: str, feed: Dict[str, Any]) -> Option
     if not isinstance(news, dict):
         news = {}
         sections["stock_news"] = news
-    news["collected_events"] = feed.get("items") or []
-    news["collected_as_of"] = feed.get("as_of") or review_date
-    news["collected_counts"] = feed.get("counts") or {}
-    news["collected_scanned"] = feed.get("scanned_stocks") or 0
-    news["collected_status"] = feed.get("status") or "empty"
-    news["collected_reason"] = feed.get("reason") or ""
-    news["collected_limitations"] = feed.get("limitations") or []
-    news["risk_codes"] = feed.get("risk_codes") or {}
-    news["event_ai"] = feed.get("ai") or {"status": "idle", "eligible": 0, "covered": 0}
+    _apply_stock_event_feed(news, feed, review_date)
     from src.services.stock_event_service import annotate_risk_flags
 
     annotate_risk_flags(sections, news["risk_codes"])
@@ -3254,6 +3317,7 @@ def _focus_pool(review_date: str) -> Dict[str, Any]:
         "rows": payload.get("rows") or [],
         "truncated": payload.get("truncated") or 0,
         "coverage": payload.get("coverage") or {},
+        "degraded": payload.get("degraded") or [],
         "main_concepts": payload.get("main_concepts") or [],
         "limitations": payload.get("limitations") or [],
     }

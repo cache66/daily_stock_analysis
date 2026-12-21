@@ -261,6 +261,8 @@ export type WorkbenchFocusPool = {
   rows?: WorkbenchFocusRow[];
   truncated?: number;
   coverage?: { hot?: number; lhb?: number; limit_up?: number; structure?: number; scored?: number };
+  /** 缺失的数据维度（lhb / limit_up / structure）：非空时 status=degraded */
+  degraded?: string[];
   main_concepts?: string[];
   limitations?: string[];
 };
@@ -823,6 +825,8 @@ export type WorkbenchStockEvent = {
   analysis?: string;
   ai_analysis?: string | null;
   ai_generated_at?: string | null;
+  /** 同一股票同类型重复报道合并后的条数（保留最新一条） */
+  merged_count?: number;
 };
 
 export type WorkbenchStockNews = {

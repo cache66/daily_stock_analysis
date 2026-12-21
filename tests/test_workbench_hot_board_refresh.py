@@ -145,10 +145,14 @@ def test_latest_fallback_and_selected_history_do_not_share_wrong_disk_cache(cont
     wb._build_home_payload(first)
     wb._HOME_MEMO.clear()
     query = f"?date={second}" if second else ""
-    assert _home(context, query)["pending"] is True  # 不把另一视图的同日磁盘缓存当作本视图
+    first_page = _home(context, query)
+    # 另一视图的同日磁盘缓存只作 stale 顶住首屏，不当作新鲜结果；后台会按当前视图重算
+    assert first_page.get("stale") is True
+    assert first_page.get("rebuilding") is True
     wb._HOME_MEMO.clear()
     page = _home(context, query)
     assert not page.get("pending")
+    assert not page.get("stale")
     assert page["sections"]["hot_board"]["as_of"] == (second or TODAY)
     assert any("默认按最近一个有产物" in note for note in page["limitations"]) is (second is None)
 
@@ -163,10 +167,13 @@ def test_cache_does_not_keep_yesterdays_hot_anchor_after_midnight(context, monke
             return cls(2026, 12, 3)
 
     monkeypatch.setattr(wb, "date", NextDate)
-    # 行情日期不变，热榜的自然日锚点已变，不能直接命中昨天的内存或磁盘缓存。
-    assert _home(context)["pending"] is True
+    # 行情日期不变，热榜的自然日锚点已变：不能把昨天的缓存当新鲜结果，但可以先 stale 展示
+    page = _home(context)
+    assert page.get("stale") is True
+    assert page.get("rebuilding") is True
     page = _home(context)
     assert not page.get("pending")
+    assert not page.get("stale")
     assert page["sections"]["hot_board"]["stale"] is True
 
 
@@ -224,10 +231,50 @@ def test_home_reads_shortlist_without_generating_and_reuses_after_hot_refresh(co
     assert _home(context, f'?date={PREVIOUS}')['pending']
     assert _home(context, f'?date={PREVIOUS}')['sections']['review_shortlist']['mode'] == 'rules'
     generate.assert_not_called()
+    preheat = Mock()
+    monkeypatch.setattr(wb, '_preheat_stock_event_ai', preheat)
     selected = wb._build_home_payload(PREVIOUS, ai_shortlist=True)['sections']['review_shortlist']
     assert selected['mode'] == 'ai' and selected['candidate_count'] == 2
+    preheat.assert_called_once()
     assert selected['rows'][0]['code'] == '000002'
     assert _refresh(context)['ok']
     assert _home(context)['pending']
     assert _home(context)['sections']['review_shortlist'] == selected
     generate.assert_called_once()
+
+def test_client_home_payload_drops_hidden_sections_and_unused_trigger_groups():
+    payload = {
+        "schema": wb.HOME_CACHE_SCHEMA,
+        "as_of": PREVIOUS,
+        "sections": {
+            "defensive_moat": {"rows": [{"code": "600001"}]},
+            "strategy_picks": {"rows": [{"code": "600002"}]},
+            "lhb": {"today": [{"code": "600003"}]},
+            "news": {"items": [{"title": "旧快讯"}]},
+            "research_observe": {"status": "ok"},
+            "todos": [{"code": "600004"}],
+            "focus_pool": {"rows": [{"code": "600005"}]},
+            "trigger_scan": {
+                "counts": {"sharp_drop": 1, "slow_climb": 2, "wave_up": 3},
+                "items": {
+                    "sharp_drop": [{"code": "600006"}],
+                    "slow_climb": [{"code": "600007"}],
+                    "wave_up": [{"code": "600008"}],
+                    "wave_pullback": [{"code": "600009"}],
+                },
+            },
+        },
+        "limitations": [],
+    }
+    slim = wb._client_home_payload(payload)
+    for key in ("defensive_moat", "strategy_picks", "lhb", "news"):
+        assert key not in slim["sections"]
+    assert slim["sections"]["research_observe"] == {"status": "ok"}
+    assert slim["sections"]["todos"] == [{"code": "600004"}]
+    assert slim["sections"]["focus_pool"] == {"rows": [{"code": "600005"}]}
+    trigger = slim["sections"]["trigger_scan"]
+    assert trigger["counts"] == payload["sections"]["trigger_scan"]["counts"]
+    assert set(trigger["items"]) == {"sharp_drop"}
+    # 原载荷不被修改：磁盘缓存和导出脚本仍可读完整数据
+    assert "defensive_moat" in payload["sections"]
+    assert "slow_climb" in payload["sections"]["trigger_scan"]["items"]

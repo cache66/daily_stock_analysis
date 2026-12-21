@@ -2,6 +2,52 @@
 
 本文件保留已有工作台变更记录；个人策略的详细变更记在 `个人策略文档/个人策略修改记录.md`，不再复述旧规划的阅读顺序与施工状态。
 
+## 2026-12-21 聚焦池飙升榜识别修复、权重调整与降级标注
+
+- 背景：用户反馈每日复盘 ⑥ 聚焦池「感觉没有什么用」。回测 11-27~12-17（15 个交易日）聚焦池 12 只 T+1/T+3/T+5 相对全市场中位超额 `+1.14 / -0.21 / -2.34pp`，与热榜前 20 的 `+1.01 / -0.17 / -2.78pp` 几乎一致；根因：① `WEIGHTS` 注意力合计 68 分（结构仅 12），排序等于热榜复制；② `_index_hot` 读 `up_rows` 里不存在的 `up_rank`，24 分有效权重从未触发（24 个快照两榜交集恒 0）；③ 聚焦池自身未剔除北交所/科创板，6/300 行被 API 事后丢弃（今日第 12 名 688058 宝兰德）。另 `lhb/limit_up/structure` 为 0 的周末快照仍输出 `status=ok`。
+- 后端 `src/services/focus_pool_service.py`：`WEIGHTS` 改为 `structure 30 / lhb 20 / hot_rank 14 / hot_up 14 / limit_up 14 / concept 8`；`_index_hot` 对 `up_rows` 按 `board=="up"` 或 `rank_jump` 识别飙升榜并写 `up_rank=1` 哨兵；新增 `_is_hidden_board` 在入池前剔除 `4/8/920/688/689`；新增 `_degraded_dimensions/_status_for`，缺失龙虎榜/涨停池/结构指标时标 `degraded` 维度并将 `status` 置为 `degraded`。未采用金额/主动性/超额连续缩放（回测显示连续缩放会稀释结构权重，3 日超额从 +1.45 降到 +1.02pp）。
+- 联动：`api/v1/endpoints/workbench.py::_focus_pool` 透出 `degraded`；`scripts/build_focus_pool.py` 打印 `degraded`；`src/services/review_shortlist_service.py` 与 `apps/dsa-web/src/components/workbench/ReviewShortlist.tsx` 接受 `degraded` 状态的聚焦池作为优先核查候选；`apps/dsa-web/src/api/workbench.ts` 类型补 `degraded`；`WorkbenchPage.tsx` `listSummary`、首屏模块检查、⑥ 分区支持 `degraded` 并展示缺失维度提示与「降级」，权重悬停与短板说明更新为 30/20/14/14/14/8 与结构 30 分。
+- 验证：`tests/test_hot_board_focus.py` 19 项 + `tests/test_review_shortlist.py` 17 项通过（新增飙升榜无 `up_rank` 识别、隐藏板块过滤与降级、权重顺序、degraded 优先核查预览 4 个用例）；前端 `WorkbenchInteractions.test.tsx` 48 项通过（新增 degraded 提示用例）、`npm run lint` 0 error（2 个既有 warning）、`npm run build` 通过；用新逻辑重建 12-18 与 12-21 聚焦池（12-18 `status=ok` 12 只，前 3 变为思创智联、中创环保、西安饮食）、`scripts/build_workbench_home.py --date 2026-12-18` 重建首页缓存（shortlist=rules 复用 3 只）。
+- 限制 / 回滚：回测仅 15 个交易日（T+3/T+5 样本 11~13 天），只能说明方向一致；资金/结构强度仍为二值计分（理由里展示金额与主动性），5 日超额仍偏弱；降级快照在周末/夜间窗口仅反映热榜注意力。回滚 = 恢复旧 `WEIGHTS`、`_index_hot` 旧赋值、移除 `_is_hidden_board`/`_degraded_dimensions` 与前端/API 的 `degraded` 支持、还原 `_structure_risk` 调用方对 `status=='ok'` 的判断即可。
+
+## 2026-12-20 个股快讯风险解除/澄清识别、重复合并与误报忽略
+
+- 背景：用户反馈同一票常同时出现利好与利空难以判断；卓翼科技「冻结资金已解除」被误判为监管风险；兴业科技同票同日出现多条重复「监管/合同风险」；已证伪或解除的旧风险无法从事件列表/风险码表撤下。
+- 后端 `stock_event_service.py`：`classify_event` 在 critical 判定前新增 `RISK_RESOLVED_RE` / `RISK_DENIAL_RE` + `RISK_WORD_RE`，将解除冻结/留置/诉讼结案等判为 `risk_resolved`（风险解除，利好），辟谣/澄清不实判为风险澄清（中性）；`build_events` 记录每票最新风险解除日，清理该日及之前的旧 `risk_critical`/`risk` 事件并移除对应 `risk_codes`；同票同类型且金额一致的重复事件按最新一条合并，写 `merged_count`；新增 `_load_ignores` / `_ignored` 读取 `config/stock_event_overrides.json`。
+- 前端：`WorkbenchStockEvent` 增 `merged_count`；`StockEventNews.tsx` 将 `risk_resolved` 归入「解除/终止」筛选并给出成功/中性徽标，展示「合并 N 条」；同票同时存在利空与利好后标「多空并存」。
+- 配置：新增 `config/stock_event_overrides.json`（默认空 `ignore` 列表），支持按 `code`、`event_id`、`title_contains`、`date` 忽略误报；不删除本地新闻缓存，也不写数据库。
+- 验证：后端 `test_stock_event_service.py`（9 项，含解除/澄清分类、旧 critical 清理与风险码清除、重复合并、override 忽略）+ `test_workbench_stock_news.py` 8 项 + `test_workbench_hot_board_refresh.py` 12 项共 29 passed；前端 WorkbenchInteractions 47 项 passed，lint 0 error（2 个既有 warning）；用真实缓存验证 002531/002369/002674 分类与输出。
+- 限制 / 回滚：仍无事件数据库，所有判定基于本地新闻快照 JSON；新增规则是关键词启发式，可能仍有个别误判，用 override 配置兜底。回滚移除新正则、`resolved_at`/合并/`_ignored` 逻辑及对应前端展示即可。
+
+## 2026-12-19 个股快讯剔除 ST、移除重大风险票摘要条
+
+- 后端 `stock_event_service.py`：`RISK_DAYS` 90→180；`_is_st_name` 跳过 ST / *ST；事件同类型按日期倒序；`risk_codes` 按日期倒序输出并更新限制说明。
+- 前端 `StockEventNews.tsx`：过滤 ST 事件，删除独立的「重大风险票」摘要条（下方采集事件列表已展示）；`EventPulseSummary.tsx` / `WorkbenchPage.tsx` 风险码表同步剔除 ST，风险码表继续供应其它策略行标记；`workbenchDisplay.ts` 提供 `isStStockName`。
+- 验证：后端相关 15 passed；前端 WorkbenchInteractions 46 passed；lint/build 通过。
+- 回滚：恢复 `RISK_DAYS=90`、移除 ST 过滤与倒序，恢复重大风险票摘要条即可。
+
+## 2026-12-19 每日复盘打开慢修复
+
+- 根因：跨自然日后 `_cache_key` 含热榜锚点变化，同日旧缓存被判不匹配 → API 返回 `pending` 并后台重算（14:50 实测 53.1s，`load_bars` 首次读约 104 万行），前端每 3s 轮询且整页停在生成中；首页 API 载荷 1.5MB。
+- 后端：`workbench.py` 新增 `_home_disk_fallback`（键不匹配时先返回同日 stale 载荷并继续重算）与 `_client_home_payload`（仅 API 响应裁掉 `defensive_moat`/`strategy_picks`/`lhb`/`news` 和未展示触发组，减 409KB；磁盘缓存/导出保留完整字段）。
+- 前端：`WorkbenchPage.tsx` 对 `stale && rebuilding` 继续每 3 秒静默轮询（不闪 Loading），完成后自动替换旧载荷。
+- 验证：后端工作台相关 118 passed；前端工作台相关 65 passed（WorkbenchInteractions 45 项）；lint/build 通过。
+- 回滚：去掉 stale fallback 与响应裁剪，恢复轮询只看 pending / load 非 silent 即可。
+
+## 2026-12-18 炸板跟踪并入 ③、重叠票标签与触发导航收敛
+
+- `WorkbenchPage.tsx`：移除独立 ⑤ 炸板后跟踪 `ReviewSection`，摘要与入口并入 ③ 炸板底部，③ 标题摘要加「跟踪观察中 N 只」；新增 `PeerBadges` 跨名单提示（⑥ 聚焦池 / ⑧ 强势观察 / 小涨连绵 / 百日新高互标，小涨通过 `SlowClimbMerged` 新增的 `peerBadges` 渲染）；⑩ 触发扫描分类导航只显示当日有命中的分组。
+- 验证：前端工作台相关测试 64 passed（WorkbenchInteractions 44 项）、lint 0 error（2 个既有 warning）、build 通过；后端未改。
+- 回滚：恢复 ⑤ 独立分区、移除 `PeerBadges`/`peerSets`/`peerBadges` 属性、恢复全部分组导航即可。
+
+## 2026-12-18 每日复盘首屏收敛与个股事件优先
+
+- 首屏：`WorkbenchPage.tsx` 在优先核查下挂载 `EventPulseSummary.tsx`（重大风险 / 利好催化去重票数与代表股票，点击打开个股快讯）；移除 ③ 炸板、④ 涨停、今日热榜、小涨连绵的 `defaultOpen`，分区仍按会话记忆开合。
+- 个股快讯：`StockEventNews.tsx` 以采集事件为主列表、市场快讯放进第二层折叠；筛选拆分为重大风险 / 利好催化 / 订单大单 / 监管合同风险 / 解除终止；`WorkbenchPage.tsx` 分区摘要优先显示事件数。
+- 后端：`stock_event_service.py` 新增 `_ai_target_items`（全部 critical + 最近 8 条利好催化，`AI_CATALYST_LIMIT=8`，`AI_PROMPT_VERSION=stock_events_v2`），`generate_ai_analyses` 只补缺失并复用指纹缓存；`workbench.py` 抽出 `_apply_stock_event_feed` / `_preheat_stock_event_ai`，`_build_home_payload(..., ai_shortlist=True)` 夜间预热事件 AI，异常不阻断首页。
+- 验证：后端工作台相关 106 passed；前端工作台相关测试 61 passed（WorkbenchInteractions 41 项）；Web lint 0 error（2 个既有 warning）、build 通过。
+- 回滚：移除 `EventPulseSummary` 挂载并恢复默认展开；前端恢复旧筛选与平铺；后端移除预热调用、恢复旧 AI 选择逻辑与 prompt 版本即可（不回滚风险码口径）。
+
 ## 2026-12-18 长名单分页与个股采集事件
 
 - 分页：新增 `ListPager.tsx`；`SlowClimbMerged.tsx`（20 只/页）、`WorkbenchPage.tsx` 触发扫描（5 只/页）、④ 涨停（15 只/页）、个股快讯（10 条/页）、`StockCatalysts.tsx`（3 组/页、组内 10 只/页）全部由展开改为上一页/下一页。

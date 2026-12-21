@@ -11,9 +11,12 @@
 用户要的是「今天到底该盯哪十几只」，所以这里把三条线合成一个加权分数：
 **任一维度命中即可入围，多维度命中排前**（不是三线同时满足的交集）。
 
-1. **注意力**（权重最高）：东财人气榜 / 飙升榜命中，或热度关键词与今天的主线概念重合；
+1. **注意力**：东财人气榜 / 飙升榜命中，或热度关键词与今天的主线概念重合；
 2. **资金**：龙虎榜有净买 / 涨停主动性分数高；
-3. **结构**：20 日跑赢全市场中位、站上 MA20（避免纯情绪票）。
+3. **结构**（权重最高，2026-12-21）：20 日跑赢全市场中位、站上 MA20（避免纯情绪票）。
+
+权重（2026-12-21 回测调整）：结构 30 > 龙虎榜 20 > 人气榜 14 = 飙升榜 14 =
+涨停 14 > 主线概念 8；旧版注意力占 68 分，排名几乎是热榜复制。
 
 每只票给 `score`（0~100）+ `reasons`（为什么进池）+ `tags`（主线概念），
 **不做买卖建议**，只回答「今天先看哪几只」。
@@ -32,14 +35,23 @@ SCHEMA = 1
 DEFAULT_SIZE = 12
 
 WEIGHTS = {
-    "hot_rank": 26,      # 人气榜前 20
-    "hot_up": 24,        # 飙升榜（当天新进注意力）
-    "concept": 18,       # 属于今天的主线概念
-    "lhb": 16,           # 龙虎榜净买
+    "hot_rank": 14,      # 人气榜前 20
+    "hot_up": 14,        # 飙升榜（当天新进注意力）
+    "concept": 8,        # 属于今天的主线概念
+    "lhb": 20,           # 龙虎榜净买
     "limit_up": 14,      # 涨停 / 主动性
-    "structure": 12,     # 结构（跑赢 + 站上 MA20）
+    "structure": 30,     # 结构（跑赢 + 站上 MA20）
 }
 MAX_SCORE = sum(WEIGHTS.values())
+
+# 11~13 个交易日回测（2026-11/12）：权重 14/14/8/20/14/30 时 1/3 日相对全市场中位
+# 超额 +1.9/+1.5pp，优于旧权重 26/24/18/16/14/12 的 +1.1/-0.4pp；资金/涨停/结构
+# 的强度（净买金额、主动性、20 日超额）继续作为理由展示，但不连续缩放分数——
+# 回测显示连续缩放会稀释结构权重，3 日超额反而降到 +1.0pp 左右。
+
+# 与每日复盘页口径一致：北交所（4/8/920）和科创板（688/689）不展示，
+# 聚焦池也不该占用名额（否则页面事后剔除后只剩 11 只）。
+HIDDEN_BOARD_PREFIXES = ("4", "8", "920", "688", "689")
 
 
 def _cache_path(as_of: str) -> Path:
@@ -54,6 +66,32 @@ def _f(value: Any) -> Optional[float]:
     return number if number == number else None
 
 
+def _is_hidden_board(code: str) -> bool:
+    """北交所 / 科创板：页面不展示，聚焦池也不选。"""
+    text = str(code or "").strip()
+    return text.startswith(HIDDEN_BOARD_PREFIXES)
+
+
+def _degraded_dimensions(
+    *, lhb_count: int, limit_up_count: int, metrics_count: int
+) -> List[str]:
+    """缺失的资金/结构维度：只剩注意力分的快照要标降级，不能冒充完整聚焦池。"""
+    degraded: List[str] = []
+    if lhb_count == 0:
+        degraded.append("lhb")
+    if limit_up_count == 0:
+        degraded.append("limit_up")
+    if metrics_count == 0:
+        degraded.append("structure")
+    return degraded
+
+
+def _status_for(picked: List[Dict[str, Any]], degraded: List[str]) -> str:
+    if not picked:
+        return "pending"
+    return "degraded" if degraded else "ok"
+
+
 def _top_concepts(hot_board: Optional[Dict[str, Any]], *, min_count: int = 2) -> Set[str]:
     """今天的主线概念：热榜里出现 ≥min_count 次的概念。"""
     if not hot_board:
@@ -66,15 +104,21 @@ def _top_concepts(hot_board: Optional[Dict[str, Any]], *, min_count: int = 2) ->
 
 
 def _index_hot(hot_board: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
-    """code → {rank, up_rank, rank_jump, keywords}。"""
+    """code → {rank, up_rank, rank_jump, keywords}。
+
+    ``up_rows`` 是飙升榜单独一组（没有 ``up_rank`` 字段，也没有与 ``rows``
+    合并），按 ``board == "up"`` 或 ``rank_jump`` 识别；只有两榜同票时
+    ``rank_jump`` 会写回人气榜行（2026-12-21 修复：此前读不存在的 up_rank
+    导致飙升榜 24 分权重从未生效）。
+    """
     index: Dict[str, Dict[str, Any]] = {}
     if not hot_board:
         return index
     for row in hot_board.get("rows") or []:
         index[str(row.get("code"))] = {
             "rank": row.get("rank"),
-            "up_rank": None,
-            "rank_jump": None,
+            "up_rank": row.get("up_rank"),
+            "rank_jump": row.get("rank_jump"),
             "keywords": row.get("keywords") or [],
             "name": row.get("name"),
             "change_pct": row.get("change_pct"),
@@ -82,7 +126,9 @@ def _index_hot(hot_board: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]
     for row in hot_board.get("up_rows") or []:
         code = str(row.get("code"))
         existing = index.setdefault(code, {"rank": None, "keywords": row.get("keywords") or []})
-        existing["up_rank"] = row.get("up_rank")
+        is_up = bool(row.get("up_rank")) or row.get("board") == "up" or bool(row.get("rank_jump"))
+        if is_up:
+            existing["up_rank"] = row.get("up_rank") or 1
         existing["rank_jump"] = row.get("rank_jump")
         existing.setdefault("name", row.get("name"))
         existing.setdefault("change_pct", row.get("change_pct"))
@@ -174,6 +220,9 @@ def build_focus_pool(
         upper = name.upper().replace(" ", "")
         if "ST" in upper or "退" in name:
             continue
+        # 北交所 / 科创板页面不展示，也不占用聚焦池名额（2026-12-21）
+        if _is_hidden_board(code):
+            continue
 
         rank = hot_row.get("rank")
         if rank and int(rank) <= 20:
@@ -258,12 +307,18 @@ def build_focus_pool(
 
     rows.sort(key=lambda row: (-row["score"], -(row.get("net_buy") or 0)))
     picked = rows[: max(1, size)]
+    degraded = _degraded_dimensions(
+        lhb_count=len(lhb_index),
+        limit_up_count=len(limit_index),
+        metrics_count=len(metrics_index),
+    )
 
     return {
         "schema": SCHEMA,
         "as_of": as_of,
         "generated_at": datetime.now().isoformat(timespec="seconds"),
-        "status": "ok" if picked else "pending",
+        "status": _status_for(picked, degraded),
+        "degraded": degraded,
         "rows": picked,
         "truncated": max(0, len(rows) - len(picked)),
         "coverage": {
@@ -278,7 +333,7 @@ def build_focus_pool(
         "limitations": [
             "只回答「今天先看哪几只」，不是买卖建议，也不给目标价",
             "热榜是注意力不是资金：人气高的票可能当天在跌（榜单里混有下跌票）",
-            "结构分按本地日线的 20 日超额与 MA20 位置计算（权重最低）；纯结构票没有注意力/资金证据时进不了前列",
+            "资金与结构按权重计分（权重高于旧版）；缺龙虎榜/涨停/结构指标时仅剩注意力分，status 标 degraded",
             "龙虎榜是盘后披露，只能用于次日及以后",
         ],
     }

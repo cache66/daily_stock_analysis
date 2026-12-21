@@ -25,7 +25,8 @@ export function ReviewShortlist({ data, contextDate, risks }: { data: WorkbenchH
   const { review_shortlist: shortlist, focus_pool: focus } = data.sections;
   const current = shortlist?.as_of === day ? shortlist : undefined;
   const ai = current?.mode === 'ai';
-  const focusRows = focus?.status === 'ok' && !focus.stale && focus.as_of === day ? focus.rows ?? [] : [];
+  const focusRows = (focus?.status === 'ok' || focus?.status === 'degraded')
+    && !focus.stale && focus.as_of === day ? focus.rows ?? [] : [];
   // 兼容尚无初筛字段的旧快照；明确弃选的 AI 空名单不能用规则补满。
   const rows: WorkbenchShortlist['rows'] = current?.rows ?? focusRows
     .filter((row) => !/ST|退/i.test((row.name ?? '').replaceAll(' ', '')))

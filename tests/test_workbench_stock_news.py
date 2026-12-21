@@ -116,3 +116,29 @@ def test_attach_positive_catalysts_marks_rising_clue_rows() -> None:
     row = catalysts["rows"][0]
     assert row["positive_catalysts"][0]["event_label"] == "增资/战投"
     assert row["positive_catalysts"][0]["catalyst_stage"] == "推进中"
+
+def test_preheat_stock_event_ai_applies_feed_and_keeps_rules_on_error(monkeypatch) -> None:
+    section = {"collected_events": [{"event_id": "evt-1"}]}
+    feed = {
+        "status": "ok", "as_of": "2026-11-30", "scanned_stocks": 1,
+        "counts": {"risk_critical": 1}, "items": [{"event_id": "evt-1", "ai_analysis": "AI"}],
+        "risk_codes": {}, "limitations": [], "ai": {"status": "ready", "eligible": 1, "covered": 1},
+    }
+    monkeypatch.setattr(wb, "_stock_event_ai", lambda day: feed)
+    wb._preheat_stock_event_ai(section, "2026-11-30")
+    assert section["collected_events"] == feed["items"]
+    assert section["event_ai"] == feed["ai"]
+
+    empty = {"collected_events": []}
+    called = []
+    monkeypatch.setattr(wb, "_stock_event_ai", lambda day: called.append(day))
+    wb._preheat_stock_event_ai(empty, "2026-11-30")
+    assert called == []
+
+    def boom(day):
+        raise RuntimeError("model down")
+
+    section2 = {"collected_events": [{"event_id": "evt-2"}], "event_ai": {"status": "idle"}}
+    monkeypatch.setattr(wb, "_stock_event_ai", boom)
+    wb._preheat_stock_event_ai(section2, "2026-11-30")
+    assert section2["event_ai"] == {"status": "idle"}

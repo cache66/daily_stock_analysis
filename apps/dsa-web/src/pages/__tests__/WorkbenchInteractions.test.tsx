@@ -197,6 +197,19 @@ describe('每日复盘优先核查', () => {
     await openSection('⑥ 聚焦池');
     expect(screen.getAllByText(/低于MA20 1.2%/).length).toBeGreaterThan(0);
   });
+
+  it('聚焦池降级时仍展示名单并提示缺失维度', async () => {
+    const payload = home();
+    payload.sections.focus_pool = {
+      status: 'degraded', as_of: '2026-11-30', degraded: ['lhb', 'limit_up'],
+      rows: [{ code: '600007', name: '降级样本', score: 20.5, reasons: ['人气榜第 1'] }],
+    };
+    api.getHome.mockResolvedValue(payload);
+    renderPage(<WorkbenchPage />, '/workbench');
+    await openSection('⑥ 聚焦池');
+    expect(screen.getAllByText('降级样本').length).toBeGreaterThan(0);
+    expect(screen.getByText(/缺 龙虎榜、涨停池/)).toBeVisible();
+  });
 });
 
 describe('③ 炸板', () => {
@@ -221,6 +234,7 @@ describe('③ 炸板', () => {
     };
     api.getHome.mockResolvedValue(payload);
     renderPage(<WorkbenchPage />, '/workbench');
+    await openSection('③ 炸板');
     expect(await screen.findByText('封板成交额')).toBeVisible();
     expect(screen.getByText('封板大单买')).toBeVisible();
     const row = screen.getByRole('link', { name: '600280' }).closest('tr')!;
@@ -229,6 +243,81 @@ describe('③ 炸板', () => {
     expect(row).toHaveTextContent('4534万');
     expect(row).not.toHaveTextContent('3.13亿');
     expect(row.querySelector('[title*="封板成交额 2.96亿"]')).toBeTruthy();
+  });
+
+  it('炸板后跟踪摘要与入口并入 ③ 炸板，不再单独占分区', async () => {
+    const payload = home();
+    payload.sections.market_review!.status = 'ok';
+    payload.sections.broken_followup_brief = {
+      status: 'ok', as_of: '2026-11-30', window_days: 5,
+      summary: { events: 12, watching: 3, triggered: 4, expired: 5 },
+    };
+    payload.sections.recent_breaks = {
+      status: 'ok', as_of: '2026-11-30', window_days: 10, limit_up_total: 20,
+      matched: 2, ratio_pct: 10,
+      rows: [{ code: '600280', name: '中央商场', break_date: '2026-11-28', break_count: 1, days_since_break: 1, ret_from_break_pct: 3.2 }],
+    };
+    api.getHome.mockResolvedValue(payload);
+    renderPage(<WorkbenchPage />, '/workbench');
+    expect(await screen.findByText(/跟踪观察中 3 只/)).toBeVisible();
+    expect(screen.queryByText('⑤ 炸板后跟踪')).not.toBeInTheDocument();
+    await openSection('③ 炸板');
+    expect(await screen.findByText('炸板后跟踪')).toBeVisible();
+    expect(screen.getByText(/炸板事件/)).toHaveTextContent('12');
+    expect(screen.getByText(/中央商场/)).toBeVisible();
+    expect(screen.getByRole('link', { name: /打开炸板后跟踪/ })).toHaveAttribute(
+      'href', '/workbench/broken-followup?date=2026-11-30',
+    );
+  });
+});
+
+describe('名单重叠票标签', () => {
+  it('在四张名单行内标出其它名单，不重复铺开完整信息', async () => {
+    const payload = home();
+    const code = '600519';
+    payload.sections.focus_pool = {
+      status: 'ok', as_of: '2026-11-30',
+      rows: [{ code, name: '重叠样本', score: 80, reasons: ['涨停'], change_pct: 2 }],
+    };
+    payload.sections.strong_watch = {
+      status: 'ok', as_of: '2026-11-30',
+      rows: [{ code, name: '重叠样本', ret5: 12 }],
+      leader_rows: [],
+    };
+    payload.sections.slow_climb = {
+      status: 'ok', as_of: '2026-11-30', counts: { total: 1 },
+      rows: [{ code, name: '重叠样本', grade: 'A', grade_label: '业绩增长', is_slow_climb: true }],
+    };
+    payload.sections.hundred_day_high = {
+      status: 'ok', as_of: '2026-11-30', window: 80,
+      rows: [{ code, name: '重叠样本', day_pct: 2.1 }],
+    };
+    api.getHome.mockResolvedValue(payload);
+    renderPage(<WorkbenchPage />, '/workbench');
+
+    await openSection('百日新高');
+    const hundred = document.getElementById('hundred-day-high')!;
+    expect(within(hundred).getByText('也在聚焦池')).toBeVisible();
+    expect(within(hundred).getByText('也在强势观察')).toBeVisible();
+    expect(within(hundred).getByText('也在小涨池')).toBeVisible();
+
+    await openSection('⑥ 聚焦池');
+    const focus = document.getElementById('focus-pool')!;
+    expect(within(focus).getAllByText('也在强势观察').length).toBeGreaterThan(0);
+    expect(within(focus).getAllByText('也在小涨池').length).toBeGreaterThan(0);
+    expect(within(focus).getAllByText('也在百日新高').length).toBeGreaterThan(0);
+
+    await openSection('⑧ 强势观察');
+    const strong = document.getElementById('strong-watch')!;
+    expect(within(strong).getByText('也在聚焦池')).toBeVisible();
+    expect(within(strong).getByText('也在小涨池')).toBeVisible();
+    expect(within(strong).getByText('也在百日新高')).toBeVisible();
+
+    await openSection('小涨连绵 · 逆势慢牛');
+    const slow = document.getElementById('slow-climb')!;
+    expect(within(slow).getByText('也在聚焦池')).toBeVisible();
+    expect(within(slow).getByText('也在强势观察')).toBeVisible();
+    expect(within(slow).getByText('也在百日新高')).toBeVisible();
   });
 });
 
@@ -294,6 +383,27 @@ describe('⑩ 今日触发扫描', () => {
     expect(screen.queryByText('小涨连绵 · 按历史快照原序')).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: '600112' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /小涨连绵/ })).not.toBeInTheDocument();
+  });
+
+  it('分类导航只显示当日有命中的分组', async () => {
+    const payload = home();
+    payload.sections.trigger_scan = {
+      status: 'ok', as_of: '2026-11-30', counts: { sharp_drop: 2, slide_stall: 0 },
+      items: {
+        sharp_drop: [{ code: '600106', board: 'main', move: {
+          start_date: '2026-11-23', end_date: '2026-11-25', trading_days: 2, change_pct: -22, pct_per_day: -11,
+        }, drop_pct: -18 }],
+        slide_stall: [],
+      },
+    };
+    api.getHome.mockResolvedValue(payload);
+    renderPage(<WorkbenchPage />, '/workbench');
+    await openSection('⑩ 今日触发扫描');
+    const nav = await screen.findByRole('navigation', { name: '跳到触发分类' });
+    expect(within(nav).getByRole('link', { name: '短期急跌榜 2' })).toBeInTheDocument();
+    expect(within(nav).queryByText(/深跌后跌不动/)).not.toBeInTheDocument();
+    expect(within(nav).queryByText(/横盘跌不动/)).not.toBeInTheDocument();
+    expect(within(nav).queryByText(/走强待确认/)).not.toBeInTheDocument();
   });
 });
 
@@ -453,7 +563,7 @@ describe('个股快讯采集事件与风险传播', () => {
           analysis: '重大订单：披露金额约 2.04 亿元。是否能提升业绩要看金额占最近一年营收比例、毛利率、是否关联交易/已生效、交付周期与回款。',
         },
       ],
-      event_ai: { status: 'idle', eligible: 3, covered: 0 },
+      event_ai: { status: 'idle', eligible: 2, covered: 0 },
       collected_limitations: ['个股快讯事件来自本地采集的个股新闻快照'],
     };
     payload.sections.slow_climb = {
@@ -474,28 +584,93 @@ describe('个股快讯采集事件与风险传播', () => {
     await openSection('个股快讯');
     expect(screen.getByText('采集股票事件')).toBeVisible();
     expect(screen.getByText(/采集 808 只 · 事件 3 条/)).toBeVisible();
-    expect(screen.getAllByText('风险：立案/被抓').length).toBeGreaterThan(0);
-    expect(screen.getByText(/其它策略选到也会标红/)).toBeVisible();
+    expect(screen.queryByText(/重大风险票/)).not.toBeInTheDocument();
+    expect(screen.getByText('立案/被抓')).toBeVisible();
     expect(screen.getByText(/规则：超级利空（硬风险）/)).toBeVisible();
     expect(screen.getByText(/规则：重大订单：披露金额约 2\.04 亿元/)).toBeVisible();
     expect(screen.getByText('增资/战投')).toBeVisible();
     expect(screen.getByText('推进中')).toBeVisible();
     expect(screen.getByText(/增资对象是控股股东/)).toBeVisible();
-    fireEvent.click(screen.getByRole('button', { name: /订单\/利好 2/ }));
+    fireEvent.click(screen.getByRole('button', { name: '利好催化 1' }));
     expect(screen.queryByText('603578，被证监会立案调查！')).not.toBeInTheDocument();
-    expect(screen.getByText('创维数字：子公司签订2.04亿元产业园代建合同')).toBeVisible();
+    expect(screen.queryByText('创维数字：子公司签订2.04亿元产业园代建合同')).not.toBeInTheDocument();
     expect(screen.getByText('中恒电气：宁德时代拟增资控股股东，需完成反垄断审查，推进中尚存不确定性')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '订单大单 1' }));
+    expect(screen.getByText('创维数字：子公司签订2.04亿元产业园代建合同')).toBeVisible();
+    expect(screen.queryByText('中恒电气：宁德时代拟增资控股股东，需完成反垄断审查，推进中尚存不确定性')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '重大风险 1' }));
+    expect(screen.getByText('603578，被证监会立案调查！')).toBeVisible();
     await openSection('小涨连绵 · 逆势慢牛');
     const riskyRow = screen.getByRole('link', { name: '603578' }).closest('li')!;
     expect(within(riskyRow).getByText('风险：立案/被抓')).toBeVisible();
   });
 
+  it('不再单列重大风险票摘要，事件列表剔除 ST', async () => {
+    const payload = eventPayload();
+    const stockNews = payload.sections.stock_news!;
+    stockNews.risk_codes = {
+      '603578': { code: '603578', name: '三星新材', level: 'critical', label: '立案/被抓', title: '三星新材被立案', date: '2026-11-03' },
+      '300027': { code: '300027', name: 'ST华谊', level: 'critical', label: '立案/被抓', title: 'ST华谊被立案', date: '2026-12-17' },
+    };
+    stockNews.collected_events = [
+      ...(stockNews.collected_events ?? []),
+      {
+        event_id: 'evt-st', code: '300027', name: 'ST华谊', date: '2026-12-17',
+        title: 'ST华谊：被证监会立案调查', event_type: 'risk_critical',
+        event_label: '立案/被抓', polarity: '超级利空',
+      },
+    ];
+    api.getHome.mockResolvedValue(payload);
+    renderPage(<WorkbenchPage />, '/workbench');
+    await openSection('个股快讯');
+    expect(await screen.findByText('采集股票事件')).toBeVisible();
+    expect(screen.queryByText(/重大风险票/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/ST华谊/)).not.toBeInTheDocument();
+    expect(screen.getByText('603578，被证监会立案调查！')).toBeVisible();
+  });
+
+  it('展示风险解除、合并条数和同票多空并存提示', async () => {
+    const payload = eventPayload();
+    const stockNews = payload.sections.stock_news!;
+    stockNews.collected_events = [
+      ...(stockNews.collected_events ?? []).map((event) => (
+        event.event_id === 'evt-order' ? { ...event, merged_count: 2 } : event
+      )),
+      {
+        event_id: 'evt-resolved', code: '002369', name: '卓翼科技', date: '2026-12-15',
+        title: '卓翼科技子公司288万元被冻结资金已解除', source: '财中社',
+        event_type: 'risk_resolved', event_label: '风险解除', polarity: '利好',
+        analysis: '风险解除：相关冻结资金已解除。',
+      },
+      {
+        event_id: 'evt-conflict-risk', code: '600001', name: '冲突样本', date: '2026-12-15',
+        title: '冲突样本被立案调查', source: '媒体',
+        event_type: 'risk_critical', event_label: '立案/被抓', polarity: '超级利空',
+      },
+      {
+        event_id: 'evt-conflict-order', code: '600001', name: '冲突样本', date: '2026-12-16',
+        title: '冲突样本签署2亿元订单', source: '媒体',
+        event_type: 'order_big', event_label: '重大订单', polarity: '待验证', order_amount_yi: 2,
+      },
+    ];
+    api.getHome.mockResolvedValue(payload);
+    renderPage(<WorkbenchPage />, '/workbench');
+    await openSection('个股快讯');
+    expect(await screen.findByText('卓翼科技子公司288万元被冻结资金已解除')).toBeVisible();
+    expect(screen.getByText('风险解除')).toBeVisible();
+    expect(screen.getByText('合并 2 条')).toBeVisible();
+    expect(screen.getAllByText('多空并存').length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole('button', { name: '解除/终止 1' }));
+    expect(screen.getByText('卓翼科技子公司288万元被冻结资金已解除')).toBeVisible();
+    expect(screen.queryByText('冲突样本被立案调查')).not.toBeInTheDocument();
+  });
+
   it('点击 AI 分析事件后展示补充结果', async () => {
     const payload = eventPayload();
-    const updated = payload.sections.stock_news!;
+    const updated = eventPayload().sections.stock_news!;
     updated.collected_events = updated.collected_events!.map((item) => (
-      item.event_id === 'evt-order'
-        ? { ...item, ai_analysis: 'AI：订单金额需结合营收占比和毛利率核验，暂不能确认业绩提升。' }
+      item.event_id === 'evt-catalyst'
+        ? { ...item, ai_analysis: 'AI：增资对象在控股股东层面，需核对是否落到上市公司。' }
         : item
     ));
     updated.event_ai = { status: 'ready', eligible: 2, covered: 2, model: 'fake-model', generated_at: '2026-11-30T20:00:00' };
@@ -505,8 +680,44 @@ describe('个股快讯采集事件与风险传播', () => {
     await openSection('个股快讯');
     fireEvent.click(screen.getByRole('button', { name: /AI 分析事件/ }));
     await waitFor(() => expect(api.stockNewsAi).toHaveBeenCalledWith({ date: '2026-11-30' }));
-    expect(await screen.findByText(/AI：订单金额需结合营收占比/)).toBeVisible();
+    expect(await screen.findByText(/AI：增资对象在控股股东层面/)).toBeVisible();
     expect(screen.getByText(/AI 已分析 2\/2/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: /AI 分析事件/ })).not.toBeInTheDocument();
+  });
+
+  it('顶部摘要展示重大风险与利好催化代表票，点击可打开个股快讯且市场快讯默认折叠', async () => {
+    const payload = eventPayload();
+    const stockNews = payload.sections.stock_news!;
+    stockNews.matched = 1;
+    stockNews.items = [{
+      title: '市场快讯样本', polarity: '利好', codes: ['002364'], names: ['中恒电气'],
+      published_at: '2026-11-30 10:00:00',
+    }];
+    api.getHome.mockResolvedValue(payload);
+    renderPage(<WorkbenchPage />, '/workbench');
+    const summary = await screen.findByRole('region', { name: '风险与催化摘要' });
+    expect(within(summary).getByText('重大风险 1 只')).toBeVisible();
+    expect(within(summary).getByText('利好催化 1 只')).toBeVisible();
+    expect(within(summary).getByRole('link', { name: '三星新材' })).toHaveAttribute(
+      'href', '/workbench/stock/603578?as_of=2026-11-27&date=2026-11-30',
+    );
+    expect(within(summary).getByRole('link', { name: '中恒电气' })).toBeVisible();
+    fireEvent.click(within(summary).getByRole('button', { name: '查看事件明细' }));
+    await waitFor(() => expect(document.getElementById('stock-news')).toHaveAttribute('open'));
+    expect(screen.getByText('采集股票事件')).toBeVisible();
+    const marketSummary = screen.getByText(/补充：市场新闻里提到关注票的消息/);
+    const marketDetails = marketSummary.closest('summary')!.closest('details')!;
+    expect(marketDetails.open).toBe(false);
+    fireEvent.click(marketSummary.closest('summary')!);
+    expect(await screen.findByText('市场快讯样本')).toBeVisible();
+  });
+
+  it('长名单默认收起，首屏只保留优先核查和风险催化摘要', async () => {
+    renderPage(<WorkbenchPage />, '/workbench');
+    await screen.findByText('③ 炸板');
+    for (const id of ['broken', 'limit-up', 'hot-board', 'slow-climb', 'stock-news']) {
+      expect(document.getElementById(id)?.hasAttribute('open')).toBe(false);
+    }
   });
 });
 
@@ -565,6 +776,22 @@ describe('每日复盘日期与快讯', () => {
     expect(api.getHome).toHaveBeenCalledTimes(2);
     expect(await screen.findByText('刷新后的快讯')).toBeInTheDocument();
     expect(api.refreshStockNews).toHaveBeenCalledWith('2026-11-30');
+  });
+
+  it('缓存键变化时先显示 stale 旧结果并静默轮询到新结果', async () => {
+    const stale = {
+      ...home(),
+      stale: true,
+      rebuilding: true,
+      stale_reason: '已先显示上一份首页缓存，后台正在重算',
+    };
+    api.getHome.mockResolvedValueOnce(stale).mockResolvedValueOnce(home());
+    renderPage(<WorkbenchPage />, '/workbench');
+    expect(await screen.findByText(/已先显示上一份首页缓存/)).toBeVisible();
+    expect(screen.getByText('③ 炸板')).toBeInTheDocument();
+    expect(screen.queryByText('正在生成')).not.toBeInTheDocument();
+    await waitFor(() => expect(api.getHome).toHaveBeenCalledTimes(2), { timeout: 4500 });
+    await waitFor(() => expect(screen.queryByText(/已先显示上一份首页缓存/)).not.toBeInTheDocument());
   });
 
   it('已有空快讯快照也能刷新；无关注对象时明确说明而不是反复重试', async () => {

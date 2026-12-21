@@ -1,5 +1,10 @@
 import type { WorkbenchTriggerItem } from '../api/workbench';
 
+/** ST / *ST 风险警示股：个股快讯与风险摘要统一剔除。 */
+export function isStStockName(name?: string | null): boolean {
+  return String(name ?? '').replace(/\s+/g, '').toUpperCase().includes('ST');
+}
+
 /** 龙虎榜只做辅助证据：净买/净卖到 1 亿才在行内出一枚短标签，明细收进 title。 */
 export const LHB_TAG_MIN_WAN = 10000;
 

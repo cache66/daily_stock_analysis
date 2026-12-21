@@ -160,13 +160,13 @@ def test_focus_pool_scores_limit_up_and_lhb() -> None:
     payload = fp.build_focus_pool(
         "2026-11-27",
         hot_board=None,
-        lhb=_lhb([{"code": "920298", "name": "腾信精密", "net_buy": 1.6e8}]),
-        review={"limit_up": [{"code": "920298", "name": "腾信精密", "initiative": {"score": 79}}]},
+        lhb=_lhb([{"code": "600001", "name": "腾信精密", "net_buy": 1.6e8}]),
+        review={"limit_up": [{"code": "600001", "name": "腾信精密", "initiative": {"score": 79}}]},
         structure=None,
         size=5,
     )
     row = payload["rows"][0]
-    assert row["code"] == "920298"
+    assert row["code"] == "600001"
     assert "龙虎榜净买 16000 万" in " ".join(row["reasons"])
     assert any("涨停" in reason for reason in row["reasons"])
 
@@ -275,3 +275,78 @@ def test_focus_pool_skips_st():
     codes = [row["code"] for row in payload["rows"]]
     assert "600001" not in codes
     assert "600002" in codes
+
+
+def test_focus_pool_detects_up_board_without_up_rank_field() -> None:
+    """真实 hot_board 产物的 up_rows 没有 up_rank 字段（只有 board/rank_jump）。
+
+    修复前飙升榜 24 分权重从未生效：up_rows 单独成组、与 rows 无交集，
+    up_rank 恒为 None。现在用 board/rank_jump 识别飙升榜。
+    """
+    payload = fp.build_focus_pool(
+        "2026-12-21",
+        hot_board={
+            "rows": [],
+            "up_rows": [
+                {"code": "600002", "name": "飙升样本", "board": "up", "rank_jump": 4200,
+                 "keywords": [], "change_pct": 9.9},
+            ],
+            "hot_concepts": [],
+        },
+        lhb=None,
+        review=None,
+        structure=None,
+        size=5,
+    )
+    row = payload["rows"][0]
+    assert row["code"] == "600002"
+    assert any("飙升榜" in reason for reason in row["reasons"])
+    assert row["score"] > 0
+    assert payload["status"] == "degraded"
+    assert set(payload["degraded"]) == {"lhb", "limit_up", "structure"}
+
+
+def test_focus_pool_excludes_hidden_boards_and_marks_degraded() -> None:
+    """北交所/科创板不占用聚焦池名额；缺资金/结构维度时 status=degraded。"""
+    hot = {
+        "rows": [
+            {"code": "920123", "name": "北交样本", "rank": 1, "keywords": []},
+            {"code": "688001", "name": "科创样本", "rank": 2, "keywords": []},
+            {"code": "600003", "name": "主板样本", "rank": 3, "keywords": []},
+        ],
+        "up_rows": [],
+        "hot_concepts": [],
+    }
+    payload = fp.build_focus_pool(
+        "2026-12-21", hot_board=hot, lhb=None, review=None,
+        metrics={"600003": {"excess20_pp": 20.0, "dist_ma20": 0.05}}, size=5,
+    )
+    codes = [row["code"] for row in payload["rows"]]
+    assert codes == ["600003"]
+    # 有结构指标但缺龙虎榜/涨停：仍标降级
+    assert payload["status"] == "degraded"
+    assert payload["degraded"] == ["lhb", "limit_up"]
+
+
+def test_focus_pool_weights_favor_structure_over_hot_board() -> None:
+    """权重调整：结构 30 / 龙虎榜 20 高于人气榜 14 / 概念 8。"""
+    assert fp.WEIGHTS["structure"] == 30
+    assert fp.WEIGHTS["lhb"] == 20
+    assert fp.WEIGHTS["hot_rank"] == 14
+    assert fp.WEIGHTS["hot_up"] == 14
+    assert fp.WEIGHTS["concept"] == 8
+    payload = fp.build_focus_pool(
+        "2026-12-21",
+        hot_board={"rows": [{"code": "600004", "name": "热榜样本", "rank": 1, "keywords": []}],
+                   "up_rows": [], "hot_concepts": []},
+        lhb=_lhb([{"code": "600005", "name": "资金样本", "net_buy": 2e8}]),
+        review={"limit_up": [{"code": "600005", "name": "资金样本", "initiative": {"score": 80}}]},
+        metrics={
+            "600004": {"excess20_pp": 10.0, "dist_ma20": 0.02},
+            "600005": {"excess20_pp": 30.0, "dist_ma20": 0.10},
+        },
+        size=5,
+    )
+    scores = {row["code"]: row["score"] for row in payload["rows"]}
+    assert scores["600005"] > scores["600004"]
+    assert payload["status"] == "ok"

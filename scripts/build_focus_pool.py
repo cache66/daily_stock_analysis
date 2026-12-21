@@ -153,9 +153,10 @@ def main(argv=None) -> int:
     )
     path = save_focus_pool(args.as_of, payload)
     cov = payload.get("coverage") or {}
+    degraded = payload.get("degraded") or []
     print(
         f"[focus-pool] {args.as_of} status={payload['status']} picked={len(payload['rows'])} "
-        f"truncated={payload['truncated']} coverage={cov}"
+        f"truncated={payload['truncated']} degraded={','.join(degraded) or '-'} coverage={cov}"
     )
     if payload.get("main_concepts"):
         print(f"  主线概念：{'、'.join(payload['main_concepts'])}")

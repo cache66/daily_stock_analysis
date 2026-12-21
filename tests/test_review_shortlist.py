@@ -117,3 +117,17 @@ def test_abstention_is_not_a_failure_and_corrupt_cache_cannot_supply_ids(tmp_pat
         path.write_text(corrupt)
         assert shortlist.build_review_shortlist(DAY, sections, tmp_path)['mode'] == 'rules'
     generate.assert_called_once()
+
+
+def test_degraded_focus_pool_still_previews_rules(tmp_path):
+    """聚焦池降级（缺龙虎榜/涨停/结构、status=degraded）时规则预览仍可用。"""
+    day = '2026-12-21'
+    sections = {
+        'focus_pool': {
+            'status': 'degraded', 'as_of': day, 'degraded': ['lhb', 'limit_up'],
+            'rows': [{'code': '000001', 'name': '样本甲', 'reasons': ['人气榜第 1']}],
+        },
+    }
+    result = shortlist.build_review_shortlist(day, sections, tmp_path)
+    assert result['mode'] == 'rules'
+    assert [row['code'] for row in result['rows']] == ['000001']

@@ -1203,6 +1203,7 @@ def _build_home_payload(
         hot_codes=hot_codes,
     )
     _attach_stock_events(stock_news_section, review_date)
+    _merge_market_items_into_events(stock_news_section, review_date)
     if ai_shortlist:
         _preheat_stock_event_ai(stock_news_section, review_date)
     defensive_moat_section = _defensive_moat(as_of, persist=_is_latest_view(date_str))
@@ -1586,6 +1587,10 @@ _BULLISH_WORDS = (
 _BEARISH_WORDS = (
     "立案", "处罚", "警示函", "预亏", "亏损", "停产", "减持", "违规", "诉讼", "冻结",
     "终止", "下修", "商誉减值", "退市", "被调查", "失效", "解除一致行动",
+    # 2026-12-21 与个股事件判定对齐：行政处罚/风险警示/虚假记载等；
+    # 「停牌」本身不算（停牌筹划重组常见），用「停牌核查」这类风险语境
+    "风险警示", "行政处罚", "停牌核查", "虚假记载", "财务造假", "留置", "被抓",
+    "逮捕", "刑拘", "监管函", "问询函", "关注函", "重大违法", "强制退市",
 )
 # 否认/清零语义：标题里的「订单」「技术」等利好词可能是「无在手订单」「不涉及」
 # 「未开展」的宾语，必须先判利空，不能把辟谣读成利好。
@@ -1604,6 +1609,16 @@ _DENIAL_RE = re.compile(
 )
 
 # 个股事件词：命中说明这条消息「挂在公司身上」，有交易价值（业绩/订单/股东/监管）
+# 风险解除类标题（与 stock_event_service.RISK_RESOLVED_RE 同义）：撤销其他风险
+# 警示、摘帽、解除处罚/留置/冻结等属于利好，不能被「风险警示」词误判成利空。
+_NEWS_RESOLVED_RE = re.compile(
+    r"解除.{0,8}(?:冻结|保全|留置|调查|立案|处罚|罚款|监管|警示函|问询函|关注函|诉讼|仲裁|纠纷|失信|风险警示|执行|限制|裁决)|"
+    r"(?:冻结|保全|留置|调查|立案|处罚|罚款|监管|警示函|问询函|关注函|诉讼|仲裁|纠纷|失信|风险警示|执行|限制|裁决).{0,12}"
+    r"(?:已?解除|解冻|撤销|结案|撤诉|履行完毕|达成(?:和解|调解))|"
+    r"(?:纠纷|诉讼|仲裁|案件).{0,16}(?:结案|调解|和解|撤诉|终结)|"
+    r"撤销(?:其他)?风险警示|撤销ST|摘帽"
+)
+
 _STOCK_EVENT_WORDS = (
     "中标", "签约", "签署", "合同", "订单", "获批", "批准", "预增", "预减", "扭亏",
     "增持", "减持", "回购", "定增", "增发", "配股", "并购", "收购", "重组", "股权激励",
@@ -1612,6 +1627,8 @@ _STOCK_EVENT_WORDS = (
     "商誉", "计提", "投产", "量产", "专利", "注册证", "获批上市", "临床试验",
     "涨价", "提价", "扩产", "战略合作", "独家", "拟出售", "拟收购", "实控人", "控股股东",
     "终止", "合并", "股权转让", "要约收购", "分拆", "引入战投", "承诺", "问询函",
+    # 2026-12-21：行政处罚事先告知书/其他风险警示（ST 风险）也属于公司事件
+    "风险警示", "行政处罚", "虚假记载", "财务造假",
 )
 
 # 行业/盘面泛新闻词：这些只是行情播报或行业稿，被提到一次不等于我的票有事发生
@@ -1669,7 +1686,16 @@ def _watch_codes(todos: Any, observe: Any, scan: Any, limit: int = 400) -> List[
 
 
 def _news_polarity(title: str) -> str:
-    """利好 / 利空 / 中性（只看标题，给个股快讯分类，不做买卖结论）。"""
+    """利好 / 利空 / 中性（只看标题，给个股快讯分类，不做买卖结论）。
+
+    2026-12-21：与个股事件判定对齐，先识别「撤销其他风险警示/摘帽/风险解除」
+    这类利好，避免被词表里的「风险警示」误判成利空。
+    """
+    if _NEWS_RESOLVED_RE.search(title):
+        # 与个股事件一致：否认/辟谣/澄清里的「解除」是风险澄清（中性），不是利好
+        if any(word in title for word in ("澄清", "不实", "否认", "辟谣")):
+            return "中性"
+        return "利好"
     denial = next((word for word in _DENIAL_WORDS if word in title), None)
     if denial or _DENIAL_RE.search(title):
         return "利空"
@@ -1800,6 +1826,111 @@ def _stock_news(
     }
 
 
+def _merge_market_items_into_events(
+    section: Dict[str, Any], review_date: str
+) -> Dict[str, Any]:
+    """同股同日的市场快讯若已有采集事件，则并入该事件并从市场快讯列表移除。
+
+    2026-12-21 用户口径：一张票同一天同一条消息不应在两处重复展示且判定不一致。
+    这里按「股票代码 + 自然日」去重：采集事件（collected_events）保留主条，
+    命中的市场快讯 items 移到该事件的 ``market_refs``（页面折叠显示来源），
+    并在事件上带出来源与更可靠的极性。只按 same-code + same-day 匹配，避免
+    把同票不同消息误合并。
+    """
+    events = section.get("collected_events") or []
+    items = section.get("items") or []
+    if not events or not items:
+        return section
+    by_code_day: Dict[tuple, Dict[str, Any]] = {}
+    for event in events:
+        code = str(event.get("code") or "").zfill(6)
+        day = str(event.get("date") or "")[:10]
+        if code and day:
+            by_code_day[(code, day)] = event
+    kept: List[Dict[str, Any]] = []
+    removed = 0
+    for item in items:
+        day = str(item.get("published_at") or "")[:10]
+        codes = [str(code).zfill(6) for code in (item.get("codes") or []) if code]
+        hit = next((by_code_day[(c, day)] for c in codes if (c, day) in by_code_day), None)
+        if hit is None:
+            kept.append(item)
+            continue
+        refs = hit.setdefault("market_refs", [])
+        refs.append({
+            "title": item.get("title"),
+            "summary": item.get("summary"),
+            "source_label": item.get("source_label"),
+            "published_at": item.get("published_at"),
+            "url": item.get("url"),
+            "polarity": item.get("polarity"),
+            "tier": item.get("tier"),
+        })
+        # 合并来源标记，便于页面显示「含市场快讯 N 条」
+        hit["merged_market_count"] = len(refs)
+        tier = str(item.get("tier") or "")
+        if tier == "个股事件" and int(section.get("event_matched") or 0) > 0:
+            section["event_matched"] = int(section.get("event_matched") or 0) - 1
+        elif tier == "热度票" and int(section.get("hot_matched") or 0) > 0:
+            section["hot_matched"] = int(section.get("hot_matched") or 0) - 1
+        removed += 1
+    if removed:
+        section["items"] = kept
+        section["matched"] = max(0, int(section.get("matched") or 0) - removed)
+        section["merged_into_events"] = removed
+        section["merged_note"] = (
+            f"{removed} 条市场快讯与同股同日采集事件重复，已并入事件条目"
+        )
+    return section
+
+
+EVENT_REFRESH_MAX_CODES = 120
+EVENT_REFRESH_BUDGET_SECONDS = 75.0
+
+
+def _event_refresh_codes(
+    sections: Dict[str, Any], limit: int = EVENT_REFRESH_MAX_CODES
+) -> List[str]:
+    """手动刷新个股快讯时要重抓的股票：先关注对象，再今日热榜/涨停。
+
+    个股新闻是单票接口（约 1~2 秒/只），所以只刷新用户最关心的范围并设上限；
+    科创板/北交所等不进个股快讯的代码不浪费请求。
+    """
+    codes: List[str] = []
+
+    def push(value: Any) -> None:
+        text = str(value or "").strip()
+        if not (text.isdigit() and len(text) <= 6):
+            return
+        code = text.zfill(6)
+        if code.startswith(("688", "689", "4", "8", "920", "200", "900")):
+            return
+        if code not in codes:
+            codes.append(code)
+
+    for row in sections.get("todos") or []:
+        if isinstance(row, dict):
+            push(row.get("code"))
+    observe = sections.get("research_observe") or {}
+    if isinstance(observe, dict):
+        for key in ("rows", "waiting"):
+            for row in observe.get(key) or []:
+                if isinstance(row, dict):
+                    push(row.get("code"))
+    board = sections.get("hot_board") or {}
+    if isinstance(board, dict):
+        for key in ("rows", "up_rows"):
+            for row in board.get(key) or []:
+                if isinstance(row, dict):
+                    push(row.get("code"))
+    review = sections.get("market_review") or {}
+    if isinstance(review, dict):
+        for row in review.get("limit_up") or []:
+            if isinstance(row, dict):
+                push(row.get("code"))
+    return codes[:limit]
+
+
 def _stock_news_section(review_date: str, sections: Dict[str, Any]) -> Dict[str, Any]:
     """按已缓存首页的同一批关注对象和热票重算个股快讯，不重算整页。"""
     latest_trade = _latest_trade_date()
@@ -1813,7 +1944,8 @@ def _stock_news_section(review_date: str, sections: Dict[str, Any]) -> Dict[str,
         ),
         hot_codes=_hot_codes(sections.get("market_review") or {}, sections.get("hot_board") or {}),
     )
-    return _attach_stock_events(section, review_date)
+    section = _attach_stock_events(section, review_date)
+    return _merge_market_items_into_events(section, review_date)
 
 
 def _apply_stock_event_feed(section: Dict[str, Any], feed: Dict[str, Any], review_date: str) -> Dict[str, Any]:
@@ -2546,6 +2678,51 @@ def workbench_stock_news_refresh(
     return result
 
 
+@router.post("/stock-events/refresh")
+def workbench_stock_events_refresh(
+    date_str: Optional[str] = Query(default=None, alias="date"),
+) -> Dict[str, Any]:
+    """按需重抓关注对象与今日热榜/涨停的个股新闻并重建采集事件（不调用 LLM）。
+
+    个股新闻是单票接口，这里并发抓取并把范围限制在关注 + 今日热门内（约 30~60 秒）；
+    单票失败保留旧缓存；完成后只替换已缓存首页的个股快讯，不触发整页重算。
+    """
+    review_date, _fallback = _home_review_date(date_str)
+    cached = _load_json(_home_disk_path(review_date))
+    sections = cached.get("sections") if isinstance(cached, dict) else None
+    sections = sections if isinstance(sections, dict) else {}
+    codes = _event_refresh_codes(sections)
+    if not codes:
+        return {"ok": False, "as_of": review_date, "reason": "当前没有可刷新的关注或热门股票"}
+    from src.services.stock_discovery_service import refresh_stock_news_parallel
+
+    try:
+        batch = refresh_stock_news_parallel(
+            codes,
+            review_date,
+            force=True,
+            max_workers=4,
+            budget_seconds=EVENT_REFRESH_BUDGET_SECONDS,
+        )
+    except Exception as exc:  # noqa: BLE001 - 抓取失败不影响已有事件
+        logger.warning("个股快讯刷新失败 as_of=%s: %s", review_date, exc)
+        return {"ok": False, "as_of": review_date, "reason": f"刷新失败：{exc}"[:200]}
+    section = _patch_cached_stock_news(review_date)
+    if section is None:
+        section = _stock_news_section(review_date, sections)
+    result = {
+        "ok": True,
+        "as_of": review_date,
+        "requested": len(codes),
+        "refreshed": int(batch.get("refreshed") or 0),
+        "errors": (batch.get("errors") or [])[:5],
+        "remaining": int(batch.get("remaining") or 0),
+    }
+    if section is not None:
+        result["stock_news"] = section
+    return result
+
+
 class StockNewsAiRequest(BaseModel):
     date: Optional[str] = None
     force: bool = False
@@ -2956,7 +3133,7 @@ def _longterm_pool(as_of: str) -> Dict[str, Any]:
     """
     import sqlite3
 
-    from src.services.longterm_pool_service import latest_snapshot
+    from src.services.longterm_pool_service import latest_snapshot, load_spark_bars
 
     snapshot_dir = PROJECT_ROOT / "data" / "cache" / "workbench" / "longterm_pool"
     snapshot = latest_snapshot(as_of, directory=snapshot_dir)
@@ -2991,8 +3168,13 @@ def _longterm_pool(as_of: str) -> Dict[str, Any]:
                         }
         except sqlite3.Error:
             quotes = {}
+    spark = load_spark_bars(
+        [str(row.get("code") or "") for row in rows], as_of, db_path=db_path
+    )
     for row in rows:
-        row["live"] = quotes.get(str(row.get("code"))) or {}
+        code = str(row.get("code") or "")
+        row["live"] = quotes.get(code) or {}
+        row["spark_bars"] = spark.get(code.zfill(6)) or spark.get(code) or []
     out = dict(snapshot)
     out.update(
         {

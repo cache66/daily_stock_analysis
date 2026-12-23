@@ -42,7 +42,10 @@ CRITICAL_RISK_RE = re.compile(
 )
 OTHER_RISK_RE = re.compile(
     r"处罚|被罚|罚款|监管函|警示函|问询函|关注函|诉讼|仲裁|纠纷|冻结|失信|违规|"
-    r"破产|重整|债务违约|商誉减值|预亏|业绩变脸|解除.{0,6}(?:合同|订单)|终止.{0,6}(?:合同|订单)"
+    r"破产|重整|债务违约|商誉减值|预亏|业绩变脸|解除.{0,6}(?:合同|订单)|终止.{0,6}(?:合同|订单)|"
+    # 2026-12-21：其他风险警示（ST 风险）、停牌核查、虚假记载同样属于风险；
+    # 「停牌」本身不算（停牌筹划重组常见）
+    r"其他风险警示|风险警示|停牌核查|虚假记载|重大违法|强制退市"
 )
 ORDER_RE = re.compile(
     r"中标|订单|合同|供货|定点|采购|签订|签署|框架协议"
@@ -55,6 +58,11 @@ CATALYST_RE = re.compile(
 CATALYST_NEGATED_RE = re.compile(
     r"传闻|澄清|不实|否认|辟谣|全资子公司|向全资子公司|小额并购|战略合作关系|长期、稳定|"
     r"回应.{0,12}(?:传闻|借壳)|不构成重大资产重组"
+)
+# 2026-12-21：创新药/管线对外授权、许可合作类利好（如与 AbbVie 签署许可协议）
+LICENSE_CATALYST_RE = re.compile(
+    r"许可协议|对外授权|授权许可|授权.{0,16}(?:独家|开发|生产|商业化|销售)|"
+    r"独家(?:开发|生产|销售|商业化)|(?:开发|生产|商业化|销售)权利|里程碑付款|首付款"
 )
 NOISE_RE = re.compile(
     r"特大单|大单净|大单猛砸|大单突袭|大单狂扫|大单扫货|主力资金|主力动向|资金净流|资金流出|资金流入|"
@@ -207,6 +215,40 @@ def classify_event(title: str, summary: str = "") -> Dict[str, Any]:
             "event_type": "other", "event_label": "", "polarity": "中性",
             "risk_level": None, "order_amount_yi": None, "confidence": "low",
             "analysis": "",
+        }
+    license_deal = LICENSE_CATALYST_RE.search(head)
+    if license_deal and not CATALYST_NEGATED_RE.search(head):
+        if re.search(r"终止|取消|解除|失败|未获批|否决", head):
+            return {
+                "event_type": "catalyst_cancel",
+                "event_label": "利好终止",
+                "polarity": "利空",
+                "risk_level": "medium",
+                "order_amount_yi": None,
+                "confidence": "medium",
+                "catalyst_stage": "终止",
+                "analysis": "对外授权/许可终止或取消：前期预期需要下修，需核对是否已收到首付款及后续安排。",
+            }
+        if re.search(r"已完成|已收到|首付款.{0,6}(?:到账|收到)|已生效", head):
+            stage = "落地"
+        elif re.search(r"签署|签订|达成|授予", head):
+            stage = "已签署"
+        else:
+            stage = "待验证"
+        analysis = (
+            f"对外授权/许可（{stage}）：需核对合作方、授权区域（是否含大中华区）、首付款/里程碑金额、"
+            "分成比例与生效条件；标题未披露金额和到账条件前，只能按潜在利好催化看待，"
+            "不能用股价强势替代公告确认，不构成买卖建议。"
+        )
+        return {
+            "event_type": "catalyst",
+            "event_label": "授权/许可",
+            "polarity": "待验证",
+            "risk_level": None,
+            "order_amount_yi": None,
+            "confidence": "medium" if stage in ("落地", "已签署") else "low",
+            "catalyst_stage": stage,
+            "analysis": analysis,
         }
     catalyst = CATALYST_RE.search(head)
     if catalyst and not CATALYST_NEGATED_RE.search(head):
@@ -666,8 +708,9 @@ def build_events(as_of: str, *, days: int = DISPLAY_DAYS) -> Dict[str, Any]:
         "risk_codes": risk_codes,
         "counts": counts,
         "limitations": [
-            "个股快讯事件来自本地采集的个股新闻快照（data/cache/stock_news、company_news），不是全市场公告库；"
-            "未采集到的股票不出现不代表没有问题或订单。",
+            "个股快讯事件来自本地采集的个股新闻快照（data/cache/stock_news、company_news），"
+            "与「市场快讯」是两套独立采集与规则：前者按股票代码归档、覆盖近 180 天风险，后者是当日全市场快讯（东财/同花顺，按关注票匹配）；"
+            "同一条消息两处判定口径统一按本文件与 workbench._news_polarity 的词表，但未采集到的股票不出现不代表没有问题或订单。",
             "订单/合同金额只按标题提取，毛利、营收占比和回款需查公告与财报；规则分析不是买卖建议。",
             "立案/被抓等 critical 风险在近半年（180 天）采集快照内会传播到其它策略行标记；ST 股不进入个股快讯与风险码表；不会因为 AI 或技术形态而消失。",
         ],

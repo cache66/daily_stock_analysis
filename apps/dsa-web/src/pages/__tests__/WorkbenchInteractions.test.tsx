@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TrackReviewTarget, WorkbenchHome, WorkbenchMethodDetail, WorkbenchTriggerItem } from '../../api/workbench';
 
 const api = vi.hoisted(() => ({
-  getHome: vi.fn(), refreshHotBoard: vi.fn(), refreshStockNews: vi.fn(), stockNewsAi: vi.fn(), reviewTrack: vi.fn(), undoTrackReview: vi.fn(),
+  getHome: vi.fn(), refreshHotBoard: vi.fn(), refreshStockNews: vi.fn(), refreshStockEvents: vi.fn(), stockNewsAi: vi.fn(), reviewTrack: vi.fn(), undoTrackReview: vi.fn(),
   getMethods: vi.fn(), getMethod: vi.fn(), getProfile: vi.fn(), getKline: vi.fn(), getLongtermHypotheses: vi.fn(),
 }));
 const historyApiMock = vi.hoisted(() => ({ getList: vi.fn(), getDetail: vi.fn(), getMarkdown: vi.fn() }));
@@ -268,6 +268,32 @@ describe('③ 炸板', () => {
     expect(screen.getByRole('link', { name: /打开炸板后跟踪/ })).toHaveAttribute(
       'href', '/workbench/broken-followup?date=2026-11-30',
     );
+  });
+});
+
+describe('② 板块已移除与 ④ 行业涨停家数', () => {
+  it('④ 行业家数用完整行业计数，不再渲染 ② 板块卡', async () => {
+    const payload = home();
+    payload.sections.market_review = {
+      ...payload.sections.market_review!,
+      status: 'ok',
+      as_of: '2026-11-30',
+      industry_limit_up: [{ industry: '汽车零部', count: 2, share: 1 }],
+      sector_counts: {
+        汽车零部: { limit_up: 2, broken: 0 },
+        电子化学: { limit_up: 1, broken: 0 },
+        专用设备: { limit_up: 0, broken: 2 },
+      },
+      limit_up: [{ code: '002584', name: '西陇科学', industry: '电子化学' }],
+    };
+    api.getHome.mockResolvedValue(payload);
+    renderPage(<WorkbenchPage />, '/workbench?date=2026-11-30');
+    expect(await screen.findByText(/① 2026-11-30 市场怎么走/)).toBeVisible();
+    expect(screen.queryByText('② 板块')).not.toBeInTheDocument();
+    await openSection('④ 涨停');
+    const row = screen.getByRole('link', { name: '002584' }).closest('tr')!;
+    expect(row).toHaveTextContent('电子化学');
+    expect(row).toHaveTextContent('· 1 家涨停');
   });
 });
 
@@ -665,6 +691,66 @@ describe('个股快讯采集事件与风险传播', () => {
     expect(screen.queryByText('冲突样本被立案调查')).not.toBeInTheDocument();
   });
 
+  it('个股快讯可手动刷新并替换事件列表', async () => {
+    const payload = eventPayload();
+    api.getHome.mockResolvedValue(payload);
+    const refreshed = eventPayload().sections.stock_news!;
+    refreshed.collected_events = [
+      {
+        event_id: 'evt-license', code: '002317', name: '众生药业', date: '2026-11-30',
+        title: '众生药业：控股子公司与AbbVie就RAY1225项目签署许可协议', source: '证券时报网',
+        event_type: 'catalyst', event_label: '授权/许可', polarity: '待验证',
+        catalyst_stage: '已签署', confidence: 'medium',
+        analysis: '对外授权/许可（已签署）：需核对合作方、授权区域、首付款/里程碑金额。',
+      },
+      ...(refreshed.collected_events ?? []),
+    ];
+    api.refreshStockEvents.mockResolvedValue({
+      ok: true, as_of: '2026-11-30', requested: 2, refreshed: 2, errors: [], remaining: 0,
+      stock_news: refreshed,
+    });
+    renderPage(<WorkbenchPage />, '/workbench');
+    await openSection('个股快讯');
+    fireEvent.click(await screen.findByRole('button', { name: '刷新个股快讯' }));
+    await waitFor(() => expect(api.refreshStockEvents).toHaveBeenCalledWith('2026-11-30'));
+    expect(await screen.findByText('众生药业：控股子公司与AbbVie就RAY1225项目签署许可协议')).toBeVisible();
+    expect(screen.getByText('授权/许可')).toBeVisible();
+    expect(screen.getByText('已签署')).toBeVisible();
+  });
+
+  it('同一股票同一天的市场快讯并入采集事件，展示合并条数与引用原文', async () => {
+    const payload = eventPayload();
+    const stockNews = payload.sections.stock_news!;
+    stockNews.matched = 2;
+    stockNews.merged_into_events = 1;
+    stockNews.merged_note = '1 条市场快讯与同股同日采集事件重复，已并入事件条目';
+    stockNews.items = [{
+      title: '别的票市场快讯', polarity: '中性', codes: ['600519'], names: ['贵州茅台'],
+      published_at: '2026-12-18 10:00:00',
+    }];
+    stockNews.collected_events = (stockNews.collected_events ?? []).map((event) => (
+      event.event_id === 'evt-risk'
+        ? {
+            ...event,
+            merged_market_count: 1,
+            market_refs: [{
+              title: '10天5板百傲化学：12月23日起实施其他风险警示',
+              published_at: '2026-12-18 18:42:56',
+              polarity: '利空',
+              url: 'https://example.com/a',
+            }],
+          }
+        : event
+    ));
+    api.getHome.mockResolvedValue(payload);
+    renderPage(<WorkbenchPage />, '/workbench');
+    await openSection('个股快讯');
+    expect(await screen.findByText('含市场快讯 1 条')).toBeVisible();
+    expect(screen.getByText('10天5板百傲化学：12月23日起实施其他风险警示')).toBeVisible();
+    fireEvent.click(screen.getByText(/补充：市场新闻里提到关注票的消息/));
+    expect(await screen.findByText(/1 条与同股同日采集事件重复已并入事件/)).toBeVisible();
+  });
+
   it('点击 AI 分析事件后展示补充结果', async () => {
     const payload = eventPayload();
     const updated = eventPayload().sections.stock_news!;
@@ -849,6 +935,33 @@ describe('每日复盘日期与快讯', () => {
     expect(screen.getByText(/首次入选 2026-11-30/)).toBeInTheDocument();
   });
 
+  it('⑦ 长线观察支持分页并展示 30 根迷你日 K', async () => {
+    const payload = home();
+    const bars: Array<[number, number, number, number]> = Array.from({ length: 30 }, (_, i) => [
+      10 + i * 0.1, 10.2 + i * 0.1, 9.9 + i * 0.1, 10.05 + i * 0.1,
+    ]);
+    payload.sections.longterm_pool = {
+      status: 'ok', as_of: '2026-11-30', snapshot_as_of: '2026-11-30', pool_size: 20,
+      qualified_count: 28, rule_texts: [],
+      rows: Array.from({ length: 12 }, (_, i) => ({
+        code: String(600200 + i), name: `长线样本${i + 1}`, industry: '综合', score: 60 - i,
+        rank: i + 1, status: i === 0 ? 'new' : 'held', months_in_pool: i === 0 ? 1 : 2,
+        tags: [], thesis: '示例', metrics: { net_profit_yoy: 20, revenue_yoy: 10, roe: 12 },
+        live: { close: 10.5, day_pct: 1.2 }, spark_bars: bars,
+      })),
+    };
+    api.getHome.mockResolvedValue(payload);
+    renderPage(<WorkbenchPage />, '/workbench');
+    await openSection('⑦ 长线观察');
+    expect(await screen.findByText('长线样本1')).toBeInTheDocument();
+    expect(screen.getByText('第 1 / 2 页 · 共 12 只')).toBeInTheDocument();
+    const spark = screen.getAllByTestId('longterm-pool-candle-spark')[0];
+    expect(spark.getAttribute('width')).toBe('168');
+    expect(spark.getElementsByTagName('g')).toHaveLength(30);
+    fireEvent.click(screen.getByRole('button', { name: '下一页' }));
+    expect(await screen.findByText('长线样本11')).toBeInTheDocument();
+  });
+
   it('⑦ 长线池没有快照时说明原因和生成脚本，不显示旧长线列表', async () => {
     const payload = home();
     payload.sections.longterm_pool = {
@@ -859,7 +972,7 @@ describe('每日复盘日期与快讯', () => {
     renderPage(<WorkbenchPage />, '/workbench');
     await openSection('⑦ 长线观察');
     expect(await screen.findByText(/还没有长线池快照/)).toBeInTheDocument();
-    expect(screen.getByText(/池子固定12只/)).toBeInTheDocument();
+    expect(screen.getByText(/池子固定20只/)).toBeInTheDocument();
     expect(screen.queryByText('⑦ 长线变化')).not.toBeInTheDocument();
   });
 });

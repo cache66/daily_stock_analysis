@@ -100,3 +100,12 @@ def test_select_pool_respects_industry_cap():
     }
     result = pool.select_pool(metrics, cfg, None, "2026-12-18")
     assert {row["code"] for row in result["rows"]} == {"600000", "600002"}
+
+
+def test_longterm_pool_default_size_is_20():
+    """2026-12-21 用户口径：展示更多股票，池子从 12 只放宽到 20 只、仍按行业上限 2。"""
+    assert pool.DEFAULTS["pool_size"] == 20
+    cfg = pool.load_config()
+    assert cfg["pool_size"] == 20
+    assert cfg["industry_cap"] == 2
+    assert "池子20只" in " ".join(pool.rule_texts(cfg))

@@ -361,3 +361,62 @@ def test_annotate_risk_flags_is_recursive_and_keeps_risk_codes_untouched():
     assert "risk_flag" not in result["rows"][1]
     assert result["nested"]["limit_up"][0]["risk_flag"]["level"] == "critical"
     assert "risk_flag" not in result["nested"]["risk_codes"]["603578"]
+
+def test_classify_event_treats_other_risk_warning_as_risk() -> None:
+    result = events.classify_event("10天5板百傲化学：12月22日停牌 12月23日起实施其他风险警示")
+    assert result["event_type"] in {"risk", "risk_critical"}
+    assert result["polarity"] == "利空"
+    assert result["event_label"]
+    assert result["analysis"]
+
+def test_classify_event_recognizes_license_deal_catalysts() -> None:
+    titles = (
+        "众生药业：控股子公司与AbbVie就RAY1225项目签署许可协议",
+        "众生药业：控股子公司授予AbbVie多肽类GLP-1/GIP双受体激动剂在除大中华区外的全球范围内独家开发、生产及商业化销售权利",
+        "众生药业子公司众生睿创与AbbVie Inc.签署许可协议",
+    )
+    for title in titles:
+        result = events.classify_event(title)
+        assert result["event_type"] == "catalyst"
+        assert result["event_label"] == "授权/许可"
+        assert result["polarity"] == "待验证"
+        assert result["catalyst_stage"] == "已签署"
+    cancelled = events.classify_event("众生药业：终止与某公司许可协议")
+    assert cancelled["event_type"] == "catalyst_cancel"
+    assert cancelled["polarity"] == "利空"
+
+
+def test_build_events_includes_license_deal_from_company_news(tmp_path, monkeypatch):
+    company_root = tmp_path / "company_news"
+    company_root.mkdir()
+    monkeypatch.setattr(events, "STOCK_NEWS_DIR", tmp_path / "stock_news")
+    monkeypatch.setattr(events, "COMPANY_NEWS_DIR", company_root)
+    monkeypatch.setattr(events, "AI_CACHE_DIR", tmp_path / "ai")
+    monkeypatch.setattr(events, "OVERRIDES_PATH", tmp_path / "overrides.json")
+    import src.services.stock_name_index as index
+
+    monkeypatch.setattr(index, "name_of", lambda code: {"002317": "众生药业"}.get(str(code), ""))
+    (company_root / "002317.json").write_text(json.dumps({
+        "code": "002317", "status": "ok", "fetched_on": "2026-12-21",
+        "items": [
+            {
+                "title": "众生药业：控股子公司与AbbVie就RAY1225项目签署许可协议",
+                "date": "2026-12-21", "published_at": "2026-12-21 20:53:00",
+                "source": "证券时报网", "url": "",
+            },
+            {
+                "title": "众生药业：控股子公司授予AbbVie多肽类GLP-1/GIP双受体激动剂在除大中华区外的全球范围内独家开发、生产及商业化销售权利",
+                "date": "2026-12-21", "published_at": "2026-12-21 20:42:27",
+                "source": "财联社", "url": "",
+            },
+        ],
+    }, ensure_ascii=False), encoding="utf-8")
+
+    feed = events.build_events("2026-12-21")
+
+    rows = [item for item in feed["items"] if item["code"] == "002317"]
+    assert rows
+    assert rows[0]["event_type"] == "catalyst"
+    assert rows[0]["event_label"] == "授权/许可"
+    assert rows[0]["catalyst_stage"] == "已签署"
+

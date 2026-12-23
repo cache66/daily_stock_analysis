@@ -2,7 +2,7 @@
   "_comment": "长线观察池 v1（2026-12-18 用户口径）：真正的长线选股池，不是每天轮动的观察名单。月度复核：业绩连续3期正增长 + ROE门槛 + 股东户数下降 + 慢牛趋势；老成员硬门槛不破不换股，只在候选更好或破位时退出/补位。",
   "version": "longterm-pool-v1",
   "rebalance": "monthly",
-  "pool_size": 12,
+  "pool_size": 20,
   "industry_cap": 2,
   "exclude_prefixes": [
     "688",

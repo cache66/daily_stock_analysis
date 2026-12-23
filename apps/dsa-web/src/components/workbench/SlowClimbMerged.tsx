@@ -118,11 +118,31 @@ function sortRows(rows: WorkbenchSlowClimbRow[], key: SortKey): WorkbenchSlowCli
 
 function Metric({ label, value }: { label: string; value: string }) {
   return (
-    <span className="inline-flex shrink-0 items-baseline whitespace-nowrap">
+    <span className="inline-flex items-baseline whitespace-nowrap">
       <span className="text-muted-foreground">{label}</span>{' '}
-      <span className="ml-1 font-medium tabular-nums text-foreground">{value}</span>
+      <span className="font-medium tabular-nums text-foreground">{value}</span>
     </span>
   );
+}
+
+/**
+ * 指标网格（2026-12-21 用户口径：营收 与下一行上涨 靠齐，其他类似）：
+ * 每行 6 列，列起点对齐；手机端 2 列，避免超宽。
+ */
+function MetricRow({ tag, children }: { tag: string; children: ReactNode }) {
+  return (
+    <div className="flex items-baseline gap-2">
+      <span className="w-8 shrink-0 text-[11px] font-medium text-muted-foreground">{tag}</span>
+      <div className="grid min-w-0 flex-1 grid-cols-2 gap-x-3 gap-y-1 sm:grid-cols-3 lg:grid-cols-6">
+        {children}
+      </div>
+    </div>
+  );
+}
+
+/** 网格里可能缺指标：占位保持后续列对齐。 */
+function MetricCell({ children }: { children: ReactNode }) {
+  return <span className="min-w-0">{children}</span>;
 }
 
 function RowMetrics({ row }: { row: WorkbenchSlowClimbRow }) {
@@ -144,55 +164,62 @@ function RowMetrics({ row }: { row: WorkbenchSlowClimbRow }) {
   );
   return (
     <div className="mt-2 space-y-1 text-xs leading-5">
-      <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
-        <span className="w-8 shrink-0 text-[11px] font-medium text-muted-foreground">业绩</span>
+      <MetricRow tag="业绩">
         {f.report_period ? (
           <>
-            <span className="whitespace-nowrap text-muted-foreground">{f.report_period}</span>
-            <Metric label="营收" value={`${signed(f.revenue_yoy_pct)}%`} />
-            <Metric label="净利同比" value={`${signed(f.net_profit_yoy_pct)}%`} />
-            <Metric label="ROE" value={`${num(f.roe_pct, 2)}%`} />
-            {f.net_profit_yi != null ? <Metric label="净利" value={`${num(f.net_profit_yi, 2)} 亿`} /> : null}
-            {f.dividend_yield_pct != null ? <Metric label="股息" value={`${num(f.dividend_yield_pct, 2)}%`} /> : null}
+            <MetricCell><Metric label="报告期" value={f.report_period} /></MetricCell>
+            <MetricCell><Metric label="营收" value={`${signed(f.revenue_yoy_pct)}%`} /></MetricCell>
+            <MetricCell><Metric label="净利同比" value={`${signed(f.net_profit_yoy_pct)}%`} /></MetricCell>
+            <MetricCell><Metric label="ROE" value={`${num(f.roe_pct, 2)}%`} /></MetricCell>
+            <MetricCell>{f.net_profit_yi != null ? <Metric label="净利" value={`${num(f.net_profit_yi, 2)} 亿`} /> : null}</MetricCell>
+            <MetricCell>{f.dividend_yield_pct != null ? <Metric label="股息" value={`${num(f.dividend_yield_pct, 2)}%`} /> : null}</MetricCell>
           </>
         ) : (
-          <span className="text-muted-foreground">财报缺失或未披露</span>
+          <MetricCell><span className="text-muted-foreground">财报缺失或未披露</span></MetricCell>
         )}
-      </div>
+      </MetricRow>
       {slow ? (
-        <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
-          <span className="w-8 shrink-0 text-[11px] font-medium text-muted-foreground">小涨</span>
-          <Metric label="20日" value={`${signed(slow.chg20_pct)}%`} />
-          {upDays != null ? <Metric label="上涨" value={`${upDays}/${days} 天`} /> : null}
-          {slow.max_pullback_pct != null ? (
-            <Metric
-              label="最大回撤"
-              value={`${signed(slow.max_pullback_pct)}%${slow.recovery_days != null ? `（${slow.recovery_days} 日收回）` : ''}`}
-            />
-          ) : null}
-          {slow.from_high_pct != null ? <Metric label="距高" value={`${signed(slow.from_high_pct)}%`} /> : null}
-          {stage || phase ? <span className="whitespace-nowrap text-muted-foreground">{[stage, phase].filter(Boolean).join(' · ')}</span> : null}
-          {slow.nmc_yi != null ? <Metric label="流通" value={`${num(slow.nmc_yi)} 亿`} /> : null}
-        </div>
+        <MetricRow tag="小涨">
+          <MetricCell><Metric label="20日" value={`${signed(slow.chg20_pct)}%`} /></MetricCell>
+          <MetricCell>{upDays != null ? <Metric label="上涨" value={`${upDays}/${days} 天`} /> : null}</MetricCell>
+          <MetricCell>
+            {slow.max_pullback_pct != null ? (
+              <Metric
+                label="最大回撤"
+                value={`${signed(slow.max_pullback_pct)}%${slow.recovery_days != null ? `（${slow.recovery_days} 日收回）` : ''}`}
+              />
+            ) : null}
+          </MetricCell>
+          <MetricCell>{slow.from_high_pct != null ? <Metric label="距高" value={`${signed(slow.from_high_pct)}%`} /> : null}</MetricCell>
+          <MetricCell>
+            {stage || phase ? <span className="whitespace-nowrap text-muted-foreground">{[stage, phase].filter(Boolean).join(' · ')}</span> : null}
+          </MetricCell>
+          <MetricCell>{slow.nmc_yi != null ? <Metric label="流通" value={`${num(slow.nmc_yi)} 亿`} /> : null}</MetricCell>
+        </MetricRow>
       ) : null}
       {hasDefense ? (
-        <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
-          <span className="w-8 shrink-0 text-[11px] font-medium text-muted-foreground">防守</span>
-          {!slow && p.ret20_pct != null ? <Metric label="20日涨幅" value={`${signed(p.ret20_pct)}%`} /> : null}
-          {p.win_rate_pct != null ? (
-            <Metric
-              label="抗跌率"
-              value={`${num(p.win_rate_pct)}%${p.down_days ? `（${p.win_days ?? 0}/${p.down_days}）` : ''}`}
-            />
-          ) : null}
-          {p.excess20_pp != null ? <Metric label="20日超额" value={`${signed(p.excess20_pp)}pp`} /> : null}
-          {p.max_dd60_pct != null ? <Metric label="60日回撤" value={`${signed(p.max_dd60_pct)}%`} /> : null}
-          {p.vol60_pct != null ? <Metric label="波动" value={`${num(p.vol60_pct)}%`} /> : null}
-          {p.amount20_yi != null ? <Metric label="20日均额" value={`${num(p.amount20_yi, 2)} 亿`} /> : null}
-        </div>
+        <MetricRow tag="防守">
+          <MetricCell>
+            {!slow && p.ret20_pct != null ? (
+              <Metric label="20日涨幅" value={`${signed(p.ret20_pct)}%`} />
+            ) : null}
+          </MetricCell>
+          <MetricCell>
+            {p.win_rate_pct != null ? (
+              <Metric
+                label="抗跌率"
+                value={`${num(p.win_rate_pct)}%${p.down_days ? `（${p.win_days ?? 0}/${p.down_days}）` : ''}`}
+              />
+            ) : null}
+          </MetricCell>
+          <MetricCell>{p.excess20_pp != null ? <Metric label="20日超额" value={`${signed(p.excess20_pp)}pp`} /> : null}</MetricCell>
+          <MetricCell>{p.max_dd60_pct != null ? <Metric label="60日回撤" value={`${signed(p.max_dd60_pct)}%`} /> : null}</MetricCell>
+          <MetricCell>{p.vol60_pct != null ? <Metric label="波动" value={`${num(p.vol60_pct)}%`} /> : null}</MetricCell>
+          <MetricCell>{p.amount20_yi != null ? <Metric label="20日均额" value={`${num(p.amount20_yi, 2)} 亿`} /> : null}</MetricCell>
+        </MetricRow>
       ) : null}
       {businessReasons.length > 0 ? (
-        <p className="pl-12 text-[11px] leading-5 text-muted-foreground">业绩未通过：{businessReasons.join('；')}</p>
+        <p className="text-[11px] leading-5 text-muted-foreground sm:pl-10">业绩未通过：{businessReasons.join('；')}</p>
       ) : null}
     </div>
   );

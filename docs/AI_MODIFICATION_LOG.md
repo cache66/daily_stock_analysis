@@ -2,6 +2,54 @@
 
 本文件保留已有工作台变更记录；个人策略的详细变更记在 `个人策略文档/个人策略修改记录.md`，不再复述旧规划的阅读顺序与施工状态。
 
+## 2026-12-23 每日复盘移除 ② 板块卡
+
+- 背景：用户反馈 ② 板块「感觉没有什么用，只是展示板块、没有排序、什么信息都获取不到」，并问是否要展示今日热点板块。
+- 核查：12-23 复盘缓存里 ② 仅 10 行且 10/10 板块涨幅为负（汽车零部 -2.45%、通信设备 -3.77%、半导体 -3.54% 等）；当日真实领涨的银行 +1.18%、保险 +1.12% 因无涨停不在表内。`_sector_moves` 只统计涨停/炸板池行业并按 `(limit_up, broken)` 取前 10；今日热榜已有概念集中度（信创×28 等）与 AI 归纳，单开「热点板块」会重复。
+- 改动：`apps/dsa-web/src/pages/WorkbenchPage.tsx` 删除 ② `ReviewSection`（id=sectors）；④ 涨停行业家数改用复盘载荷 `sector_counts` 的完整行业计数（旧快照无该字段退回 `industry_limit_up`）；`apps/dsa-web/src/api/workbench.ts` 的 `WorkbenchMarketReview` 补可选 `sector_counts` 类型；`WorkbenchInteractions.test.tsx` 新增回归用例（② 不渲染、④ 显示完整行业家数）。
+- 验证：`npx vitest run src/pages/__tests__/WorkbenchInteractions.test.tsx` 52 passed；`npm run lint` 0 error（2 个既有 warning）、`npm run build` 通过；受影响后端回归 76 passed。
+- 限制 / 回滚：后端复盘仍输出 `sectors` 兼容旧客户端（未改 `_sector_moves`、涨停/炸板池或缓存 schema）；回滚 = 恢复 `WorkbenchPage.tsx` 的 ② 区块与 `industryLimitUp` 取值，并撤销类型、测试与文档改动。
+
+## 2026-12-21 个股快讯支持手动刷新，新增授权/许可利好催化
+
+- 背景：用户问「个股快讯 是否需要刷新功能，我看 众生药业 有利好」。核查：个股快讯（采集事件）此前没有刷新入口，只有市场快讯折叠里的「刷新快讯」（只重抓当日全市场快讯）；众生药业 12-21 20:42~22:45 的「控股子公司与 AbbVie 就 RAY1225 项目签署许可协议 / 授予 AbbVie GLP-1/GIP 双受体激动剂全球独家开发、生产及商业化销售权利」晚于夜间个股新闻采集（20:07），且原 `classify_event` 只认增资/并购/控制权，许可协议会被归为 `other` 或不准确落入订单类。
+- 后端刷新：`src/services/stock_discovery_service.py` 新增 `refresh_stock_news_parallel`（与夜间串行 `refresh_stock_news` 共用 `fetch_stock_news` 与滚动合并缓存，线程池并发、预算截断、单票失败只记告警）；`api/v1/endpoints/workbench.py` 新增 `_event_refresh_codes`（待办 → 观察 rows/waiting → 热榜 rows/up_rows → 涨停，去重、跳过科创板/北交所）与 `POST /api/v1/workbench/stock-events/refresh`（最多 120 只 / 75 秒预算 / 4 并发，重建事件并仅替换首页缓存中的个股快讯，不整页重算）。
+- 事件规则：`src/services/stock_event_service.py` 新增 `LICENSE_CATALYST_RE`（许可协议/对外授权/授权许可/独家开发/商业化销售权利/里程碑付款/首付款），在订单规则前判为 `catalyst`（event_label 授权/许可，polarity 待验证，stage 已签署/落地/待验证，披露金额与到账条件前不直接当确定性业绩）；终止/取消记为 `catalyst_cancel`（利好终止/利空）。
+- 前端：`api/workbench.ts` 新增 `refreshStockEvents`（180 秒超时）；`StockEventNews.tsx` 在事件头部与空态增加「刷新个股快讯」按钮，显示刷新中/部分失败/预算截断提示，成功后用返回的 `stock_news` 替换分区。
+- 验证：后端 `tests/test_stock_event_service.py`、`tests/test_workbench_stock_news.py`、`tests/test_stock_discovery_service.py` 共 39 项通过（新增许可协议分类、company_news 构建、刷新候选优先级、刷新端点、并行刷新去重/失败汇总 5 项）；前端 `WorkbenchInteractions.test.tsx` 51 项通过（新增刷新个股快讯用例）；`npm run lint` 0 error、`npm run build` 通过；实测单票 002317 1.77s，4 只并发 2.54s；重建 `home_20261221.json` 后众生药业事件进入个股快讯（`catalyst`/授权/许可/待验证/已签署，58 条事件、利好催化 24 条）。
+- 限制 / 回滚：刷新只覆盖关注对象与今日热榜/涨停（最多 120 只，超出或预算用尽会提示「剩余 N 只未刷新」并继续在后台完成已提交任务），不是全市场新闻库；不做 AI 评估（仍需点「AI 分析事件」）。回滚 = 移除新端点与前端按钮、`refresh_stock_news_parallel` 与 `LICENSE_CATALYST_RE` 分支，恢复旧事件分类与事件列表。
+
+## 2026-12-21 市场快讯与个股事件极性统一、同股同日重复合并
+
+- 背景：用户反馈「市场快讯」里的百傲化学是中性、「个股快讯」里的百傲化学是利空，并问两个功能是否类似、是否适合合并。核查：前一天 10 天 5 板百傲化学「收到大连证监局行政处罚事先告知书」进了采集事件（`risk`/利空）；当天 18:42 的「12月22日停牌 12月23日起实施其他风险警示」进入市场快讯，而 `_news_polarity` 只看标题、词表缺「风险警示/行政处罚」等 → 判中性；两条是同一件事的不同标题，分属两套新闻源（市场快讯 = 当日全市场快讯按关注票过滤；个股快讯 = 本地按票归档的个股新闻，180 天风险窗口）。
+- 后端：`api/v1/endpoints/workbench.py` 的 `_BEARISH_WORDS` / `_STOCK_EVENT_WORDS` 补「风险警示/行政处罚/停牌核查/虚假记载/财务造假/留置/被抓/逮捕/刑拘/监管函/问询函/关注函/重大违法/强制退市」；新增 `_NEWS_RESOLVED_RE`（与 `stock_event_service.RISK_RESOLVED_RE` 对齐）在词表判断前识别撤销/解除/摘帽（含澄清/不实/否认/辟谣时判中性）；新增 `_merge_market_items_into_events`，按「股票代码 + 自然日」把与采集事件重复的市场快讯并入事件 `market_refs` 并标 `merged_market_count`，`matched` 同步扣除，首页构建与 `_stock_news_section` 刷新都走该合并；`src/services/stock_event_service.py` 的 `OTHER_RISK_RE` 补「其他风险警示/风险警示/停牌核查/虚假记载/重大违法/强制退市」，limitations 说明两轨口径。
+- 前端：`api/workbench.ts` 类型补 `market_refs` / `merged_market_count` / `merged_into_events` / `merged_note`；`StockEventNews.tsx` 事件卡片显示「含市场快讯 N 条」并列出引用标题/时间；`WorkbenchPage.tsx` 市场快讯统计追加「N 条与同股同日采集事件重复已并入事件」，合并后列表为空时给出对应提示。
+- 验证：`tests/test_workbench_stock_news.py` + `tests/test_stock_event_service.py` 新增 3 例（百傲标题两处均利空、停牌筹划资产中性、撤销风险警示利好；同股同日合并；其他风险警示分类），与 `test_stock_news_filter.py` / `test_workbench_hot_board_refresh.py` 共 38 项通过；前端 WorkbenchInteractions 50 项通过；重建 `home_20261221.json`：`merged_into_events=1`，603360 采集事件 `market_refs` 带出「12月23日起实施其他风险警示」且极化为利空、市场快讯列表不再重复展示。
+- 限制 / 回滚：两轨不合并成一个功能（市场快讯是当日全市场按关注票过滤、可按按钮刷新；个股快讯是 180 天按票归档事件）；去重只按 same-code + same-day，同股同日不同事件仍会分别展示但不再跨轨重复；回滚 = 移除 `_merge_market_items_into_events` 调用与前端引用展示，词表回退即可恢复旧极性。
+
+## 2026-12-21 长线观察池扩到 20 只、补 30 根迷你日 K 与分页
+
+- 背景：用户问「小涨连绵 · 逆势慢牛」与「长线观察」是否重复，并反馈长线观察展示不全、没有日 K、不够友好，希望多展示一些股票并分页。重叠实测（12-18）：长线池 12 只与小涨池 100 只交集 4 只（601918、603883 为小涨连绵；002468、603939 为逆势慢牛/弱市防守）；与新扩到 20 只后交集 7 只（+002293、600060、603939 等）。两者是不同口径：小涨连绵/逆势慢牛是「当下形态 + 弱市防守资格」的每日名单，长线池是「业绩 3 期正增长 + ROE≥8% + 户数下降 + 站上 MA120」的月度池子，重叠票只是同时满足两种观察口径。
+- 后端：`config/longterm_pool.json` 与 `src/services/longterm_pool_service.py::DEFAULTS` 的 `pool_size` 12→20（`industry_cap` 仍 2、月度复核与保留老成员规则不变）；新增 `SPARK_BARS_POINTS=30` 与 `load_spark_bars(codes, as_of)`（从 `stock_daily` 读近 30 根复权 OHLC，用 `adjusted_ohlc` 复用）；`api/v1/endpoints/workbench.py::_longterm_pool` 给每个 row 补 `spark_bars`（`db_path` 传入已校验的本地库路径）。
+- 前端：`WorkbenchPage.tsx` ⑦ 长线观察行内加 `CandleSparkline`（testId `longterm-pool-candle-spark`，30 根）；新增 `longtermPoolPage` 状态与 `LONGTERM_POOL_PAGE_SIZE=10`，用现有 `ListPager` 分页；`PeerListKey` 增加 `longterm_pool`，跨名单标「也在长线池」；空快照文案「池子固定20只」；`api/workbench.ts` 行类型补 `spark_bars`。`tests/test_longterm_pool.py` 增扩池断言、`tests/test_workbench_longterm_pool.py` 增 30 根日 K 用例、`WorkbenchInteractions.test.tsx` 增「分页 + 30 根日 K」用例并更新「池子固定20只」。
+- 验证：`test_longterm_pool.py` + `test_workbench_longterm_pool.py` 8 项通过；`WorkbenchInteractions.test.tsx` 49 项通过；lint 0 error（2 个既有 warning）、build 通过；`build_longterm_pool.py --as-of 2026-12-18 --force` 重算 `qualified=28 pool=20/20`，12-18 首页缓存行 20 只、`spark_bars` 全部 30 根。
+- 限制 / 回滚：`spark_bars` 只画图形，不改选股门槛与评分；池子扩到 20 只后行业上限 2 仍保留，合格候选 28 只中银行等重复行业会被跳过；回滚 = `pool_size` 改回 12、移除 `spark_bars`/分页/`longterm_pool` peer 标签并恢复文案「固定12只」。
+
+## 2026-12-21 迷你日 K 放宽到近 30 个交易日
+
+- 需求：用户反馈指标改成网格后迷你日 K 显示太少，「能否显示 30 个交易日」。
+- 后端：`scripts/scan_triggers.py::SPARK_BARS_POINTS = 30`（覆盖全部触发组 `_spark_bars`）；`src/services/strong_watch_service.py::SPARK_BARS_POINTS = 30`（观察名单与领涨参照）；`src/services/defensive_moat_service.py` 新增 `SPARK_BARS_POINTS = 30`，`load_spark_bars` 与 `spark_dates = metric_dates[-SPARK_BARS_POINTS:]` 同步（防守主榜/相对强势/固定观察）。`METRIC_BARS = 61` 原本足够 30 根，无需扩大窗口。
+- 前端：`Sparklines.tsx::CandleSparkline` 宽度桌面 112→168px、compact 手机 72→108px，aria 改「近 30 个交易日 K 线」；`api/workbench.ts` 类型注释同步。
+- 测试 / 数据：`tests/test_strong_watch.py::_make_db` 夹具从 27 天扩到 35 个交易日（否则 30 根断言拿不到足量数据）；后端三组测试 91 项通过；用新逻辑重建 12-18 `scan_20261218.json`、`snapshot_20261218.json`、`strong_20261218.json` 与 `home_20261218.json`，实测 strong 12+12、slow 124、trigger_scan 289 行 `spark_bars` 均 30 根。
+- 回滚：四处 `SPARK_BARS_POINTS` 改回 20、`load_spark_bars`/`spark_dates` 切片改回 `[-20:]`，前端宽度与 aria 文案恢复 112/72 与「近 20 个交易日 K 线」即可；不改策略阈值或筛选逻辑。
+
+## 2026-12-21 小涨连绵 · 逆势慢牛指标对齐
+
+- 需求：用户反馈「业绩 营收 与下一行 上涨 靠齐，其他类似」。原 `SlowClimbMerged.tsx` 的 `RowMetrics` 用 `flex-wrap` + `gap-x-4`，各行列宽随内容变化，列起点无法对齐；报告期是裸 span，与其它指标不同款。
+- 改动：`apps/dsa-web/src/components/workbench/SlowClimbMerged.tsx` 新增 `MetricRow`（左侧固定 `w-8` 标签 + `grid` 主体 `grid-cols-2 sm:grid-cols-3 lg:grid-cols-6`）与 `MetricCell`（空占位保持列位置），业绩/小涨/防守三行各 6 格，跨行同列起点对齐；报告期改为 `Metric label="报告期" value={report_period}`；`Metric` 标签与数值之间保留空格文本（测试按文本断言 `净利同比 +50.00%`）；「业绩未通过」缩进改为 `sm:pl-10`，移动端不挤压；标签 `whitespace-nowrap` 防折行。
+- 验证：`npx vitest run src/pages/__tests__/WorkbenchInteractions.test.tsx` 48 项通过；`npm run lint` 0 error（2 个既有 warning）；`npm run build` 通过。
+- 限制 / 回滚：只调整展示层（列对齐与标签样式），不改数据、排序、筛选或文案；超大值（如 20 日超额位数多）仍可能接近列宽，由 `gap-x-3` 保证最小间距。回滚 = 恢复 `RowMetrics` 原来的 `flex flex-wrap gap-x-4` 结构与报告期裸 span 即可。
+
 ## 2026-12-21 聚焦池飙升榜识别修复、权重调整与降级标注
 
 - 背景：用户反馈每日复盘 ⑥ 聚焦池「感觉没有什么用」。回测 11-27~12-17（15 个交易日）聚焦池 12 只 T+1/T+3/T+5 相对全市场中位超额 `+1.14 / -0.21 / -2.34pp`，与热榜前 20 的 `+1.01 / -0.17 / -2.78pp` 几乎一致；根因：① `WEIGHTS` 注意力合计 68 分（结构仅 12），排序等于热榜复制；② `_index_hot` 读 `up_rows` 里不存在的 `up_rank`，24 分有效权重从未触发（24 个快照两榜交集恒 0）；③ 聚焦池自身未剔除北交所/科创板，6/300 行被 API 事后丢弃（今日第 12 名 688058 宝兰德）。另 `lhb/limit_up/structure` 为 0 的周末快照仍输出 `status=ok`。

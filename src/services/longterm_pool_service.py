@@ -12,7 +12,7 @@
 4. 图形：收盘站上 MA120、近 12 个月月线正收益占比 ≥ 50%、12 个月涨幅 0%~80%、
    250 日最大回撤 ≤ 30%；近 20 日符合小涨连绵形态的加 5 分并打标签。
 
-排序按业绩 40 + 筹码 25 + 趋势 35（小涨连绵含在趋势里）；池子固定 12 只、
+排序按业绩 40 + 筹码 25 + 趋势 35（小涨连绵含在趋势里）；池子固定 20 只（2026-12-21 从 12 只放宽）、
 同一行业最多 2 只。只读本地数据：``stock_daily``、``earnings_events/events.db``、
 ``data/cache/gdfx/gdhs_*.csv``（股东户数）和 ``free_analyse_*.csv``（十大流通股东）。
 """
@@ -28,6 +28,8 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import pandas as pd
+
+from .adjusted_ohlc import adjusted_ohlc_exprs, stock_daily_columns
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = PROJECT_ROOT / "config" / "longterm_pool.json"
@@ -60,7 +62,7 @@ _REPORT_LAG_DAYS = {"0331": 35, "0630": 65, "0930": 35, "1231": 120}
 DEFAULTS: Dict[str, Any] = {
     "version": "longterm-pool-v1",
     "rebalance": "monthly",
-    "pool_size": 12,
+    "pool_size": 20,
     "industry_cap": 2,
     "exclude_prefixes": ["688", "689", "8", "4", "920", "900", "200"],
     "min_bars": 250,
@@ -739,6 +741,60 @@ def build_snapshot(
             "池子按月复核，成员未破硬门槛不因单日涨跌换股；不构成买卖建议",
         ],
     }
+
+
+SPARK_BARS_POINTS = 30  # 长线池列表迷你日 K 根数（2026-12-21 用户口径：近 30 个交易日）
+
+
+def load_spark_bars(
+    codes: Sequence[str],
+    as_of: str,
+    db_path: Optional[Path] = None,
+) -> Dict[str, List[List[float]]]:
+    """给长线池行补近 30 根复权 OHLC（列表迷你日 K）；读不到就空着。"""
+    wanted = sorted({str(code).zfill(6) for code in codes if code})
+    if not wanted:
+        return {}
+    path = Path(db_path or DB_PATH)
+    if not path.is_file():
+        return {}
+    placeholders = ",".join("?" for _ in wanted)
+    try:
+        with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as conn:
+            exprs = adjusted_ohlc_exprs(stock_daily_columns(conn))
+            rows = conn.execute(
+                f"""
+                select code, {exprs['open_expr']} as open, {exprs['high_expr']} as high,
+                       {exprs['low_expr']} as low, {exprs['close_expr']} as close
+                from (
+                    select code, date, open, close, high, low, close_adj, high_adj, low_adj,
+                           row_number() over (partition by code order by date desc) as rn
+                    from stock_daily
+                    where code in ({placeholders}) and date <= ? and close > 0
+                )
+                where rn <= ?
+                order by code, date
+                """,
+                (*wanted, as_of, SPARK_BARS_POINTS),
+            ).fetchall()
+    except sqlite3.Error as exc:  # noqa: BLE001 - 迷你日 K 缺失不影响列表
+        import logging
+
+        logging.getLogger(__name__).warning("longterm pool spark load failed: %s", exc)
+        return {}
+    bars: Dict[str, List[List[float]]] = {}
+    for code, open_, high, low, close in rows:
+        values = [_num(open_), _num(high), _num(low), _num(close)]
+        if any(value is None or value <= 0 for value in values):
+            continue
+        open_value, high_value, low_value, close_value = values
+        bars.setdefault(str(code), []).append([
+            round(open_value, 2),
+            round(max(high_value, open_value, close_value), 2),
+            round(min(low_value, open_value, close_value), 2),
+            round(close_value, 2),
+        ])
+    return bars
 
 
 def snapshot_path(as_of: str, directory: Optional[Path] = None) -> Path:

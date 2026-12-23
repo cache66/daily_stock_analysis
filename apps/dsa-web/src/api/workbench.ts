@@ -121,7 +121,7 @@ export type WorkbenchStrongRow = {
   hot_board?: string | null;
   hot_rank?: number | null;
   hot_keyword?: string | null;
-  /** 近 20 个交易日 OHLC，[open, high, low, close] */
+  /** 近 30 个交易日 OHLC，[open, high, low, close] */
   spark_bars?: Array<[number, number, number, number]>;
 };
 
@@ -505,6 +505,8 @@ export type WorkbenchMarketReview = {
   broken: WorkbenchReviewItem[];
   industry_limit_up: Array<{ industry: string; count: number; share: number }>;
   industry_broken: Array<{ industry: string; count: number; share: number }>;
+  /** 完整行业计数：{ 行业: { limit_up, broken } }（含只有炸板的行业）；旧快照可能没有 */
+  sector_counts?: Record<string, { limit_up: number; broken: number }>;
   sectors: WorkbenchSectorRow[];
   limitations: string[];
 };
@@ -827,6 +829,17 @@ export type WorkbenchStockEvent = {
   ai_generated_at?: string | null;
   /** 同一股票同类型重复报道合并后的条数（保留最新一条） */
   merged_count?: number;
+  /** 同股同日被并入本事件的市场快讯条数（市场快讯列表不再重复展示） */
+  merged_market_count?: number;
+  market_refs?: Array<{
+    title?: string | null;
+    summary?: string | null;
+    source_label?: string | null;
+    published_at?: string | null;
+    url?: string | null;
+    polarity?: string | null;
+    tier?: string | null;
+  }>;
 };
 
 export type WorkbenchStockNews = {
@@ -845,6 +858,9 @@ export type WorkbenchStockNews = {
   /** 被判为边角（行业盘面/泛提及）而隐藏的条数 */
   hidden_count?: number;
   hidden?: WorkbenchStockNewsItem[];
+  /** 与同股同日采集事件重复、已并入事件条目的市场快讯数 */
+  merged_into_events?: number;
+  merged_note?: string | null;
   items: WorkbenchStockNewsItem[];
   /** 采集股票里的事件（立案/被抓/订单/大单），独立于市场快讯 items */
   collected_events?: WorkbenchStockEvent[];
@@ -1478,6 +1494,8 @@ export type WorkbenchLongtermPoolRow = {
     institution_holder_count?: number | null;
   };
   live?: { date?: string; close?: number | null; day_pct?: number | null };
+  /** 近 30 个交易日复权 OHLC（列表迷你日 K） */
+  spark_bars?: Array<[number, number, number, number]>;
 };
 
 export type WorkbenchLongtermPool = {
@@ -2090,6 +2108,21 @@ export const workbenchApi = {
   }> {
     const { data } = await apiClient.post('/api/v1/workbench/stock-news/refresh', null, {
       params: { ...(date ? { date } : {}) },
+    });
+    return data;
+  },
+
+  /** 按需重抓关注对象与今日热榜/涨停的个股新闻并重建采集事件（不做 AI） */
+  async refreshStockEvents(
+    date?: string,
+  ): Promise<{
+    ok: boolean; as_of?: string; requested?: number; refreshed?: number; remaining?: number;
+    errors?: string[]; reason?: string; stock_news?: WorkbenchStockNews;
+  }> {
+    const { data } = await apiClient.post('/api/v1/workbench/stock-events/refresh', null, {
+      params: { ...(date ? { date } : {}) },
+      // 逐只抓取 + 并发约 30~60 秒；给足超时避免前端先断
+      timeout: 180000,
     });
     return data;
   },

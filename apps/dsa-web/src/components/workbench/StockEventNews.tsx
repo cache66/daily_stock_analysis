@@ -6,6 +6,7 @@ import { isStStockName, safeUrl } from '../../pages/workbenchDisplay';
 import { ListPager } from './ListPager';
 
 const PAGE_SIZE = 10;
+const REFRESH_TITLE = '重抓关注对象与今日热榜/涨停的个股新闻并重建事件（约 30~60 秒，不做 AI 评估）';
 
 type Filter = 'all' | 'critical' | 'catalyst' | 'order' | 'risk' | 'cancel';
 
@@ -62,6 +63,7 @@ export function StockEventNews({
   const [filter, setFilter] = useState<Filter>('all');
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const events = useMemo(
@@ -93,16 +95,49 @@ export function StockEventNews({
   const covered = ai?.covered ?? 0;
   const needsAi = events.length > 0 && (ai?.status !== 'ready' || covered < eligible);
 
+  const runRefresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    setError(null);
+    try {
+      const result = await workbenchApi.refreshStockEvents(day || undefined);
+      if (result.stock_news) onUpdated?.(result.stock_news);
+      if (!result.ok) {
+        setError(result.reason || '个股快讯刷新失败');
+      } else if ((result.errors?.length ?? 0) > 0) {
+        setError(`部分股票抓取失败：${result.errors!.slice(0, 2).join('；')}`);
+      } else if ((result.remaining ?? 0) > 0) {
+        setError(`本轮已刷新 ${result.refreshed ?? 0} 只，剩余 ${result.remaining} 只受时间预算限制未刷新`);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '个股快讯刷新失败');
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
   if (!section) return null;
   if (events.length === 0) {
     return (
       <div className="mb-3 rounded-md border border-border/60 px-3 py-2 text-xs text-muted-foreground">
-        <span className="font-medium text-foreground">采集股票事件</span>
-        <span className="ml-2">
-          {section.collected_status === 'error'
-            ? (section.collected_reason || '事件快讯生成失败')
-            : '本次采集的股票快讯里没有识别到立案/被抓/订单/大单事件。'}
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-medium text-foreground">采集股票事件</span>
+          <span>
+            {section.collected_status === 'error'
+              ? (section.collected_reason || '事件快讯生成失败')
+              : '本次采集的股票快讯里没有识别到立案/被抓、订单/大单、授权/许可等事件。'}
+          </span>
+          <button
+            type="button"
+            onClick={() => void runRefresh()}
+            disabled={refreshing}
+            title={REFRESH_TITLE}
+            className="ml-auto rounded border border-input px-2 py-0.5 text-xs hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {refreshing ? '刷新中…' : '刷新个股快讯'}
+          </button>
+        </div>
+        {error ? <p role="alert" className="mt-1 text-xs text-danger">{error}</p> : null}
       </div>
     );
   }
@@ -143,20 +178,31 @@ export function StockEventNews({
           {catalystCount > 0 ? ` · 利好催化 ${catalystCount}` : ''}
           {orderCount > 0 ? ` · 订单/大单 ${orderCount}` : ''}
         </span>
-        {needsAi ? (
+        <div className="ml-auto flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => void runAi()}
-            disabled={loading}
-            className="ml-auto rounded border border-input px-2 py-0.5 text-xs text-primary hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+            onClick={() => void runRefresh()}
+            disabled={refreshing || loading}
+            title={REFRESH_TITLE}
+            className="rounded border border-input px-2 py-0.5 text-xs hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {loading
-              ? 'AI 分析中…'
-              : covered > 0 && covered < eligible
-                ? `AI 补齐事件（${eligible - covered}）`
-                : `AI 分析事件（${eligible}）`}
+            {refreshing ? '刷新中…' : '刷新个股快讯'}
           </button>
-        ) : null}
+          {needsAi ? (
+            <button
+              type="button"
+              onClick={() => void runAi()}
+              disabled={loading || refreshing}
+              className="rounded border border-input px-2 py-0.5 text-xs text-primary hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {loading
+                ? 'AI 分析中…'
+                : covered > 0 && covered < eligible
+                  ? `AI 补齐事件（${eligible - covered}）`
+                  : `AI 分析事件（${eligible}）`}
+            </button>
+          ) : null}
+        </div>
       </div>
 
       {events.length > 0 ? (
@@ -223,6 +269,14 @@ export function StockEventNews({
                       {(event.merged_count ?? 0) > 1 ? (
                         <span className="text-muted-foreground">合并 {event.merged_count} 条</span>
                       ) : null}
+                      {(event.merged_market_count ?? 0) > 0 ? (
+                        <span
+                          className="text-muted-foreground"
+                          title={event.market_refs?.map((ref) => `${ref.published_at?.slice(11, 16) ?? ''} ${ref.title ?? ''}`).join('\n')}
+                        >
+                          含市场快讯 {event.merged_market_count} 条
+                        </span>
+                      ) : null}
                       {event.catalyst_stage ? <span className="text-muted-foreground">{event.catalyst_stage}</span> : null}
                       <Link
                         className="font-medium text-primary hover:underline"
@@ -243,6 +297,24 @@ export function StockEventNews({
                         </a>
                       ) : event.title}
                     </p>
+                    {event.market_refs?.length ? (
+                      <ul className="mt-1 space-y-0.5 border-l-2 border-border pl-2 text-muted-foreground">
+                        {event.market_refs.map((ref, index) => (
+                          <li key={`${ref.url ?? ref.title ?? 'ref'}-${index}`}>
+                            <span className="mr-1">市场快讯</span>
+                            {ref.polarity ? <span className="mr-1">[{ref.polarity}]</span> : null}
+                            {ref.url ? (
+                              <a className="hover:text-primary hover:underline" href={ref.url} target="_blank" rel="noreferrer">
+                                {ref.title}
+                              </a>
+                            ) : ref.title}
+                            {ref.published_at ? (
+                              <span className="ml-1 opacity-70">{ref.published_at.slice(11, 16)}</span>
+                            ) : null}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : null}
                     {event.analysis ? (
                       <p className="mt-1 leading-relaxed text-muted-foreground">规则：{event.analysis}</p>
                     ) : null}

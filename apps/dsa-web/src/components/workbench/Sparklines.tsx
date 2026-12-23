@@ -29,14 +29,14 @@ export const Sparkline: React.FC<{ points?: number[] }> = ({ points }) => {
   );
 };
 
-/** 近 20 个交易日日 K：不画日期轴，只按红涨绿跌看每日形态。 */
+/** 近 30 个交易日日 K（2026-12-21 从 20 根放宽）：不画日期轴，只按红涨绿跌看每日形态。 */
 export const CandleSparkline: React.FC<{
   bars?: Array<[number, number, number, number]>;
   testId?: string;
   compact?: boolean;
 }> = ({ bars, testId = 'candle-spark', compact = false }) => {
   if (!bars || bars.length < 2) return null;
-  const width = compact ? 72 : 112;
+  const width = compact ? 108 : 168;
   const height = compact ? 24 : 34;
   const low = Math.min(...bars.map(([, , candleLow]) => candleLow));
   const high = Math.max(...bars.map(([, candleHigh]) => candleHigh));
@@ -53,7 +53,7 @@ export const CandleSparkline: React.FC<{
       viewBox={`0 0 ${width} ${height}`}
       className="shrink-0"
       role="img"
-      aria-label="近 20 个交易日 K 线"
+      aria-label="近 30 个交易日 K 线"
     >
       {bars.map(([open, candleHigh, candleLow, close], index) => {
         const center = padding + (index + 0.5) * slot;

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import date, timedelta
 from pathlib import Path
 
 from src.services import strong_watch_service as sws
@@ -24,8 +25,11 @@ def _make_db(tmp_path: Path, specs: dict) -> Path:
         )
         """
     )
-    days = [f"2026-11-{day:02d}" for day in range(1, 28)]
+    # 2026-12-21 用户口径：迷你日 K 显示近 30 个交易日，夹具需 >=30 根
+    days = [(date(2026, 11, 27) - timedelta(days=offset)).isoformat() for offset in range(34, -1, -1)]
     for code, (pcts, amount) in specs.items():
+        if len(pcts) < len(days):
+            pcts = [pcts[0]] * (len(days) - len(pcts)) + list(pcts)
         close = 10.0
         for day, pct in zip(days, pcts):
             close = close * (1 + pct / 100.0)

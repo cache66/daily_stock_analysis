@@ -245,3 +245,26 @@ def test_final_home_composition_attaches_clues_after_bse_filter(cache, monkeypat
     assert ("公司业绩来源暂不可用，保留旧缓存" in disk["limitations"]) is should_fetch
     if historical:
         assert any("未联网回填" in note for note in disk["limitations"])
+
+def test_refresh_stock_news_parallel_reports_failures_and_dedupes(cache, monkeypatch):
+    calls = []
+
+    def fake_fetch(code, *, as_of, force=False):
+        calls.append((code, as_of, force))
+        if code == "000002":
+            return {"status": "failed", "reason": "TimeoutError", "items": []}
+        return {"status": "ok", "items": []}
+
+    monkeypatch.setattr(discovery, "fetch_stock_news", fake_fetch)
+
+    result = discovery.refresh_stock_news_parallel(
+        ["1", "000002", "000003", "000001"], "2026-12-21", force=True, max_workers=2, budget_seconds=10
+    )
+
+    assert result["requested"] == 3
+    assert result["refreshed"] == 2
+    assert result["remaining"] == 0
+    assert len(result["errors"]) == 1 and "000002" in result["errors"][0]
+    assert {item[0] for item in calls} == {"000001", "000002", "000003"}
+    assert all(item[1] == "2026-12-21" and item[2] is True for item in calls)
+

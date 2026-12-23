@@ -50,7 +50,7 @@ MIN_WATCH_RET5 = 0.08
 # 交易所前缀：北交所（4/8 开头）没有连续性，波动又极端，一律不列
 BSE_PREFIXES = ("4", "8")
 STAR_PREFIXES = ("688", "689")
-SPARK_BARS_POINTS = 20
+SPARK_BARS_POINTS = 30  # 列表迷你日 K 根数（2026-12-21 用户口径：显示近 30 个交易日）
 
 
 def _cache_path(as_of: str) -> Path:
@@ -124,7 +124,7 @@ def _query_bars(as_of: str, db_path: Optional[Path], window_days: int = 60) -> L
 def _load_spark_bars(
     codes: Iterable[str], as_of: str, db_path: Optional[Path]
 ) -> Dict[str, List[List[float]]]:
-    """给强势观察的前排补近 20 根 OHLC，画列表迷你日 K；读不到就空着。"""
+    """给强势观察的前排补近 30 根 OHLC，画列表迷你日 K；读不到就空着。"""
     wanted = sorted({str(code) for code in codes if code})
     if not wanted:
         return {}

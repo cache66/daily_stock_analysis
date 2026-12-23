@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -251,6 +252,75 @@ def refresh_stock_news(
         if index + 1 < len(unique):
             time.sleep(STOCK_NEWS_FETCH_DELAY)
     return errors
+
+
+def refresh_stock_news_parallel(
+    codes: Sequence[str],
+    as_of: str,
+    *,
+    force: bool = True,
+    max_workers: int = 4,
+    budget_seconds: float = 60.0,
+) -> dict[str, Any]:
+    """按需并行刷新一批个股新闻（工作台手动刷新用）。
+
+    与夜间串行的 ``refresh_stock_news`` 共用 ``fetch_stock_news`` 与滚动合并语义，
+    区别只是并发抓取并在预算内截断；单票失败保留旧缓存并汇总告警，不阻断其他票。
+    返回 ``requested / refreshed / skipped / remaining / errors``。
+    """
+    unique: list[str] = []
+    for code in codes:
+        value = str(code).strip()
+        if value.isdigit() and len(value) <= 6:
+            unique.append(value.zfill(6))
+    unique = list(dict.fromkeys(unique))
+    result: dict[str, Any] = {
+        "requested": len(unique),
+        "refreshed": 0,
+        "skipped": 0,
+        "remaining": 0,
+        "errors": [],
+    }
+    if not unique:
+        return result
+
+    def one(code: str) -> tuple[str, str]:
+        cached = _read(_stock_news_path(code)) if not force else {}
+        if not force and cached.get("fetched_on") == as_of and cached.get("status") in ("ok", "empty"):
+            return "skipped", code
+        payload = fetch_stock_news(code, as_of=as_of, force=force)
+        if payload.get("status") == "failed":
+            return "failed", f"个股新闻 {code}：{payload.get('reason') or '抓取失败'}"
+        return "ok", code
+
+    workers = max(1, min(int(max_workers), len(unique)))
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="stock-news")
+    futures = {}
+    try:
+        futures = {pool.submit(one, code): code for code in unique}
+        done, not_done = wait(futures, timeout=max(1.0, float(budget_seconds)))
+        for future in done:
+            if future.cancelled():
+                result["skipped"] += 1
+                continue
+            try:
+                status, detail = future.result()
+            except Exception as exc:  # noqa: BLE001 - 单票异常只记告警
+                result["errors"].append(f"个股新闻 {futures[future]}：{type(exc).__name__}")
+                continue
+            if status == "ok":
+                result["refreshed"] += 1
+            elif status == "skipped":
+                result["skipped"] += 1
+            else:
+                result["errors"].append(detail)
+        result["remaining"] = len(not_done)
+        result["skipped"] += len(not_done)
+    finally:
+        for future in futures:
+            future.cancel()
+        pool.shutdown(wait=False, cancel_futures=True)
+    return result
 
 
 def _name_terms(name: str) -> list[str]:

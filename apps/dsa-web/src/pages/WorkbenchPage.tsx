@@ -168,7 +168,7 @@ function boardLabel(board?: string | null): string {
   }
 }
 
-type PeerListKey = 'focus_pool' | 'strong_watch' | 'slow_climb' | 'hundred_day_high';
+type PeerListKey = 'focus_pool' | 'strong_watch' | 'slow_climb' | 'hundred_day_high' | 'longterm_pool';
 type PeerSets = Record<PeerListKey, Set<string>>;
 
 const PEER_BADGES: Record<PeerListKey, { label: string; title: string }> = {
@@ -176,6 +176,7 @@ const PEER_BADGES: Record<PeerListKey, { label: string; title: string }> = {
   strong_watch: { label: '也在强势观察', title: '同时出现在 ⑧ 强势观察' },
   slow_climb: { label: '也在小涨池', title: '同时出现在「小涨连绵 · 逆势慢牛」' },
   hundred_day_high: { label: '也在百日新高', title: '同时出现在「百日新高」' },
+  longterm_pool: { label: '也在长线池', title: '同时出现在 ⑦ 长线观察池' },
 };
 
 function PeerBadges({
@@ -277,6 +278,7 @@ function sourceHealthSummary(health?: WorkbenchSourceHealth): { dot: string; tex
 const SCAN_PAGE_SIZE = 5;
 const LIMIT_UP_PAGE_SIZE = 15;
 const NEWS_PAGE_SIZE = 10;
+const LONGTERM_POOL_PAGE_SIZE = 10;
 
 function paginateRows<T>(rows: T[], page: number, pageSize: number) {
   const pageCount = Math.max(1, Math.ceil(rows.length / pageSize));
@@ -343,6 +345,7 @@ export const WorkbenchPage: React.FC = () => {
   // 快讯 / 涨停 / 触发扫描长名单统一分页，不展开整页
   const [newsPage, setNewsPage] = useState(1);
   const [limitUpPage, setLimitUpPage] = useState(1);
+  const [longtermPoolPage, setLongtermPoolPage] = useState(1);
   const [scanPages, setScanPages] = useState<Record<string, number>>({});
   // 热榜是实时数据：快照不会自己更新，提供手动刷新
   const [hotRefreshing, setHotRefreshing] = useState(false);
@@ -475,8 +478,14 @@ export const WorkbenchPage: React.FC = () => {
   const recentBreaks = data?.sections.recent_breaks ?? null;
   // ④ 涨停榜里标出「近 N 日炸过板」：炸板→再涨停是炸板跟踪最常被问的链路
   const recentBreakMap = new Map((recentBreaks?.rows ?? []).map((item) => [item.code, item]));
-  // 行业列带上当天该行业涨停家数，省得再回 ② 板块表对照
-  const industryLimitUp = new Map((review?.industry_limit_up ?? []).map((item) => [item.industry, item.count]));
+  // 行业列带上当天该行业涨停家数：用复盘里的完整行业计数（sector_counts），
+  // 旧快照没有该字段时退回截前 8 的 industry_limit_up
+  const industryLimitUp = new Map(
+    Object.entries(review?.sector_counts ?? {}).map(([industry, stat]) => [industry, stat.limit_up]),
+  );
+  if (industryLimitUp.size === 0) {
+    for (const item of review?.industry_limit_up ?? []) industryLimitUp.set(item.industry, item.count);
+  }
   const contextDate = date || data?.review_as_of || data?.as_of || '';
   const riskCodes = Object.fromEntries(
     Object.entries(data?.sections.stock_news?.risk_codes ?? {})
@@ -490,6 +499,7 @@ export const WorkbenchPage: React.FC = () => {
     ].map((row) => row.code)),
     slow_climb: new Set((data?.sections.slow_climb?.rows ?? []).map((row) => row.code)),
     hundred_day_high: new Set((data?.sections.hundred_day_high?.rows ?? []).map((row) => row.code)),
+    longterm_pool: new Set((data?.sections.longterm_pool?.rows ?? []).map((row) => row.code)),
   };
   const riskBadge = (code?: string | null) => (
     <StockRiskBadge risk={code ? riskCodes[code] : undefined} className="ml-1 align-middle" />
@@ -771,55 +781,6 @@ export const WorkbenchPage: React.FC = () => {
               <p className="mt-2 text-xs text-muted-foreground">{review.limitations[0] ?? review.reason}</p>
             ) : null}
           </Card>
-
-          <ReviewSection
-            day={data.review_as_of ?? data.as_of}
-            id="sectors"
-            title="② 板块"
-            summary={listSummary(review, `按涨停家数 · ${review.sectors.length} 个行业`)}
-          >
-            {review.sectors.length === 0 ? (
-              <p className="text-sm text-muted-foreground">今日没有可统计的涨停板块。</p>
-            ) : (
-              <>
-                <div className="mt-2">
-                  <table className="w-full text-left text-xs">
-                <thead className="text-muted-foreground">
-                  <tr>
-                    <th className="py-1">行业（涨停池口径）</th>
-                    <th>板块涨幅</th>
-                    <th>涨停</th>
-                    <th>炸板</th>
-                    <th>涨/跌家数</th>
-                    <th>领涨股</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {review.sectors.map((row) => (
-                    <tr key={row.industry} className="border-t border-border/50">
-                      <td className="py-1">{row.industry}</td>
-                      <td className={row.board_change == null ? '' : row.board_change >= 0 ? 'text-rose-600' : 'text-emerald-600'}>
-                        {row.board_change == null ? '—' : `${row.board_change.toFixed(2)}%`}
-                      </td>
-                      <td>{row.limit_up}</td>
-                      <td>{row.broken > 0 ? <span className="text-amber-600">{row.broken}</span> : 0}</td>
-                      <td className="text-muted-foreground">
-                        {row.up == null ? '—' : `${row.up}/${row.down}`}
-                      </td>
-                      <td className="text-muted-foreground">
-                        {row.leader ? `${row.leader} ${row.leader_change?.toFixed(2)}%` : '—'}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-                </div>
-                <p className="mt-2 text-xs text-muted-foreground">
-                  口径：涨停家数来自东财涨停池「所属行业」（截断名），板块涨幅/涨跌家数/领涨股来自东财行业板块当日行情，按名称最长前缀匹配；两者分类不完全一致。列表按涨停家数取前几，不等于全市场只有这些行业有涨停。
-                </p>
-              </>
-            )}
-          </ReviewSection>
 
           <ReviewSection
             day={data.review_as_of ?? data.as_of}
@@ -1772,6 +1733,13 @@ export const WorkbenchPage: React.FC = () => {
                   }
                   const items = stockNews.items ?? [];
                   if (items.length === 0) {
+                    if ((stockNews.merged_into_events ?? 0) > 0) {
+                      return (
+                        <p className="text-sm text-muted-foreground">
+                          今天市场快讯命中 {stockNews.matched ?? 0} 条，全部与同股同日采集事件重复，已并入上方采集事件（{stockNews.merged_note ?? `合并 ${stockNews.merged_into_events} 条`}）。
+                        </p>
+                      );
+                    }
                     return (
                       <p className="text-sm text-muted-foreground">
                         今天市场快讯（{stockNews.market_total ?? 0} 条）里没有提到我在看的票——没有消息也是一种信息，不用硬找。
@@ -1803,6 +1771,9 @@ export const WorkbenchPage: React.FC = () => {
                           其中个股事件 {stockNews.event_matched ?? 0}、热度票 {stockNews.hot_matched ?? 0}
                           {(stockNews.hidden_count ?? 0) > 0
                             ? `，另外 ${stockNews.hidden_count} 条行业/盘面边角新闻已隐藏`
+                            : ''}
+                          {(stockNews.merged_into_events ?? 0) > 0
+                            ? `，${stockNews.merged_into_events} 条与同股同日采集事件重复已并入事件`
                             : ''}
                           {latestAt ? ` · 最新 ${latestAt.slice(5, 16)}` : ''}。
                         </p>
@@ -2191,18 +2162,19 @@ export const WorkbenchPage: React.FC = () => {
                   {data.sections.longterm_pool?.reason ?? '还没有长线池快照'}
                 </p>
                 <p className="mt-2 text-xs text-muted-foreground">
-                  长线池按月复核：业绩连续3期正增长 + ROE≥8% + 股东户数下降 + 慢牛趋势；池子固定12只、同行业最多2只，老成员未破硬门槛不因单日排名换股。
+                  长线池按月复核：业绩连续3期正增长 + ROE≥8% + 股东户数下降 + 慢牛趋势；池子固定{data.sections.longterm_pool?.pool_size ?? 20}只、同行业最多2只，老成员未破硬门槛不因单日排名换股。
                 </p>
               </>
             ) : (() => {
               const pool = data.sections.longterm_pool;
               const rows = pool?.rows ?? [];
+              const visibleRows = paginateRows(rows, longtermPoolPage, LONGTERM_POOL_PAGE_SIZE).rows;
               return (
                 <>
                   <p className="text-xs text-muted-foreground">
                     {pool?.rule_version ?? 'longterm-pool'} · 月度复核（选区日 {pool?.as_of ?? '—'}
                     {pool?.next_review_month ? ` · 下次复核 ${pool.next_review_month}` : ''}）·
-                    合格候选 {pool?.qualified_count ?? '—'} 只 · 入池 {rows.length}/{pool?.pool_size ?? 12} 只
+                    合格候选 {pool?.qualified_count ?? '—'} 只 · 入池 {rows.length}/{pool?.pool_size ?? 20} 只
                   </p>
                   {(pool?.rule_texts ?? []).length > 0 ? (
                     <details className="mt-1 text-[11px] text-muted-foreground">
@@ -2220,56 +2192,75 @@ export const WorkbenchPage: React.FC = () => {
                   {rows.length === 0 ? (
                     <p className="mt-2 text-sm text-muted-foreground">本期没有满足全部硬门槛的股票。</p>
                   ) : (
-                    <ul className="mt-2 space-y-2 text-sm">
-                      {rows.map((row) => {
-                        const m = row.metrics ?? {};
-                        const live = row.live ?? {};
-                        return (
-                          <li key={row.code} className="border-b border-border/30 pb-2 last:border-0">
-                            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                              <span className="text-xs text-muted-foreground">#{row.rank ?? '—'}</span>
-                              <Link
-                                className="font-medium text-primary hover:underline"
-                                to={`/workbench/stock/${row.code}?as_of=${data.as_of}&date=${contextDate}`}
-                              >
-                                {row.code}
-                              </Link>
-                              <span className="text-foreground">{row.name}</span>{riskBadge(row.code)}
-                              {row.industry ? <span className="text-muted-foreground">{row.industry}</span> : null}
-                              <span className="text-xs text-muted-foreground">评分 {row.score ?? '—'}</span>
-                              {row.status === 'new' ? (
-                                <span className="rounded bg-emerald-100 px-1 text-[11px] text-emerald-700">本次新入池</span>
-                              ) : (
-                                <span className="rounded bg-elevated px-1 text-[11px] text-muted-foreground">
-                                  在池 {row.months_in_pool ?? 1} 个月
-                                </span>
-                              )}
-                              {(row.tags ?? []).map((tag) => (
-                                <Badge key={`${row.code}-${tag}`}>{tag}</Badge>
-                              ))}
-                            </div>
-                            <details className="mt-0.5 text-[11px] text-muted-foreground">
-                              <summary className="cursor-pointer">
-                                净利同比 {pct(m.net_profit_yoy)} · 营收 {pct(m.revenue_yoy)} · ROE{' '}
-                                {m.roe == null ? '—' : `${m.roe.toFixed(1)}%`} · 股东户数 {pct(m.holder_change_pct)} · 12月涨幅{' '}
-                                {pct(m.return_12m_pct)} · 最大回撤{' '}
-                                {m.max_drawdown_250d_pct == null ? '—' : `${m.max_drawdown_250d_pct.toFixed(1)}%`}
-                              </summary>
-                              <div className="mt-0.5 break-words">{row.thesis}</div>
-                              <div className="mt-0.5">
-                                首次入选 {row.first_selected ?? '—'} · 已观察 {row.days_in_pool ?? 1} 天
-                                {live.close != null
-                                  ? ` · 最新收盘 ${live.close}${live.day_pct != null ? `（${live.day_pct >= 0 ? '+' : ''}${live.day_pct.toFixed(2)}%）` : ''}`
-                                  : ''}
-                                {m.institution_change_pct != null
-                                  ? ` · 前十流通机构 ${m.institution_change_pct >= 0 ? '+' : ''}${m.institution_change_pct.toFixed(1)}%（${m.institution_holder_count ?? 0} 家）`
-                                  : ''}
+                    <>
+                      <ul className="mt-2 space-y-2 text-sm">
+                        {visibleRows.map((row) => {
+                          const m = row.metrics ?? {};
+                          const live = row.live ?? {};
+                          return (
+                            <li key={row.code} className="border-b border-border/30 pb-2 last:border-0">
+                              <div className="flex items-start gap-3">
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                                    <span className="text-xs text-muted-foreground">#{row.rank ?? '—'}</span>
+                                    <Link
+                                      className="font-medium text-primary hover:underline"
+                                      to={`/workbench/stock/${row.code}?as_of=${data.as_of}&date=${contextDate}`}
+                                    >
+                                      {row.code}
+                                    </Link>
+                                    <span className="text-foreground">{row.name}</span>{riskBadge(row.code)}
+                                    {row.industry ? <span className="text-muted-foreground">{row.industry}</span> : null}
+                                    <span className="text-xs text-muted-foreground">评分 {row.score ?? '—'}</span>
+                                    {row.status === 'new' ? (
+                                      <span className="rounded bg-emerald-100 px-1 text-[11px] text-emerald-700">本次新入池</span>
+                                    ) : (
+                                      <span className="rounded bg-elevated px-1 text-[11px] text-muted-foreground">
+                                        在池 {row.months_in_pool ?? 1} 个月
+                                      </span>
+                                    )}
+                                    {(row.tags ?? []).map((tag) => (
+                                      <Badge key={`${row.code}-${tag}`}>{tag}</Badge>
+                                    ))}
+                                    <PeerBadges code={row.code} current="longterm_pool" peers={peerSets} />
+                                  </div>
+                                  <details className="mt-0.5 text-[11px] text-muted-foreground">
+                                    <summary className="cursor-pointer">
+                                      净利同比 {pct(m.net_profit_yoy)} · 营收 {pct(m.revenue_yoy)} · ROE{' '}
+                                      {m.roe == null ? '—' : `${m.roe.toFixed(1)}%`} · 股东户数 {pct(m.holder_change_pct)} · 12月涨幅{' '}
+                                      {pct(m.return_12m_pct)} · 最大回撤{' '}
+                                      {m.max_drawdown_250d_pct == null ? '—' : `${m.max_drawdown_250d_pct.toFixed(1)}%`}
+                                    </summary>
+                                    <div className="mt-0.5 break-words">{row.thesis}</div>
+                                    <div className="mt-0.5">
+                                      首次入选 {row.first_selected ?? '—'} · 已观察 {row.days_in_pool ?? 1} 天
+                                      {live.close != null
+                                        ? ` · 最新收盘 ${live.close}${live.day_pct != null ? `（${live.day_pct >= 0 ? '+' : ''}${live.day_pct.toFixed(2)}%）` : ''}`
+                                        : ''}
+                                      {m.institution_change_pct != null
+                                        ? ` · 前十流通机构 ${m.institution_change_pct >= 0 ? '+' : ''}${m.institution_change_pct.toFixed(1)}%（${m.institution_holder_count ?? 0} 家）`
+                                        : ''}
+                                    </div>
+                                  </details>
+                                </div>
+                                {(row.spark_bars?.length ?? 0) > 1 ? (
+                                  <div className="hidden shrink-0 sm:block">
+                                    <CandleSparkline bars={row.spark_bars} testId="longterm-pool-candle-spark" />
+                                  </div>
+                                ) : null}
                               </div>
-                            </details>
-                          </li>
-                        );
-                      })}
-                    </ul>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                      <ListPager
+                        page={paginateRows(rows, longtermPoolPage, LONGTERM_POOL_PAGE_SIZE).page}
+                        pageCount={paginateRows(rows, longtermPoolPage, LONGTERM_POOL_PAGE_SIZE).pageCount}
+                        total={rows.length}
+                        unit="只"
+                        onPageChange={setLongtermPoolPage}
+                      />
+                    </>
                   )}
                   {(pool?.exits ?? []).length > 0 ? (
                     <details className="mt-2 border-t border-border/50 pt-2 text-[11px] text-muted-foreground">

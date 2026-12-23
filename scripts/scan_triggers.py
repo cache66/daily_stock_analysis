@@ -100,7 +100,7 @@ LIMIT_UP_PCT_BY_BOARD = {"main": 9.5, "chinext": 19.5, "star": 19.5, "bse": 29.5
 DEFAULT_WAVE_TEMPLATES = ("002242", "000530")
 MIN_WAVE_BARS = 61  # 量能要 20 日均额 / 60 日均额，至少 61 根
 SPARK_POINTS = 30  # 小涨连绵的收盘折线点数
-SPARK_BARS_POINTS = 20  # 列表里的每日 OHLC 蜡烛数：少一点，单根更容易看清
+SPARK_BARS_POINTS = 30  # 列表里的每日 OHLC 蜡烛数（2026-12-21 用户口径：20 太少，显示近 30 个交易日）
 
 
 def load_config(path: Optional[Path] = None) -> Dict[str, Any]:

@@ -48,6 +48,7 @@ AI_PROMPT_VERSION = "defensive_moat_v1"
 LOOKBACK_BARS = 90
 METRIC_BARS = 61
 WIN_RATE_BARS = 60
+SPARK_BARS_POINTS = 30  # 列表迷你日 K 根数（2026-12-21 用户口径：显示近 30 个交易日）
 AI_TOP_N = 8
 AI_MAX_ROWS = 20
 PENDING_LIMIT = 6
@@ -281,7 +282,7 @@ def load_spark_bars(
     dates: Sequence[str],
     db_path: Optional[Path] = None,
 ) -> Dict[str, List[List[float]]]:
-    """选中的少量股票再取近 20 根复权 OHLC，避免把全市场 OHLC 搬进内存。"""
+    """选中的少量股票再取近 30 根复权 OHLC，避免把全市场 OHLC 搬进内存。"""
     path = _db_path(db_path)
     if not path.is_file() or not codes or not dates:
         return {}
@@ -303,7 +304,7 @@ def load_spark_bars(
     except sqlite3.Error as exc:
         logger.warning("defensive moat spark load failed: %s", exc)
         return {}
-    return {code: rows[-20:] for code, rows in bars.items()}
+    return {code: rows[-SPARK_BARS_POINTS:] for code, rows in bars.items()}
 
 
 def load_reports(as_of: str, universe: Dict[str, Dict[str, str]]) -> Dict[str, ReportSnapshot]:
@@ -1449,7 +1450,7 @@ def build_section(
     selected_codes = list(
         dict.fromkeys(row["code"] for row in rows + pending_rows + watch_rows if row.get("price"))
     )
-    spark_dates = metric_dates[-20:]
+    spark_dates = metric_dates[-SPARK_BARS_POINTS:]
     # K 线末端跟库内最新个股日线，不随指数基准滞后一起被截断
     spark = load_spark_bars(selected_codes, [spark_dates[0], as_of], db_path)
     for row in rows + pending_rows + watch_rows:

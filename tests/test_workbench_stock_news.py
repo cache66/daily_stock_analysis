@@ -142,3 +142,121 @@ def test_preheat_stock_event_ai_applies_feed_and_keeps_rules_on_error(monkeypatc
     monkeypatch.setattr(wb, "_stock_event_ai", boom)
     wb._preheat_stock_event_ai(section2, "2026-11-30")
     assert section2["event_ai"] == {"status": "idle"}
+
+def test_news_polarity_aligns_with_stock_event_risk_words() -> None:
+    assert wb._news_polarity("10天5板百傲化学：12月22日停牌 12月23日起实施其他风险警示") == "利空"
+    assert wb._news_polarity("百傲化学：因涉嫌信息披露违法违规被行政处罚") == "利空"
+    assert wb._news_polarity("百傲化学：筹划发行股份购买资产事项停牌") == "中性"
+    assert wb._news_polarity("ST某某：撤销其他风险警示 明日起摘帽") == "利好"
+
+
+def test_merge_market_items_into_events_dedupes_same_code_same_day() -> None:
+    section = {
+        "items": [
+            {
+                "title": "百傲化学：12月23日起实施其他风险警示",
+                "codes": ["603360"],
+                "published_at": "2026-12-21 20:15:00",
+                "polarity": "利空",
+                "url": "https://example.com/a",
+                "source_label": "东财",
+                "tier": "个股事件",
+            },
+            {"title": "别的票消息", "codes": ["600519"], "published_at": "2026-12-21 10:00:00", "polarity": "中性"},
+            {"title": "百傲化学 昨天的消息", "codes": ["603360"], "published_at": "2026-12-20 09:00:00", "polarity": "中性"},
+        ],
+        "matched": 3,
+        "event_matched": 2,
+        "hot_matched": 1,
+        "collected_events": [
+            {
+                "event_id": "e1",
+                "code": "603360",
+                "date": "2026-12-21",
+                "title": "百傲化学：实施其他风险警示",
+                "polarity": "利空",
+            },
+        ],
+    }
+
+    out = wb._merge_market_items_into_events(section, "2026-12-21")
+
+    assert out["merged_into_events"] == 1
+    assert [item["title"] for item in out["items"]] == ["别的票消息", "百傲化学 昨天的消息"]
+    assert out["matched"] == 2
+    assert out["event_matched"] == 1
+    assert out["hot_matched"] == 1
+    event = out["collected_events"][0]
+    assert event["merged_market_count"] == 1
+    assert event["market_refs"][0]["title"] == "百傲化学：12月23日起实施其他风险警示"
+    assert "重复" in out["merged_note"]
+
+def test_event_refresh_codes_prioritizes_watchlist_then_hot_and_skips_hidden() -> None:
+    sections = {
+        "todos": [{"code": "002317"}],
+        "research_observe": {
+            "rows": [{"code": "600519"}, {"code": "301001"}],
+            "waiting": [{"code": "600519"}],
+        },
+        "hot_board": {
+            "rows": [{"code": "300750"}, {"code": "688001"}],
+            "up_rows": [{"code": "920001"}],
+        },
+        "market_review": {"limit_up": [{"code": "603360"}, {"code": "002317"}]},
+    }
+
+    codes = wb._event_refresh_codes(sections)
+
+    assert codes == ["002317", "600519", "301001", "300750", "603360"]
+
+
+def test_stock_events_refresh_patches_section_with_refreshed_events(tmp_path, monkeypatch) -> None:
+    review_date = "2026-12-21"
+    monkeypatch.setattr(wb, "HOME_CACHE_DIR", tmp_path)
+    payload = {
+        "schema": wb.HOME_CACHE_SCHEMA, "as_of": review_date, "review_as_of": review_date,
+        "_cache_key": "key", "sections": {
+            "todos": [{"code": "002317"}],
+            "stock_news": {"status": "pending", "items": []},
+        },
+    }
+    (tmp_path / "home_20261221.json").write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(wb, "_home_review_date", lambda day: (review_date, None))
+    section = {
+        "status": "ok", "items": [],
+        "collected_events": [{
+            "event_id": "evt-license", "code": "002317", "name": "众生药业",
+            "event_type": "catalyst", "event_label": "授权/许可", "polarity": "待验证",
+            "title": "众生药业：控股子公司与AbbVie就RAY1225项目签署许可协议",
+        }],
+    }
+    monkeypatch.setattr(wb, "_patch_cached_stock_news", lambda day: section)
+    called = {}
+
+    def fake_parallel(codes, as_of, **kwargs):
+        called.update({"codes": codes, "as_of": as_of, **kwargs})
+        return {"requested": len(codes), "refreshed": 1, "skipped": 0, "remaining": 0, "errors": []}
+
+    monkeypatch.setattr(
+        "src.services.stock_discovery_service.refresh_stock_news_parallel", fake_parallel
+    )
+
+    result = wb.workbench_stock_events_refresh(date_str=review_date)
+
+    assert result["ok"] is True
+    assert result["requested"] == 1
+    assert result["refreshed"] == 1
+    assert called["codes"] == ["002317"]
+    assert called["as_of"] == review_date
+    assert result["stock_news"]["collected_events"][0]["event_label"] == "授权/许可"
+
+
+def test_stock_events_refresh_without_codes_reports_reason(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(wb, "HOME_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(wb, "_home_review_date", lambda day: ("2026-12-21", None))
+
+    result = wb.workbench_stock_events_refresh(date_str="2026-12-21")
+
+    assert result["ok"] is False
+    assert "没有可刷新的" in result["reason"]
+

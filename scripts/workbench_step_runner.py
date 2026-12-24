@@ -53,6 +53,7 @@ ARTIFACT_TEMPLATES: Dict[str, List[str]] = {
     "confirm_breakout": ["data/cache/triggers/confirm_{compact}.json"],
     "external_comment": ["data/cache/external_comment"],
     "receipts": ["data/cache/workbench/receipts/{compact}"],
+    "sector_persistence": ["data/cache/sector_persistence/sector_{compact}.json"],
 }
 
 # 依赖声明：被依赖步骤本轮必须 success，否则本步骤记 dependency_blocked 并跳过。

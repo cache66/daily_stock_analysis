@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "updated_at": "2026-12-24",
+  "description": "人工关注的重点板块（持续强板块跟踪用）。keywords 匹配热榜概念名；industries 匹配同花顺行业板块名。只作跟踪，不代表买入建议。",
+  "watch_sectors": [
+    {
+      "key": "robot",
+      "label": "机器人",
+      "keywords": ["机器人", "人形机器人", "减速器", "谐波", "丝杠", "伺服", "执行器"],
+      "industries": ["自动化设备", "通用设备", "专用设备", "电机"]
+    },
+    {
+      "key": "cybersecurity",
+      "label": "网络安全",
+      "keywords": ["网络安全", "信息安全"],
+      "industries": ["软件开发", "IT服务"]
+    },
+    {
+      "key": "computing",
+      "label": "计算机",
+      "keywords": ["计算机", "信创", "算力", "云计算", "人工智能", "AI", "软件"],
+      "industries": ["软件开发", "计算机设备", "IT服务"]
+    },
+    {
+      "key": "huawei",
+      "label": "华为概念",
+      "keywords": ["华为", "鸿蒙", "昇腾", "鲲鹏", "欧拉"],
+      "industries": []
+    }
+  ]
+}

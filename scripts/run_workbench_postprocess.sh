@@ -115,6 +115,8 @@ run_step hot_board scripts/build_hot_board.py --as-of "$board_date" --refresh-ne
 run_step focus_pool scripts/build_focus_pool.py --as-of "$board_date" || true
 # ⑧ 强势票（近 5 日涨幅，读本地行情库）：依赖行情同步与 review 打标
 run_step strong_watch scripts/build_strong_watch.py --as-of "$board_date" || true
+# 持续强板块跟踪（3/5/10/20 日窗口，多日持续口径，不按单日重排）：只读本地缓存
+run_step sector_persistence scripts/build_sector_persistence.py --as-of "$board_date" || true
 # 炸板窗口（③ 卡片要看的首封后跌破时间与炸板瞬间成交额）：只补缺失，失败不阻断
 run_step break_windows scripts/fill_break_windows.py --date "$board_date" || true
 # 长线观察池（月度低频，不是每日轮动）：同月已有快照会直接跳过；老成员未破硬门槛不换股

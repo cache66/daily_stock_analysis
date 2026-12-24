@@ -146,6 +146,163 @@ export type WorkbenchStrongWatch = {
   limitations?: string[];
 };
 
+export type WorkbenchSectorWindow = {
+  days: number;
+  expected_days?: number;
+  strong_days: number;
+  strong_ratio?: number;
+  high_days?: number;
+  limit_up_days?: number;
+  limit_up_total?: number;
+  inflow_days?: number;
+  inflow_total_yi?: number | null;
+  new_high_days?: number;
+  outperform_days?: number;
+  down_days?: number;
+  anti_drop_days?: number;
+  return_pct?: number | null;
+  snapshot_days?: number;
+  appear_days?: number;
+  active_days?: number;
+  heat_total?: number;
+  last_heat?: number;
+};
+
+export type WorkbenchSectorEarnings = {
+  report_date?: string | null;
+  revenue_yoy?: number | null;
+  profit_yoy?: number | null;
+  roe?: number | null;
+  gross_margin?: number | null;
+  tag?: string;
+};
+
+export type WorkbenchSectorKlineBar = [number, number, number, number];
+
+export type WorkbenchSectorStock = {
+  code?: string | null;
+  name?: string | null;
+  days?: number;
+  change_pct?: number | null;
+  rank?: number | null;
+  best_rank?: number | null;
+  heat?: number | null;
+  hot_days?: number | null;
+  boards?: number | null;
+  limit_stat?: string | null;
+  elastic?: boolean;
+  ret3?: number | null;
+  ret5?: number | null;
+  ret10?: number | null;
+  ret20?: number | null;
+  latest_date?: string | null;
+  earnings?: WorkbenchSectorEarnings | null;
+  tags?: string[];
+  strength_score?: number;
+};
+
+export type WorkbenchSectorDetailStock = WorkbenchSectorStock & {
+  close?: number | null;
+  kline?: WorkbenchSectorKlineBar[];
+  limit_up_days?: number;
+  latest_limit_date?: string | null;
+};
+
+export type WorkbenchSectorDetail = {
+  status: string;
+  reason?: string;
+  schema?: number;
+  kind: 'industry' | 'concept';
+  name: string;
+  as_of?: string;
+  board?: {
+    name?: string;
+    status?: string;
+    persistence_score?: number;
+    watch_labels?: string[];
+    latest?: Record<string, unknown>;
+    latest_date?: string;
+    windows?: Record<string, WorkbenchSectorWindow>;
+    trajectory?: unknown[];
+    catalysts?: string[];
+    stock_count?: number;
+    candidate_count?: number;
+  };
+  candidate_count?: number;
+  stock_count?: number;
+  stocks?: WorkbenchSectorDetailStock[];
+  limitations?: string[];
+};
+
+export type WorkbenchSectorIndustryRow = {
+  name: string;
+  status: string;
+  persistence_score: number;
+  watch_labels?: string[];
+  latest?: {
+    date?: string;
+    change_pct?: number | null;
+    up?: number | null;
+    down?: number | null;
+    leader?: string | null;
+    leader_change?: number | null;
+    limit_up?: number;
+    broken?: number;
+    net_yi?: number | null;
+    amount_yi?: number | null;
+    new_high?: boolean | null;
+    points?: number;
+    is_strong?: boolean;
+  };
+  latest_date?: string;
+  windows: Record<string, WorkbenchSectorWindow>;
+  trajectory?: Array<{
+    date: string;
+    points?: number;
+    is_strong?: boolean;
+    change_pct?: number | null;
+    limit_up?: number;
+    net_yi?: number | null;
+    new_high?: boolean | null;
+  }>;
+  limit_up_stocks?: WorkbenchSectorStock[];
+  stock_count?: number;
+  catalysts?: string[];
+};
+
+export type WorkbenchSectorConceptRow = {
+  name: string;
+  status: string;
+  persistence_score: number;
+  watch_labels?: string[];
+  latest?: { date?: string; heat?: number; active?: boolean; strong?: boolean };
+  windows: Record<string, WorkbenchSectorWindow>;
+  trajectory?: Array<{ date: string; heat?: number; active?: boolean; strong?: boolean }>;
+  stocks?: WorkbenchSectorStock[];
+  candidate_count?: number;
+  stock_count?: number;
+  catalysts?: string[];
+};
+
+export type WorkbenchSectorPersistence = {
+  status: string;
+  reason?: string;
+  as_of?: string;
+  stale?: boolean;
+  generated_at?: string;
+  window_days?: number[];
+  watch_sectors?: Array<{
+    key: string;
+    label: string;
+    industries?: Array<{ name: string; status: string; persistence_score: number }>;
+    concepts?: Array<{ name: string; status: string; persistence_score: number }>;
+  }>;
+  industries?: WorkbenchSectorIndustryRow[];
+  concepts?: WorkbenchSectorConceptRow[];
+  limitations?: string[];
+  methodology?: string;
+};
+
 export type WorkbenchFocusRow = {
   code: string;
   name: string;
@@ -1587,6 +1744,8 @@ export type WorkbenchHome = {
     slow_climb?: WorkbenchSlowClimb;
     /** ⑧ 强势票：近 5 日涨得最好的票（本地行情库计算，价格事实） */
     strong_watch?: WorkbenchStrongWatch;
+    /** 持续强板块：行业/概念 3/5/10/20 日窗口，多日持续性不按单日重排 */
+    sector_persistence?: WorkbenchSectorPersistence;
     /** 今日聚焦池：注意力 × 资金 × 结构三线交集，只出 10~15 只 */
     focus_pool?: WorkbenchFocusPool;
     review_shortlist?: WorkbenchShortlist;
@@ -2032,6 +2191,19 @@ export const workbenchApi = {
     const { data } = await apiClient.get<WorkbenchHome>('/api/v1/workbench/home', {
       params: { ...(date ? { date } : {}), ...(refresh ? { refresh: true } : {}) },
     });
+    return data;
+  },
+
+  /** 持续强板块详情：点击板块后按需取更多代表股、30 日前复权日 K 与业绩/热度标签 */
+  async getSectorDetail(
+    kind: 'industry' | 'concept',
+    name: string,
+    asOf?: string,
+  ): Promise<WorkbenchSectorDetail> {
+    const { data } = await apiClient.get<WorkbenchSectorDetail>(
+      '/api/v1/workbench/sector-persistence/detail',
+      { params: { kind, name, ...(asOf ? { as_of: asOf } : {}) } },
+    );
     return data;
   },
 

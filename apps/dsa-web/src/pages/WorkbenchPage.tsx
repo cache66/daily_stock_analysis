@@ -23,6 +23,7 @@ import { ReviewShortlist } from '../components/workbench/ReviewShortlist';
 import { StockCatalysts } from '../components/workbench/StockCatalysts';
 import { ImportantEvents } from '../components/workbench/ImportantEvents';
 import { CandleSparkline } from '../components/workbench/Sparklines';
+import { SectorPersistence } from '../components/workbench/SectorPersistence';
 import { focusReasonText, isStStockName, lhbTag, limitStatText, wanText } from './workbenchDisplay';
 
 const STATUS_TONE: Record<string, 'default' | 'success' | 'warning' | 'danger'> = {
@@ -592,7 +593,7 @@ export const WorkbenchPage: React.FC = () => {
       {error ? <InlineAlert variant="danger" title="加载失败" message={error} /> : null}
 
       {data && review ? (
-        <div key={`${location.key}:${data.review_as_of ?? data.as_of}`} className="mt-4 space-y-4">
+        <div key={`${location.key}:${data.review_as_of ?? data.as_of}`} className="workbench-page mt-4 space-y-4">
           <Card className="max-sm:p-3">
             <div className="flex flex-wrap items-center gap-2 text-sm sm:gap-3">
               <Badge variant={STATUS_TONE[data.market.status] ?? 'default'}>
@@ -2412,6 +2413,24 @@ export const WorkbenchPage: React.FC = () => {
                 </p>
               </>
             )}
+          </ReviewSection>
+
+          <ReviewSection
+            day={data.review_as_of ?? data.as_of}
+            id="sector-persistence"
+            title="持续强板块跟踪"
+            defaultOpen={false}
+            remember={false}
+            summary={
+              data.sections.sector_persistence?.status === 'ok'
+                ? `持续强 ${(data.sections.sector_persistence?.industries ?? []).filter((row) => row.status === '持续强').length} · 持续活跃概念 ${(data.sections.sector_persistence?.concepts ?? []).filter((row) => row.status === '持续活跃').length} · ${data.sections.sector_persistence?.as_of ?? '—'}`
+                : '待生成'
+            }
+          >
+            <SectorPersistence
+              section={data.sections.sector_persistence}
+              asOf={data.as_of}
+            />
           </ReviewSection>
 
           {/* ⑨ 研究案跟踪入口自 2026-12-14 起从每日复盘隐藏；/workbench/research 页面与后端数据保留，可直接访问。 */}

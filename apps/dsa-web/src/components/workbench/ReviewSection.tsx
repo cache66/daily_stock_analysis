@@ -3,17 +3,20 @@ import { useLocation } from 'react-router-dom';
 import { ChevronRight } from 'lucide-react';
 
 /** 返回个股前所在的历史记录时，先还原展开的名单，再由复盘页恢复滚动位置。 */
-export function ReviewSection({ id, day, title, summary, defaultOpen = false, children }: {
+export function ReviewSection({ id, day, title, summary, defaultOpen = false, remember = true, children }: {
   id: string;
   day: string;
   title: string;
   summary?: string;
   defaultOpen?: boolean;
+  /** false 时每次加载都按 defaultOpen，不读/不写 sessionStorage，也不因 #hash 自动展开 */
+  remember?: boolean;
   children: ReactNode;
 }) {
   const location = useLocation();
   const key = `workbench-section:${location.key}:${day}:${id}`;
   const [expanded, setExpanded] = useState(() => {
+    if (!remember) return defaultOpen;
     try {
       const saved = sessionStorage.getItem(key);
       if (saved === 'closed') return false;
@@ -32,6 +35,7 @@ export function ReviewSection({ id, day, title, summary, defaultOpen = false, ch
       onToggle={(event) => {
         const open = event.currentTarget.open;
         setExpanded(open);
+        if (!remember) return;
         try {
           sessionStorage.setItem(key, open ? 'open' : 'closed');
         } catch {

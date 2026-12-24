@@ -59,7 +59,7 @@ export const Shell: React.FC<ShellProps> = ({ children }) => {
             type="button"
             onClick={() => setPaletteOpen(true)}
             aria-label={t('palette.open')}
-            className="hidden sm:inline-flex items-center gap-1.5 rounded-xl border border-border/70 bg-card/85 px-2.5 py-1.5 text-xs font-medium text-secondary-text shadow-soft-card backdrop-blur-md transition-colors hover:bg-hover hover:text-foreground"
+            className="hidden sm:inline-flex items-center gap-1.5 rounded-xl border border-border/70 bg-card px-2.5 py-1.5 text-xs font-medium text-secondary-text shadow-soft-card transition-colors hover:bg-hover hover:text-foreground"
           >
             <Search className="h-3.5 w-3.5" aria-hidden="true" />
             <span>{t('palette.triggerLabel')}</span>

@@ -89,7 +89,9 @@ HOME_REBUILD_MIN_INTERVAL = 60  # 同一 key 60s 内只排一次后台重建，�
 # 28：复盘账本改为当日百日新高快照（不再展示历史验证样本）
 # 29：小涨连绵与弱市防守合并为一个列表（统一业绩分级，支持业绩优先排序）
 # 30：个股快讯补采集股票事件（立案/被抓/订单/大单）、风险码表与 AI 解释
-HOME_CACHE_SCHEMA = 30
+# 31：新增持续强板块跟踪（行业/概念 3/5/10/20 日窗口，多日持续性不按单日重排）
+# 32：持续强板块代表股增强（近 3 日走弱过滤、热度/业绩标签、点击板块详情接口）
+HOME_CACHE_SCHEMA = 32
 _HOME_MEMO: Dict[str, Any] = {}
 _HOME_REBUILD_LOCK = threading.Lock()
 _HOME_REBUILD_AT: Dict[str, float] = {}
@@ -944,6 +946,21 @@ def workbench_home(
     return _build_home(date_str, refresh=refresh)
 
 
+@router.get("/sector-persistence/detail")
+def workbench_sector_persistence_detail(
+    kind: str = Query(..., pattern="^(industry|concept)$"),
+    name: str = Query(..., min_length=1, max_length=80),
+    as_of: Optional[str] = Query(default=None, alias="as_of"),
+) -> Dict[str, Any]:
+    """持续强板块详情：点击板块查看更多代表股、30 日前复权日 K 与业绩/热度标签。"""
+    from src.services.sector_persistence_service import build_sector_detail
+
+    try:
+        return build_sector_detail(kind, name, as_of)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 def _invalidate_home_cache() -> None:
     """动作改动了案状态：清掉进程内与磁盘缓存，下次请求重新计算。"""
     _HOME_MEMO.clear()
@@ -1346,6 +1363,7 @@ def _build_home_payload(
             "defensive_moat": defensive_moat_section,
             "slow_climb": _slow_climb_merged(as_of, payload_scan, defensive_moat_section),
             "strong_watch": _strong_watch(review_date),
+            "sector_persistence": _sector_persistence(review_date),
             "focus_pool": _focus_pool(review_date),
             "broken_followup_brief": _broken_followup_brief(review_date),
             "news": _market_news(news_anchor),
@@ -3744,6 +3762,30 @@ def _strong_watch(as_of: str) -> Dict[str, Any]:
         "coverage": payload.get("coverage") or {},
         "limitations": payload.get("limitations") or [],
     }
+
+
+def _sector_persistence(as_of: str) -> Dict[str, Any]:
+    """持续强板块跟踪：只读 ``scripts/build_sector_persistence.py`` 的产物。
+
+    不是每天重排：按 3/5/10/20 个交易日窗口统计强日、涨停、资金、新高、抗跌与热榜概念活跃。
+    当日没有快照就退到最近一份并标 ``stale``。
+    """
+    from src.services.sector_persistence_service import latest_sector_persistence
+
+    payload = latest_sector_persistence(as_of)
+    if not payload:
+        return {
+            "status": "pending",
+            "reason": "还没有持续强板块快照（运行 scripts/build_sector_persistence.py --as-of <日期>）",
+            "window_days": [3, 5, 10, 20],
+            "watch_sectors": [],
+            "industries": [],
+            "concepts": [],
+            "limitations": [],
+        }
+    payload = dict(payload)
+    payload["stale"] = str(payload.get("as_of") or "") != as_of
+    return payload
 
 
 def _market_review(as_of: str, *, refresh: bool = False, cache_only: bool = True) -> Dict[str, Any]:

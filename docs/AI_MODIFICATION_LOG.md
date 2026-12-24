@@ -2,6 +2,39 @@
 
 本文件保留已有工作台变更记录；个人策略的详细变更记在 `个人策略文档/个人策略修改记录.md`，不再复述旧规划的阅读顺序与施工状态。
 
+## 2026-12-24 工作台滚动 / 鼠标滑动卡顿优化
+
+- 需求（用户原话）：「今天变了什么 / 上涨线索 这些 我滑动鼠标时候，感觉有点卡，你看一下原因」。
+- 核查：工作台首屏仅 442 DOM 节点、2,385px，默认滚动主线程几乎没有耗时；展开多个区块后可达 1.3 万+节点、上万像素。Chrome Trace 实测滚动时主要成本是栅格化：大卡片双层线性渐变 + 半透明底、固定定位的顶部「快捷跳转」按钮 `backdrop-blur-md`、Tooltip `backdrop-blur-xl` 会持续触发重绘/重算模糊；鼠标停在工作台滚动时的 hover 重绘会进一步放大。
+- 改了什么：`Shell.tsx` 固定搜索按钮去 `backdrop-blur-md` 改实底 `bg-card`；`Tooltip.tsx` 去 `backdrop-blur-xl` 改实底 `bg-elevated`；`WorkbenchPage.tsx` 内容容器加 `workbench-page`；`index.css` 增加 `.workbench-page .terminal-card` 实底 `hsl(var(--card))` + 实线边框（保留圆角与阴影）。无交互、信息、数据变化。
+- 验证：无头 Chrome + 真实 12-24 首页快照 + mock API：页面 `backdrop-filter` 元素 1→0；全展开滚动 2s Trace RasterTask ~200–246ms → ~112ms（约减半），Paint 同步下降；`npm run lint`（仅既有 1 warning）、`npm run build`、`npx vitest run Tooltip.test.tsx WorkbenchInteractions.test.tsx` 54 passed。已重建 static，需硬刷新；纯前端，无需重启服务。
+- 回滚：恢复 `Shell.tsx` / `Tooltip.tsx` / `index.css` 的 backdrop 类与 `.terminal-card` 原背景，移除 wrapper class。
+
+## 2026-12-24 持续强板块：剔除转弱股 + 点击板块进入个股详情（30 日 K）
+
+- 需求（用户原话）：「热榜概念 · 多日活跃 半导体概念 为啥选到 康强电子 感觉不强，不需要看」「现在的展示，都是在后面显示个股，我感觉是不是点击板块进入，显示个股情况，每个个股显示一下30日k线，是不是更好一点，同时这个股可以显示多一点，最近走势不错的，或者有业绩的，或者很热的」。
+- 原因：`半导体概念` 近 20 日热榜候选 12 只，康强电子仅 1 天出现在复盘口径热榜、近 3 日 -4.46%、最新日 -2.35%，但原过滤只看近 5 日涨幅（+10.74%）为正，所以仍被列入；同时表格行内最多只展示 4~6 只，缺少 30 日 K 与业绩/热度证据。
+- 改了什么：`sector_persistence_service` 概念/行业代表股新增近 3 日跌幅 >3% 视为转弱剔除（保留原有 ST/退、北交所/科创板、近 5 日≤0、最新日跌幅>5%），补 `ret3` / 热榜天数 / 最高排名 / 概念热度与本地 `profile/fina_indicator_<code>.csv`（公告日 ≤ as_of）业绩标签（业绩强/有业绩），按走势+热榜+业绩综合强度排序；快照 schema 1→2 增加 `candidate_count` / `stock_count`；新增 `build_sector_detail` 与 `GET /api/v1/workbench/sector-persistence/detail`，按需返回最多 20 只个股、30 日前复权日 K 与业绩/热度字段；首页缓存 schema 31→32。前端 `SectorPersistence.tsx` 表格行不再内联个股，整行/按钮点击进入 `SectorBoardDetail.tsx` 详情（返回按钮、个股卡片、30 日 K SVG、走势/热榜/业绩标签），`api/workbench.ts` 增 `getSectorDetail` 与类型。
+- 验证：`tests/test_sector_persistence_service.py` 5 passed（近 3 日走弱但业绩强仍剔除、详情 30 根 K、无效 kind 等）；工作台契约/回归/热榜刷新 74 passed；前端 `SectorPersistence.test.tsx` 2 passed（点击概念/行业进入详情、30 日 K、返回）；`npm run lint` 仅既有 1 warning、`tsc -b` / `npm run build` 通过；12-24 真实数据重建快照与首页缓存：机器人概念候选 38 只过滤后 14 只、半导体概念候选 12 只过滤后仅 1 只（康强电子已剔除）；浏览器用真实快照验证详情 14 张个股卡片与 14 个 30 日 K 图渲染无报错。服务已重启，需硬刷新页面。
+- 限制 / 回滚：概念候选来自近 20 日热榜概念标签、行业候选来自近 20 日复盘涨停记录，非完整成分股；业绩与热榜均只读本地缓存，缺失不推断；不改既有策略阈值与调度。回滚 = 移除详情接口/组件、新增过滤与字段，恢复表格行内代表股与 schema/首页缓存版本。
+
+## 2026-12-24 持续强板块跟踪（多日窗口）
+
+- 需求：用户不要每日重排的板块强度榜；要看一段时间内反复被市场选择的板块（中间可调整、
+  一直有个股强），证据为板块涨停家数、资金进入、指数新高（也可）与相对强度；概念结合热榜与催化。
+- 实现：新增 `src/services/sector_persistence_service.py`（只读 `board_quotes` / `review` /
+  `ths_industry_flow` / `hot_board` 本地缓存）、`scripts/build_sector_persistence.py`、
+  `config/sector_watchlist.json`；`api/v1/endpoints/workbench.py` 新增 `_sector_persistence`
+  与 `sections.sector_persistence`，HOME_CACHE_SCHEMA 30→31；前端新增
+  `SectorPersistence.tsx` 并接入工作台；`run_workbench_postprocess.sh` 增加 `sector_persistence` 步骤。
+- 验证：`tests/test_sector_persistence_service.py` 3 passed；`scripts/build_sector_persistence.py --as-of 2026-12-24`
+  用真实缓存生成 90 行业/186 概念（20 交易日）；`npm run lint`、`npm run build` 通过；相关
+  workbench 后端测试通过（见交付说明）。
+- 限制 / 回滚：只读新增；不改既有策略、扫描、阈值；行业指数新高为缓存指数、非个股新高；
+  异源行情日剔除；概念代表股按 `stock_daily` 过滤 ST/退、北交所/科创板、近5日涨幅≤0、最新日跌超5%的票，
+  按近5日复权涨幅排序；个股抗跌与完整成分仍待板块成分映射。回滚 = 移除
+  分区/服务/脚本/配置/夜间步骤并回退 schema。
+
 ## 2026-12-23 展示层统一隐藏低于 2 元股票
 
 - 需求：用户反馈今日触发扫描里 0.5~1.9 元的低价股可能是退市风险票，不需要看；除热板外其他模块展示时同样不显示低于 2 元的股票。

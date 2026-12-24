@@ -860,6 +860,7 @@ class McpReadOnlySurfaceTestCase(unittest.TestCase):
             "box_oscillation",
             "bull_trend",
             "chan_theory",
+            "commodity_price_pass_through",
             "dragon_head",
             "emotion_cycle",
             "event_driven",
@@ -871,6 +872,7 @@ class McpReadOnlySurfaceTestCase(unittest.TestCase):
             "one_yang_three_yin",
             "rsi_mean_reversion",
             "shrink_pullback",
+            "theme_core_mapper",
             "turtle_donchian",
             "vcp_breakout",
             "volume_breakout",
@@ -907,7 +909,7 @@ class McpReadOnlySurfaceTestCase(unittest.TestCase):
             self.assertEqual(dragon["category"], "trend")
             self.assertEqual(dragon["source"], "builtin")
             self.assertIn("Dragon Head Strategy", dragon["instructions"])
-            self.assertIn("get_sector_rankings", dragon["required_tools"])
+            self.assertIn("analyze_dragon_head", dragon["required_tools"])
             self.assertNotIn("entrypoint", dragon)
             self.assertNotIn("bundle_dir", dragon)
 
@@ -982,7 +984,7 @@ class McpReadOnlySurfaceTestCase(unittest.TestCase):
             surface = McpReadOnlySurface(config=cfg)
 
             uris = {item["uri"] for item in surface.list_resources()}
-            self.assertEqual(len(uris), 20)
+            self.assertEqual(len(uris), 22)
             self.assertNotIn("dsa://strategies/private_alpha", uris)
 
             with self.assertRaises(ValueError):
@@ -1028,7 +1030,7 @@ class McpReadOnlySurfaceTestCase(unittest.TestCase):
                 types.ListResourcesRequest(method="resources/list")
             )
             resources = list_res.root.resources
-            self.assertEqual(len(resources), 20)
+            self.assertEqual(len(resources), 22)
             self.assertEqual(str(resources[0].uri), "dsa://strategies/bollinger_squeeze")
             self.assertEqual(str(resources[-1].uri), "dsa://strategies/wave_theory")
             self.assertTrue(all(res.mimeType == "application/json" for res in resources))
@@ -1200,7 +1202,7 @@ class McpReadOnlySurfaceTestCase(unittest.TestCase):
             assert legacy_server.list_resources_handler is not None
             assert legacy_server.read_resource_handler is not None
             listed = await legacy_server.list_resources_handler()
-            self.assertEqual(len(listed), 20)
+            self.assertEqual(len(listed), 22)
             self.assertEqual(listed[0]["uri"], "dsa://strategies/bollinger_squeeze")
             self.assertEqual(listed[0]["mimeType"], "application/json")
 

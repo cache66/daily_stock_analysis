@@ -28,10 +28,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +89,7 @@ def _read_quote_float(quote: Any, *field_names: str) -> Optional[float]:
             except Exception:
                 raw_value = None
 
-        if raw_value is None:
+        if raw_value is None or isinstance(raw_value, bool):
             continue
 
         if isinstance(raw_value, str):
@@ -99,11 +100,38 @@ def _read_quote_float(quote: Any, *field_names: str) -> Optional[float]:
                 continue
 
         try:
-            return float(raw_value)
+            value = float(raw_value)
         except (TypeError, ValueError):
             continue
+        if math.isfinite(value):
+            return value
 
     return None
+
+
+# volume_spike baseline: mean volume of the sessions before the latest bar.
+VOLUME_SPIKE_LOOKBACK_SESSIONS = 20
+
+
+def measure_volume_spike(volumes: Any) -> Tuple[float, float]:
+    """Return ``(latest_volume, average_volume)`` for a ``volume_spike`` rule.
+
+    ``volumes`` is the daily volume column in date order. The latest bar is
+    compared with the mean of the ``VOLUME_SPIKE_LOOKBACK_SESSIONS`` bars
+    before it ("近 20 日均量"); the latest bar is not part of its own baseline.
+    With fewer prior bars the available ones are used; with none the average
+    is ``0.0`` so callers can treat it as unavailable.
+
+    Every volume_spike entry point (``EventMonitor`` and ``AlertService``)
+    must use this helper so the same rule gives the same result.
+
+    Raises ``IndexError`` for an empty series and ``TypeError`` /
+    ``ValueError`` for non-numeric volumes.
+    """
+    latest_volume = float(volumes.iloc[-1])
+    prior_volumes = volumes.iloc[-(VOLUME_SPIKE_LOOKBACK_SESSIONS + 1):-1]
+    average_volume = float(prior_volumes.mean()) if not prior_volumes.empty else 0.0
+    return latest_volume, average_volume
 
 
 @dataclass
@@ -339,7 +367,7 @@ class EventMonitor:
                 from data_provider import DataFetcherManager
 
                 fm = DataFetcherManager()
-                return fm.get_daily_data(rule.stock_code, days=20)
+                return fm.get_daily_data(rule.stock_code, days=VOLUME_SPIKE_LOOKBACK_SESSIONS)
 
             result = await asyncio.to_thread(_fetch_daily_data)
             # get_daily_data returns (df, source) tuple or None
@@ -349,8 +377,7 @@ class EventMonitor:
             if df is None or df.empty:
                 return None
 
-            avg_vol = df["volume"].mean()
-            latest_vol = df["volume"].iloc[-1]
+            latest_vol, avg_vol = measure_volume_spike(df["volume"])
 
             if avg_vol > 0 and latest_vol > avg_vol * rule.multiplier:
                 return TriggeredAlert(

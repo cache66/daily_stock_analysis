@@ -22,6 +22,21 @@ from anyio._backends import _asyncio
 
 T = TypeVar("T")
 
+
+@pytest.fixture(autouse=True)
+def isolate_history_disk_cache(monkeypatch):
+    """Tests must not read or write the developer's local history disk cache."""
+    monkeypatch.setenv("HISTORY_DISK_CACHE_ENABLED", "false")
+
+
+@pytest.fixture(autouse=True)
+def isolate_bedrock_environment(request, monkeypatch):
+    """Offline gateway tests must not dispatch with the developer's AWS profile."""
+    if request.node.get_closest_marker("network") is None:
+        for key in ("AWS_BEARER_TOKEN_BEDROCK", "AWS_REGION", "AWS_DEFAULT_REGION", "BEDROCK_USE_AWS_CREDENTIALS"):
+            monkeypatch.delenv(key, raising=False)
+
+
 _original_call_soon_threadsafe = asyncio.BaseEventLoop.call_soon_threadsafe
 
 
@@ -144,6 +159,8 @@ _asyncio.AsyncIOBackend.run_async_from_thread = classmethod(_run_async_from_thre
 
 class _ThreadlessTestClient:
     """Small TestClient replacement that avoids AnyIO's cross-thread portal."""
+
+    __test__ = False
 
     def __init__(
         self,

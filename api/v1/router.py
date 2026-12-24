@@ -16,6 +16,7 @@ from api.v1.endpoints import (
     agent,
     alerts,
     screening,
+    market_sentiment,
     analysis,
     auth,
     backtest,
@@ -124,6 +125,12 @@ router.include_router(
     workbench.router,
     prefix="/workbench",
     tags=["Workbench"]
+)
+
+router.include_router(
+    market_sentiment.router,
+    prefix="/market-sentiment",
+    tags=["Market Sentiment"],
 )
 
 router.include_router(

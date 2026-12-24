@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from threading import BoundedSemaphore, RLock, Thread
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -46,18 +48,35 @@ _DIVIDEND_KEYWORD_MAP: Dict[str, List[str]] = {
         "税前派息(元/股)",
         "现金分红(税前)",
     ],
+    # AkShare dividend endpoints quote cash dividends per 10 shares (RMB, pre-tax):
+    # - stock_fhps_detail_em: "现金分红-现金分红比例"
+    # - stock_history_dividend_detail: "派息"
+    # - stock_dividend_cninfo: "派息比例"
+    "per_10_shares_exact": [
+        "现金分红-现金分红比例",
+        "派息",
+        "派息比例",
+        "现金分红比例",
+        "每10股派息",
+        "每10股派现",
+        "税前派息(元/10股)",
+        "10股派息",
+    ],
     "plan_text": [
+        "现金分红-现金分红比例描述",
+        "实施方案分红说明",
         "分配方案",
         "分红方案",
-        "实施方案",
         "派息方案",
-        "方案",
-        "预案",
         "方案说明",
+        "分红说明",
+        "分红送配方案",
+        "预案",
     ],
+    "status": ["方案进度", "进度"],
     "ex_dividend_date": ["除权除息日", "除息日", "除权日", "除权除息", "除息日期"],
     "record_date": ["股权登记日", "登记日"],
-    "announce_date": ["公告日期", "公告日", "实施公告日", "预案公告日"],
+    "announce_date": ["最新公告日期", "实施方案公告日期", "公告日期", "公告日", "实施公告日", "预案公告日"],
     "report_date": ["报告期", "报告日期", "截止日期", "统计截止日期"],
 }
 
@@ -78,6 +97,16 @@ _FINANCIAL_SERIES_KEYWORD_MAP: Dict[str, List[str]] = {
     "net_margin": ["销售净利率", "净利率", "净利润率"],
     "operating_margin": ["营业利润率"],
 }
+_PLAN_TEXT_EXCLUDE_SUBSTRINGS = ("进度", "日期", "公告日", "时间", "率")
+_DIVIDEND_INACTIVE_STATUS_KEYWORDS = ("未通过", "停止实施", "取消", "不分配", "终止")
+
+
+def _cn_market_today() -> date:
+    """Return the current calendar date in the CN market timezone (Asia/Shanghai)."""
+    try:
+        return datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    except Exception:
+        return datetime.now(timezone(timedelta(hours=8))).date()
 
 
 def _safe_float(value: Any) -> Optional[float]:
@@ -186,16 +215,52 @@ def _latest_institution_quarter(today: Optional[date] = None) -> str:
     return f"{period.year}{period.month // 3}"
 
 
-def _pick_by_keywords(row: pd.Series, keywords: List[str]) -> Optional[Any]:
+def _is_non_empty_cell(val: Any) -> bool:
+    if val is None:
+        return False
+    try:
+        if pd.isna(val):
+            return False
+    except (TypeError, ValueError):
+        pass
+    return str(val).strip().lower() not in ("", "-", "nan", "none", "nat", "<na>")
+
+
+def _pick_by_keywords(
+    row: pd.Series,
+    keywords: List[str],
+    *,
+    exclude_substrings: Tuple[str, ...] = (),
+    exact_only: bool = False,
+) -> Optional[Any]:
+    """Return first non-empty row value matching keywords in priority order.
+
+    Exact column matches take precedence over substring matches, and keywords
+    are evaluated in priority order so generic tokens never shadow specific
+    schema columns (e.g. CNINFO's ``实施方案公告日期`` vs ``实施方案分红说明``).
     """
-    Return first non-empty row value whose column name contains any keyword.
-    """
-    for col in row.index:
-        col_s = str(col)
-        if any(k in col_s for k in keywords):
-            val = row.get(col)
-            if val is not None and str(val).strip() not in ("", "-", "nan", "None"):
-                return val
+    columns = [(col, str(col)) for col in row.index]
+
+    for keyword in keywords:
+        for col, col_s in columns:
+            if exclude_substrings and any(ex in col_s for ex in exclude_substrings):
+                continue
+            if col_s == keyword:
+                val = row.get(col)
+                if _is_non_empty_cell(val):
+                    return val
+
+    if exact_only:
+        return None
+
+    for keyword in keywords:
+        for col, col_s in columns:
+            if exclude_substrings and any(ex in col_s for ex in exclude_substrings):
+                continue
+            if keyword in col_s:
+                val = row.get(col)
+                if _is_non_empty_cell(val):
+                    return val
     return None
 
 
@@ -222,41 +287,65 @@ def _parse_dividend_plan_to_per_share(plan_text: str) -> Optional[float]:
         return None
 
     for pattern in (
-        r"(?:每)?\s*10\s*股?\s*派(?:发)?\s*([0-9]+(?:\.[0-9]+)?)\s*元",
-        r"10\s*派\s*([0-9]+(?:\.[0-9]+)?)\s*元",
+        r"(?:每)?\s*10\s*股?[^，。；;派]*?派(?:发现金红利|发现金|发|现金红利|现金|息)?\s*([0-9]+(?:\.[0-9]+)?)\s*元",
+        r"(?:每)?\s*10\s*股?[^，。；;派]*?派(?:发现金红利|发现金|发|现金红利|现金|息)?\s*([0-9]+(?:\.[0-9]+)?)(?=$|[\s(（,，;；])",
     ):
         match = re.search(pattern, text)
         if match:
             parsed = _safe_float(match.group(1))
-            if parsed is not None and parsed > 0:
+            if parsed is not None and math.isfinite(parsed) and parsed > 0:
                 return parsed / 10.0
 
-    match_per_share = re.search(r"每\s*股\s*派(?:发)?\s*([0-9]+(?:\.[0-9]+)?)\s*元", text)
+    match_per_share = re.search(
+        r"每\s*股\s*派(?:发现金红利|发现金|发|现金红利|现金|息)?\s*([0-9]+(?:\.[0-9]+)?)\s*元",
+        text,
+    )
     if match_per_share:
         parsed = _safe_float(match_per_share.group(1))
-        if parsed is not None and parsed > 0:
+        if parsed is not None and math.isfinite(parsed) and parsed > 0:
             return parsed
     return None
 
 
 def _extract_cash_dividend_per_share(row: pd.Series) -> Optional[float]:
     """Extract pre-tax cash dividend per share from a row."""
-    plan_text = _safe_str(_pick_by_keywords(row, _DIVIDEND_KEYWORD_MAP["plan_text"]))
+    status_text = _safe_str(_pick_by_keywords(row, _DIVIDEND_KEYWORD_MAP["status"], exact_only=True))
+    if status_text and any(token in status_text for token in _DIVIDEND_INACTIVE_STATUS_KEYWORDS):
+        return None
+
+    plan_text = _safe_str(
+        _pick_by_keywords(
+            row,
+            _DIVIDEND_KEYWORD_MAP["plan_text"],
+            exclude_substrings=_PLAN_TEXT_EXCLUDE_SUBSTRINGS,
+        )
+    )
     # Keep pre-tax semantics; skip explicit after-tax plans unless pre-tax marker exists.
     if "税后" in plan_text and "税前" not in plan_text and "含税" not in plan_text:
         return None
 
     direct = _safe_float(_pick_by_keywords(row, _DIVIDEND_KEYWORD_MAP["per_share"]))
-    if direct is not None and direct > 0:
+    if direct is not None and math.isfinite(direct) and direct > 0:
         return direct
+
+    per_10_shares = _safe_float(
+        _pick_by_keywords(row, _DIVIDEND_KEYWORD_MAP["per_10_shares_exact"], exact_only=True)
+    )
+    if per_10_shares is not None and math.isfinite(per_10_shares) and per_10_shares > 0:
+        return per_10_shares / 10.0
+
     return _parse_dividend_plan_to_per_share(plan_text)
 
 
-def _filter_rows_by_code(df: pd.DataFrame, stock_code: str) -> pd.DataFrame:
+def _filter_rows_by_code(
+    df: pd.DataFrame, stock_code: str, *, require_code: bool = False,
+) -> pd.DataFrame:
     if df is None or df.empty:
         return pd.DataFrame()
     code_cols = [c for c in df.columns if any(k in str(c) for k in ("代码", "股票代码", "证券代码", "symbol", "ts_code"))]
     if not code_cols:
+        if require_code:
+            raise ValueError("Market-wide result is missing a stock code column")
         return df
 
     target = _normalize_code(stock_code)
@@ -271,24 +360,73 @@ def _filter_rows_by_code(df: pd.DataFrame, stock_code: str) -> pd.DataFrame:
     return pd.DataFrame()
 
 
+def _recent_report_dates(now: Optional[datetime] = None) -> List[str]:
+    """Bound report-period fallback to the two most recently completed quarters."""
+    if now is None:
+        today = _cn_market_today()
+        now = datetime.combine(today, datetime.min.time())
+    quarter_start = datetime(now.year, (now.month - 1) // 3 * 3 + 1, 1)
+    dates = []
+    for _ in range(2):
+        end = quarter_start - timedelta(days=1)
+        dates.append(end.strftime("%Y%m%d"))
+        quarter_start = datetime(end.year, (end.month - 1) // 3 * 3 + 1, 1)
+    return dates
+
+
 def _normalize_report_date(value: Any) -> Optional[str]:
     parsed = _safe_datetime(value)
     return parsed.date().isoformat() if parsed else None
+
+
+def _earnings_forecast_summary(row: pd.Series) -> str:
+    """Read disclosure text by exact column, never an announcement date/rate."""
+    for column in ("业绩变动", "业绩变动原因", "预告类型", "预告", "摘要"):
+        value = row.get(column)
+        if isinstance(value, str) and value.strip().lower() not in ("", "-", "nan", "none", "nat", "<na>"):
+            return value.strip()[:200]
+    return ""
+
+
+def _earnings_quick_summary(row: pd.Series) -> str:
+    """Summarize AkShare's numeric quick-report columns, excluding metadata."""
+    fields = (
+        ("营业收入-营业收入", "营业收入", "元"),
+        ("营业收入-同比增长", "营收同比", "%"),
+        ("净利润-净利润", "净利润", "元"),
+        ("净利润-同比增长", "净利润同比", "%"),
+        ("每股收益", "每股收益", "元"),
+        ("净资产收益率", "净资产收益率", "%"),
+    )
+    parts = []
+    for column, label, unit in fields:
+        value = _safe_float(row.get(column))
+        if value is not None and math.isfinite(value):
+            parts.append(f"{label}{value:.12g}{unit}")
+    return "；".join(parts)[:200]
 
 
 def _build_dividend_payload(
     dividend_df: pd.DataFrame,
     stock_code: str,
     max_events: int = 5,
+    *,
+    reference_date: Optional[date] = None,
 ) -> Dict[str, Any]:
     work_df = _filter_rows_by_code(dividend_df, stock_code)
     if work_df.empty:
         return {}
 
-    now_date = datetime.now().date()
+    if isinstance(reference_date, datetime):
+        now_date = reference_date.date()
+    elif isinstance(reference_date, date):
+        now_date = reference_date
+    else:
+        now_date = _cn_market_today()
     ttm_start_date = now_date - timedelta(days=365)
     dedupe_keys = set()
     events: List[Dict[str, Any]] = []
+    upcoming_events: List[Dict[str, Any]] = []
 
     for _, row in work_df.iterrows():
         if not isinstance(row, pd.Series):
@@ -300,8 +438,6 @@ def _build_dividend_payload(
         if event_dt is None:
             continue
         event_date = event_dt.date()
-        if event_date > now_date:
-            continue
 
         per_share = _extract_cash_dividend_per_share(row)
         if per_share is None or per_share <= 0:
@@ -312,21 +448,48 @@ def _build_dividend_payload(
             continue
         dedupe_keys.add(dedupe_key)
 
+        ex_date_obj = ex_dt.date() if ex_dt else None
+        record_date_obj = record_dt.date() if record_dt else None
+        announce_date_obj = announce_dt.date() if announce_dt else None
+
+        if event_date > now_date:
+            days_until_ex = (
+                (ex_date_obj - now_date).days
+                if ex_date_obj is not None and ex_date_obj > now_date
+                else None
+            )
+            upcoming_events.append(
+                {
+                    "event_date": event_date.isoformat(),
+                    "ex_dividend_date": ex_date_obj.isoformat() if ex_date_obj else None,
+                    "record_date": record_date_obj.isoformat() if record_date_obj else None,
+                    "announcement_date": announce_date_obj.isoformat() if announce_date_obj else None,
+                    "cash_dividend_per_share": round(per_share, 6),
+                    "is_pre_tax": True,
+                    "days_until_ex_dividend": days_until_ex,
+                    "days_until_event": (event_date - now_date).days,
+                }
+            )
+            continue
+
         events.append(
             {
                 "event_date": event_date.isoformat(),
-                "ex_dividend_date": ex_dt.date().isoformat() if ex_dt else None,
-                "record_date": record_dt.date().isoformat() if record_dt else None,
-                "announcement_date": announce_dt.date().isoformat() if announce_dt else None,
+                "ex_dividend_date": ex_date_obj.isoformat() if ex_date_obj else None,
+                "record_date": record_date_obj.isoformat() if record_date_obj else None,
+                "announcement_date": announce_date_obj.isoformat() if announce_date_obj else None,
                 "cash_dividend_per_share": round(per_share, 6),
                 "is_pre_tax": True,
             }
         )
 
-    if not events:
+    if not events and not upcoming_events:
         return {}
 
     events.sort(key=lambda item: item.get("event_date") or "", reverse=True)
+    upcoming_events.sort(
+        key=lambda item: item.get("ex_dividend_date") or item.get("event_date") or ""
+    )
     ttm_events: List[Dict[str, Any]] = []
     for item in events:
         event_dt = _safe_datetime(item.get("event_date"))
@@ -336,8 +499,23 @@ def _build_dividend_payload(
         if ttm_start_date <= event_date <= now_date:
             ttm_events.append(item)
 
-    return {
-        "events": events[:max(1, max_events)],
+    bounded_limit = max(1, max_events)
+    next_ex_event = next(
+        (item for item in upcoming_events if item.get("ex_dividend_date")),
+        None,
+    )
+    next_ex_dividend_date = (
+        next_ex_event["ex_dividend_date"] if next_ex_event is not None else None
+    )
+    days_until_ex_dividend = (
+        next_ex_event["days_until_ex_dividend"] if next_ex_event is not None else None
+    )
+
+    payload: Dict[str, Any] = {
+        "events": events[:bounded_limit],
+        "upcoming_events": upcoming_events[:bounded_limit],
+        "next_ex_dividend_date": next_ex_dividend_date,
+        "days_until_ex_dividend": days_until_ex_dividend,
         "ttm_event_count": len(ttm_events),
         "ttm_cash_dividend_per_share": (
             round(sum(float(item.get("cash_dividend_per_share") or 0.0) for item in ttm_events), 6)
@@ -346,6 +524,10 @@ def _build_dividend_payload(
         "coverage": "cash_dividend_pre_tax",
         "as_of": now_date.isoformat(),
     }
+    if upcoming_events:
+        anchor_upcoming = next_ex_event or upcoming_events[0]
+        payload["next_cash_dividend_per_share"] = anchor_upcoming.get("cash_dividend_per_share")
+    return payload
 
 
 def _find_first_matching_column(df: pd.DataFrame, keywords: List[str]) -> Optional[str]:
@@ -610,6 +792,46 @@ def _extract_shareholder_count_summary(df: pd.DataFrame) -> Dict[str, Any]:
     return summary
 
 
+def _financial_abstract_row(df: pd.DataFrame) -> Optional[pd.Series]:
+    """Normalize Sina's metric rows and report-period columns into one row."""
+    periods = [c for c in df.columns if re.fullmatch(r"\d{8}", str(c)) and _normalize_report_date(str(c))]
+    if not periods:
+        return None
+    period = max(periods, key=str)
+    metrics = df.drop_duplicates(subset=["指标"]).set_index("指标")[period]
+    # Include AkShare's unit-bearing labels; exact aliases keep percentages
+    # separate from amounts and preserve qualifiers such as weighted ROE.
+    aliases = {
+        "营业总收入": ["营业总收入", "营业收入", "营业总收入(元)"],
+        "归母净利润": ["归母净利润", "归属于母公司股东的净利润", "归属净利润(元)"],
+        "经营活动产生的现金流量净额": [
+            "经营活动产生的现金流量净额", "经营活动产生的现金流量净额(元)", "经营现金流量净额(元)", "经营现金流量净额",
+        ],
+        "营业收入同比": ["营业总收入同比增长率", "营业收入同比增长率", "营业总收入同比增长(%)", "营业总收入增长率"],
+        "净利润同比": ["净利润同比增长率", "归母净利润同比增长率", "归属净利润同比增长(%)", "归属母公司净利润增长率"],
+        "净资产收益率": ["净资产收益率", "净资产收益率(加权)", "净资产收益率(%)", "净资产收益率(加权)(%)", "净资产收益率(ROE)"],
+        "毛利率": ["销售毛利率", "毛利率", "销售毛利率(%)"],
+    }
+    values = {"报告期": str(period)}
+    for key, names in aliases.items():
+        for name in names:
+            value = _safe_float(metrics.get(name))
+            if value is not None and math.isfinite(value):
+                values[key] = value
+                break
+    return pd.Series(values)
+
+
+def _is_akshare_empty_payload_error(func_name: str, exc: BaseException) -> bool:
+    """Return True when AkShare raises an empty-DataFrame ValueError on a 200-OK empty payload."""
+    if func_name not in {"stock_individual_fund_flow", "stock_sector_fund_flow_rank"}:
+        return False
+    if isinstance(exc, json.JSONDecodeError) or not isinstance(exc, ValueError):
+        return False
+    message = str(exc)
+    return "Expected axis has 0 elements" in message or "No objects to concatenate" in message
+
+
 class AkshareFundamentalAdapter:
     """AkShare adapter for fundamentals, capital flow and dragon-tiger signals."""
 
@@ -697,6 +919,9 @@ class AkshareFundamentalAdapter:
     def _call_df_candidates(
         self,
         candidates: List[Tuple[str, Dict[str, Any]]],
+        *,
+        stock_code: Optional[str] = None,
+        validator: Optional[Callable[[pd.DataFrame], bool]] = None,
     ) -> Tuple[Optional[pd.DataFrame], Optional[str], List[str]]:
         errors: List[str] = []
         try:
@@ -726,6 +951,8 @@ class AkshareFundamentalAdapter:
                     else:
                         cached = {"df": None, "source": None, "error": None}
                 except Exception as exc:
+                    if _is_akshare_empty_payload_error(func_name, exc):
+                        continue
                     cached = {"df": None, "source": None, "error": f"{func_name}:{type(exc).__name__}"}
                 with self._df_candidates_cache_lock:
                     self._df_candidates_cache[cache_key] = cached
@@ -733,12 +960,17 @@ class AkshareFundamentalAdapter:
             cached_error = str(cached.get("error") or "").strip()
             if cached_error:
                 errors.append(cached_error)
-                continue
-
             cached_df = cached.get("df")
             if isinstance(cached_df, pd.DataFrame) and not cached_df.empty:
-                source_name = str(cached.get("source") or func_name)
-                return cached_df.copy(deep=False), source_name, errors
+                candidate_df = cached_df
+                if stock_code is not None:
+                    # Market-wide endpoints must contain the requested stock.
+                    # A nonempty table for other stocks must not stop fallback.
+                    candidate_df = _filter_rows_by_code(candidate_df, stock_code, require_code=True)
+                if isinstance(candidate_df, pd.DataFrame) and not candidate_df.empty:
+                    if validator is None or validator(candidate_df):
+                        source_name = str(cached.get("source") or func_name)
+                        return candidate_df.copy(deep=False), source_name, errors
         return None, None, errors
 
     def _market_expectation_cache_file(
@@ -932,6 +1164,7 @@ class AkshareFundamentalAdapter:
         stock_code: str,
         *,
         enabled_blocks: Optional[Iterable[str]] = None,
+        reference_date: Optional[date] = None,
     ) -> Dict[str, Any]:
         """
         Return normalized fundamental blocks from AkShare with partial tolerance.
@@ -949,6 +1182,20 @@ class AkshareFundamentalAdapter:
             "source_chain": [],
             "errors": [],
         }
+
+        # Reuse the provider's market mapping after package initialization;
+        # importing it at module scope would cycle through data_provider.base.
+        from .akshare_fetcher import _to_sina_tx_symbol
+
+        shareholder_symbol = _to_sina_tx_symbol(stock_code)
+        stock_code = _normalize_code(stock_code)
+        if isinstance(reference_date, datetime):
+            market_today = reference_date.date()
+        elif isinstance(reference_date, date):
+            market_today = reference_date
+        else:
+            market_today = _cn_market_today()
+        report_dates = _recent_report_dates()
 
         # Financial indicators
         if "financial" in enabled_block_set:
@@ -1060,16 +1307,39 @@ class AkshareFundamentalAdapter:
                     ).as_dict()
                     result["source_chain"].append(f"earnings_quick:{quick_source}")
 
-        # Dividend details (cash dividend, pre-tax)
+        # Dividend details (cash dividend, pre-tax); validate parsed output so a
         if "dividend" in enabled_block_set:
-            dividend_df, dividend_source, dividend_errors = self._call_df_candidates([
-                ("stock_fhps_detail_em", {"symbol": stock_code}),
-                ("stock_history_dividend_detail", {"symbol": stock_code, "indicator": "分红", "date": ""}),
-                ("stock_dividend_cninfo", {"symbol": stock_code}),
-            ])
+            # non-empty but unparseable primary table falls back to secondary sources.
+            dividend_payload_holder: Dict[str, Any] = {}
+
+            def _validate_dividend_df(df: pd.DataFrame) -> bool:
+                parsed = _build_dividend_payload(
+                    df,
+                    stock_code,
+                    max_events=5,
+                    reference_date=market_today,
+                )
+                if parsed:
+                    dividend_payload_holder["payload"] = parsed
+                    return True
+                return False
+
+            dividend_df, dividend_source, dividend_errors = self._call_df_candidates(
+                [
+                    ("stock_fhps_detail_em", {"symbol": stock_code}),
+                    ("stock_history_dividend_detail", {"symbol": stock_code, "indicator": "分红", "date": ""}),
+                    ("stock_dividend_cninfo", {"symbol": stock_code}),
+                ],
+                validator=_validate_dividend_df,
+            )
             result["errors"].extend(dividend_errors)
             if dividend_df is not None:
-                dividend_payload = _build_dividend_payload(dividend_df, stock_code, max_events=5)
+                dividend_payload = dividend_payload_holder.get("payload") or _build_dividend_payload(
+                    dividend_df,
+                    stock_code,
+                    max_events=5,
+                    reference_date=market_today,
+                )
                 if dividend_payload:
                     result["earnings"]["dividend"] = dividend_payload
                     result["source_chain"].append(f"dividend:{dividend_source}")

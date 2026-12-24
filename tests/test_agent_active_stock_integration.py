@@ -217,6 +217,9 @@ def test_convergence_builtin_asset_contracts_match_actual_factory():
         "calculate_quant_factors": ("stock", "index"),
         "search_stock_news": ("stock", "index"), "search_comprehensive_intel": ("stock", "index"),
         "get_stock_backtest_summary": ("stock",),
+        "analyze_commodity_pass_through": ("stock",),
+        "analyze_dragon_head": ("stock",),
+        "analyze_theme_core_mapper": ("stock",),
     }
     registry = get_tool_registry()
     # Inspect actual public tool list, not a copied registration fixture.

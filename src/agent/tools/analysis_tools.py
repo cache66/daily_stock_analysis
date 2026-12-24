@@ -6,6 +6,7 @@ Tools:
 - analyze_trend: comprehensive technical trend analysis
 """
 
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal, DecimalException
 import logging
@@ -27,6 +28,10 @@ _ANALYSIS_READ_POLICY = ToolPolicy.declared(
     permissions=["market_data:read"],
     scope_dimensions=["stock"],
     supported_asset_types=("stock", "index"),
+)
+_ANALYSIS_STOCK_ONLY_POLICY = replace(
+    _ANALYSIS_READ_POLICY,
+    supported_asset_types=("stock",),
 )
 
 
@@ -854,6 +859,7 @@ analyze_commodity_pass_through_tool = ToolDefinition(
     ],
     handler=_handle_analyze_commodity_pass_through,
     category="analysis",
+    policy=_ANALYSIS_STOCK_ONLY_POLICY,
 )
 
 
@@ -909,6 +915,7 @@ analyze_dragon_head_tool = ToolDefinition(
     ],
     handler=_handle_analyze_dragon_head,
     category="analysis",
+    policy=_ANALYSIS_STOCK_ONLY_POLICY,
 )
 
 
@@ -972,6 +979,7 @@ analyze_theme_core_mapper_tool = ToolDefinition(
     ],
     handler=_handle_analyze_theme_core_mapper,
     category="analysis",
+    policy=_ANALYSIS_STOCK_ONLY_POLICY,
 )
 
 

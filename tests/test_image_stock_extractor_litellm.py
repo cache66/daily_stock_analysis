@@ -7,6 +7,7 @@ Covers:
 - _call_litellm_vision(): request payload / timeout / error handling
 - extract_stock_codes_from_image(): magic bytes check, parsing
 """
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest

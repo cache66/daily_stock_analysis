@@ -142,6 +142,78 @@ def _drop_hidden_board_stocks(value: Any) -> Any:
     return value
 
 
+LOW_PRICE_HIDE_YUAN = 2.0  # 2026-12-23 用户口径：展示时隐藏收盘价低于 2 元的股票
+
+
+def _code_key(value: Any) -> str:
+    text = str(value or "").strip().upper()
+    if "." in text:
+        text = text.split(".", 1)[0]
+    if len(text) > 6 and text[:2] in ("SZ", "SH", "BJ"):
+        text = text[2:]
+    return text.zfill(6) if text.isdigit() else text
+
+
+def _low_price_codes(as_of: Any) -> set:
+    """as_of 收盘价低于 2 元的代码集合；查询失败时返回空集（宁可不滤也不阻断首页）。"""
+    day = str(as_of or "")[:10]
+    if not day:
+        return set()
+    try:
+        from src.storage import DatabaseManager
+        from sqlalchemy import text
+
+        db = DatabaseManager.get_instance()
+        with db.session_scope() as session:
+            rows = session.execute(
+                text(
+                    "select code from stock_daily "
+                    "where date = :d and close is not null and close < :limit"
+                ),
+                {"d": day, "limit": LOW_PRICE_HIDE_YUAN},
+            ).fetchall()
+    except Exception:  # noqa: BLE001 - 低价过滤失败不拖垮工作台首页
+        logger.warning("低价股查询失败 as_of=%s，本轮跳过过滤", day, exc_info=True)
+        return set()
+    return {_code_key(row[0]) for row in rows if str(row[0] or "").strip()}
+
+
+def _drop_low_price_stocks(
+    value: Any,
+    low_codes: set,
+    stats: Optional[Dict[str, int]] = None,
+) -> Any:
+    """递归隐藏展示载荷里的低价股行（不改原对象；热榜由调用方跳过）。
+
+    匹配 ``code`` 单值的行，以及 ``codes`` 全部为低价股的市场快讯条目；
+    只在浏览器展示层生效，后台快照、导出与统计不变。
+    """
+    if not low_codes:
+        return value
+    if isinstance(value, dict):
+        return {key: _drop_low_price_stocks(item, low_codes, stats) for key, item in value.items()}
+    if isinstance(value, list):
+        kept: List[Any] = []
+        for item in value:
+            drop = False
+            if isinstance(item, dict):
+                code = _code_key(item.get("code")) if item.get("code") else ""
+                if code and code in low_codes:
+                    drop = True
+                else:
+                    codes = item.get("codes")
+                    if isinstance(codes, list) and codes:
+                        normalized = {_code_key(code) for code in codes if str(code or "").strip()}
+                        drop = bool(normalized) and normalized <= low_codes
+            if drop:
+                if stats is not None:
+                    stats["dropped"] = int(stats.get("dropped") or 0) + 1
+                continue
+            kept.append(_drop_low_price_stocks(item, low_codes, stats))
+        return kept
+    return value
+
+
 def _home_cache_get(key: str, review_date: str, max_age: int) -> Optional[Dict[str, Any]]:
     memo = _HOME_MEMO.get(key)
     if memo and time.monotonic() - memo[1] <= HOME_MEMO_TTL:
@@ -189,18 +261,65 @@ CLIENT_TRIGGER_GROUPS = frozenset({
 
 
 def _client_home_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """裁剪浏览器首页载荷：去掉前端不展示的整块，保留磁盘缓存/导出所需完整数据。"""
+    """裁剪浏览器首页载荷：去掉前端不展示的整块，保留磁盘缓存/导出所需完整数据。
+
+    展示口径（2026-12-23）：除热榜外，收盘价低于 2 元的股票从各名单隐藏；
+    只在浏览器载荷生效，不写回磁盘缓存/导出，也不改扫描或策略快照。
+    """
     sections = payload.get("sections")
     if not isinstance(sections, dict):
         return payload
-    slim = {key: value for key, value in sections.items() if key not in CLIENT_HIDDEN_SECTIONS}
+    low_codes = _low_price_codes(payload.get("as_of") or payload.get("review_as_of"))
+    stats: Dict[str, int] = {"dropped": 0}
+    slim: Dict[str, Any] = {}
+    for key, value in sections.items():
+        if key in CLIENT_HIDDEN_SECTIONS:
+            continue
+        slim[key] = value if key == "hot_board" else _drop_low_price_stocks(value, low_codes, stats)
     trigger = sections.get("trigger_scan")
     if isinstance(trigger, dict) and isinstance(trigger.get("items"), dict):
-        slim_trigger = dict(trigger)
+        slim_trigger = dict(slim.get("trigger_scan") or {})
+        old_items = trigger["items"]
+        new_items = slim_trigger.get("items") if isinstance(slim_trigger.get("items"), dict) else {}
+        counts = dict(slim_trigger.get("counts") or {})
+        for name, old_rows in old_items.items():
+            new_rows = new_items.get(name)
+            if not isinstance(old_rows, list) or not isinstance(new_rows, list):
+                continue
+            removed = len(old_rows) - len(new_rows)
+            if removed > 0 and isinstance(counts.get(name), (int, float)):
+                counts[name] = max(0, counts[name] - removed)
+        slim_trigger["counts"] = counts
         slim_trigger["items"] = {
-            key: value for key, value in trigger["items"].items() if key in CLIENT_TRIGGER_GROUPS
+            key: value for key, value in new_items.items() if key in CLIENT_TRIGGER_GROUPS
         }
         slim["trigger_scan"] = slim_trigger
+    if stats["dropped"]:
+        slow = sections.get("slow_climb")
+        filtered_slow = slim.get("slow_climb")
+        if isinstance(slow, dict) and isinstance(filtered_slow, dict):
+            old_rows = slow.get("rows") or []
+            rows = filtered_slow.get("rows") or []
+            if isinstance(old_rows, list) and isinstance(rows, list) and len(rows) < len(old_rows):
+                counts = dict(filtered_slow.get("counts") or slow.get("counts") or {})
+                counts.update({
+                    "total": len(rows),
+                    "slow_climb": sum(1 for row in rows if row.get("is_slow_climb")),
+                    "moat": sum(1 for row in rows if row.get("is_moat")),
+                    "both": sum(1 for row in rows if row.get("is_slow_climb") and row.get("is_moat")),
+                    "qualified": sum(1 for row in rows if (row.get("business") or {}).get("qualified")),
+                    "grade_a": sum(1 for row in rows if row.get("grade") == "A"),
+                    "grade_b": sum(1 for row in rows if row.get("grade") in ("B", "B?")),
+                    "grade_c": sum(1 for row in rows if row.get("grade") == "C"),
+                    "grade_d": sum(1 for row in rows if row.get("grade") == "D"),
+                })
+                slim["slow_climb"] = {**filtered_slow, "counts": counts}
+        limitations = list(payload.get("limitations") or [])
+        limitations.append(
+            f"展示名单已隐藏收盘价低于 {LOW_PRICE_HIDE_YUAN:.0f} 元的股票"
+            f"（{stats['dropped']} 条，热榜与市场统计保持原样）"
+        )
+        return {**payload, "sections": slim, "limitations": limitations}
     return {**payload, "sections": slim}
 
 
@@ -2674,7 +2793,7 @@ def workbench_stock_news_refresh(
         "path": str(path.relative_to(PROJECT_ROOT)),
     }
     if section is not None:
-        result["stock_news"] = section
+        result["stock_news"] = _drop_low_price_stocks(section, _low_price_codes(as_of))
     return result
 
 
@@ -2719,7 +2838,9 @@ def workbench_stock_events_refresh(
         "remaining": int(batch.get("remaining") or 0),
     }
     if section is not None:
-        result["stock_news"] = section
+        result["stock_news"] = _drop_low_price_stocks(
+            section, _low_price_codes(_complete_trade_date(review_date))
+        )
     return result
 
 
@@ -2738,6 +2859,10 @@ def workbench_stock_news_ai(payload: StockNewsAiRequest = Body(default_factory=S
         logger.warning("个股事件 AI 分析失败 date=%s: %s", review_date, exc, exc_info=True)
         return {"ok": False, "reason": f"AI 分析失败：{type(exc).__name__}", "review_date": review_date}
     updated = _patch_cached_stock_events(review_date, feed)
+    if isinstance(updated, dict):
+        updated = _drop_low_price_stocks(
+            updated, _low_price_codes(_complete_trade_date(review_date))
+        )
     return {
         "ok": True,
         "review_date": review_date,

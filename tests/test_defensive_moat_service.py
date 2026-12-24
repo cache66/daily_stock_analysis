@@ -98,6 +98,8 @@ def test_compute_price_metrics_down_day_win_rate() -> None:
     assert metrics["down_days"] == 20
     assert metrics["win_days"] == 19
     assert metrics["win_rate_pct"] == 95.0
+    # 最后一个交易日收益：bench +1% / stock +1.2%（见上面 index=59 的生成逻辑）
+    assert metrics["day_chg_pct"] == 1.2
     assert metrics["vol60_pct"] is not None and metrics["vol60_pct"] > 0
     assert metrics["max_dd60_pct"] < 0
     assert metrics["structure_ok"] is True

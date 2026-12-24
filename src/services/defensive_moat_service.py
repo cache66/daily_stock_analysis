@@ -600,6 +600,7 @@ def compute_price_metrics(
     returns20 = returns[-20:]
     return {
         "close": round(closes[-1], 4),
+        "day_chg_pct": round(returns[-1] * 100.0, 2) if returns else None,
         "ret20_pct": None if ret20 is None else round(ret20 * 100.0, 2),
         "excess20_pp": None
         if ret20 is None or bench_ret20 is None

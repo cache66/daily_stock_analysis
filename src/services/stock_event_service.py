@@ -339,6 +339,30 @@ def _event_id(code: str, day: str, event_type: str, title: str) -> str:
     return f"evt_{digest}"
 
 
+CATALYST_STAGE_RANK = {"终止": 0, "待验证": 1, "推进中": 2, "已签署": 3, "落地": 4}
+
+
+def _better_catalyst_stage(current: Optional[str], candidate: Optional[str]) -> Optional[str]:
+    """合并重复报道时保留进展更靠前的阶段（落地 > 已签署 > 推进中 > 待验证 > 终止）。"""
+    if not candidate:
+        return current
+    if not current:
+        return candidate
+    if CATALYST_STAGE_RANK.get(candidate, 0) > CATALYST_STAGE_RANK.get(current, 0):
+        return candidate
+    return current
+
+
+def _analysis_with_stage(analysis: Any, old_stage: Optional[str], new_stage: Optional[str]) -> str:
+    """合并后阶段前移时同步改分析文案中的阶段，避免出现「已签署」配「待验证」说明。"""
+    text = str(analysis or "")
+    if not text or not old_stage or not new_stage or old_stage == new_stage:
+        return text
+    return text.replace(f"，{old_stage}）", f"，{new_stage}）").replace(
+        f"（{old_stage}）", f"（{new_stage}）"
+    )
+
+
 def _name_for(code: str, fallback: str = "") -> str:
     try:
         from src.services import stock_name_index as index
@@ -677,21 +701,38 @@ def build_events(as_of: str, *, days: int = DISPLAY_DAYS) -> Dict[str, Any]:
             continue
         seen.add(key)
         unique.append(item)
-    # 同一股票同类型、金额相同的重复报道合并成一条（保留最新），并记录合并条数
+    # 同一股票、同一类、同一标签的重复报道合并成一条（保留最新日期），并记录合并条数与日期范围。
+    # - risk_critical：同票合并；
+    # - catalyst / risk：同票 + 同标签跨日复述合并（如拟收购/授权许可连续多天被复述、同一风险的后续报道）；
+    # - order / order_big：仍只合并金额相同的条目，避免把不同订单并在一起。
     merged: List[Dict[str, Any]] = []
     merge_seen: Dict[tuple, Dict[str, Any]] = {}
     for item in unique:
         etype = item.get("event_type") or ""
         amount = item.get("order_amount_yi")
+        label = str(item.get("event_label") or "")
         merge_key = None
         if etype == "risk_critical":
             merge_key = (item.get("code"), etype)
-        elif etype in ("risk", "order_big", "order") and amount is not None:
+        elif etype in ("catalyst", "risk"):
+            merge_key = (item.get("code"), etype, label)
+        elif etype in ("order_big", "order") and amount is not None:
             merge_key = (item.get("code"), etype, round(float(amount), 2))
         if merge_key is not None:
             prior = merge_seen.get(merge_key)
             if prior is not None:
                 prior["merged_count"] = int(prior.get("merged_count") or 1) + 1
+                merged_dates = set(prior.get("merged_dates") or [str(prior.get("date") or "")])
+                merged_dates.add(str(item.get("date") or ""))
+                prior["merged_dates"] = sorted(day for day in merged_dates if day)
+                if etype == "catalyst":
+                    old_stage = prior.get("catalyst_stage")
+                    new_stage = _better_catalyst_stage(old_stage, item.get("catalyst_stage"))
+                    if new_stage and new_stage != old_stage:
+                        prior["analysis"] = _analysis_with_stage(prior.get("analysis"), old_stage, new_stage)
+                        prior["catalyst_stage"] = new_stage
+                    if new_stage in ("落地", "已签署") and prior.get("confidence") == "low":
+                        prior["confidence"] = "medium"
                 continue
             merge_seen[merge_key] = item
         merged.append(item)

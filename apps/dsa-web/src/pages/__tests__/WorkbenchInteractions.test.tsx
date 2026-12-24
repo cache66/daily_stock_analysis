@@ -451,7 +451,7 @@ describe('小涨连绵 · 逆势慢牛合并', () => {
           grade: 'D', grade_label: '不进入主榜', grade_tone: 'muted',
           business: { qualified: false, reasons: ['最新报告期净利润为负'] },
           financial: { report_period: '2026Q3', revenue_yoy_pct: -5, net_profit_yoy_pct: -20, roe_pct: 3 },
-          price: { win_rate_pct: 55, down_days: 33, win_days: 18, max_dd60_pct: -20, vol60_pct: 40 },
+          price: { day_chg_pct: -1.5, win_rate_pct: 55, down_days: 33, win_days: 18, max_dd60_pct: -20, vol60_pct: 40 },
           slow: {
             chg20_pct: 12, up_day_ratio: 0.6, max_pullback_pct: -5, recovery_days: 2,
             stage: 'mid', slow_grade: 'A', nmc_yi: 80, why: '无业绩样本 20 日 12%',
@@ -464,7 +464,7 @@ describe('小涨连绵 · 逆势慢牛合并', () => {
           grade: 'A', grade_label: '业绩增长', grade_tone: 'success',
           business: { qualified: true, reasons: [] },
           financial: { report_period: '2026Q3', revenue_yoy_pct: 20, net_profit_yoy_pct: 50, roe_pct: 15 },
-          price: { win_rate_pct: 80, down_days: 33, win_days: 26, max_dd60_pct: -6, vol60_pct: 28 },
+          price: { day_chg_pct: 2.4, win_rate_pct: 80, down_days: 33, win_days: 26, max_dd60_pct: -6, vol60_pct: 28 },
           slow: {
             chg20_pct: 10, up_day_ratio: 0.65, max_pullback_pct: -4, recovery_days: 1,
             stage: 'early', slow_grade: 'A', nmc_yi: 90, why: '有业绩样本 20 日 10%',
@@ -477,7 +477,7 @@ describe('小涨连绵 · 逆势慢牛合并', () => {
           grade: 'A', grade_label: '业绩增长', grade_tone: 'success',
           business: { qualified: true, reasons: [] },
           financial: { report_period: '2026Q3', revenue_yoy_pct: 5, net_profit_yoy_pct: 15, roe_pct: 10 },
-          price: { win_rate_pct: 85, down_days: 33, win_days: 28, max_dd60_pct: -6, vol60_pct: 25 },
+          price: { day_chg_pct: 5, win_rate_pct: 85, down_days: 33, win_days: 28, max_dd60_pct: -6, vol60_pct: 25 },
           slow: { chg20_pct: 40, stage: 'extended', slow_grade: 'B', why: '双重重合样本 20 日 40%' },
         },
       ],
@@ -518,6 +518,13 @@ describe('小涨连绵 · 逆势慢牛合并', () => {
     api.getHome.mockResolvedValue(mergedPayload());
     renderPage(<WorkbenchPage />, '/workbench');
     await openSection('小涨连绵 · 逆势慢牛');
+    fireEvent.change(screen.getByLabelText('排序方式'), { target: { value: 'day_chg' } });
+    await waitFor(() => expect(rowCodes()).toEqual(['600203', '600202', '600201']));
+    expect(screen.getByRole('link', { name: '600202' }).closest('li')!).toHaveTextContent('今日 +2.40%');
+    fireEvent.change(screen.getByLabelText('排序方式'), { target: { value: 'win_rate' } });
+    await waitFor(() => expect(rowCodes()).toEqual(['600203', '600202', '600201']));
+    fireEvent.change(screen.getByLabelText('排序方式'), { target: { value: 'drawdown' } });
+    await waitFor(() => expect(rowCodes()).toEqual(['600202', '600203', '600201']));
     fireEvent.change(screen.getByLabelText('排序方式'), { target: { value: 'chg20' } });
     await waitFor(() => expect(rowCodes()).toEqual(['600203', '600201', '600202']));
     fireEvent.change(screen.getByLabelText('排序方式'), { target: { value: 'profit_yoy' } });
@@ -660,7 +667,7 @@ describe('个股快讯采集事件与风险传播', () => {
     const stockNews = payload.sections.stock_news!;
     stockNews.collected_events = [
       ...(stockNews.collected_events ?? []).map((event) => (
-        event.event_id === 'evt-order' ? { ...event, merged_count: 2 } : event
+        event.event_id === 'evt-order' ? { ...event, merged_count: 2, merged_dates: ['2026-12-14', '2026-12-16'] } : event
       )),
       {
         event_id: 'evt-resolved', code: '002369', name: '卓翼科技', date: '2026-12-15',
@@ -684,7 +691,8 @@ describe('个股快讯采集事件与风险传播', () => {
     await openSection('个股快讯');
     expect(await screen.findByText('卓翼科技子公司288万元被冻结资金已解除')).toBeVisible();
     expect(screen.getByText('风险解除')).toBeVisible();
-    expect(screen.getByText('合并 2 条')).toBeVisible();
+    expect(screen.getByText('合并 2 条（12-14~12-16）')).toBeVisible();
+    expect(screen.getByText(/系统不会自动改成「已验证」/)).toBeVisible();
     expect(screen.getAllByText('多空并存').length).toBeGreaterThan(0);
     fireEvent.click(screen.getByRole('button', { name: '解除/终止 1' }));
     expect(screen.getByText('卓翼科技子公司288万元被冻结资金已解除')).toBeVisible();

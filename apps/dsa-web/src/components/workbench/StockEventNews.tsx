@@ -32,6 +32,12 @@ function eventTone(event: WorkbenchStockEvent): string {
   return 'border-border/55';
 }
 
+function mergedDateRange(dates?: string[]): string {
+  const days = [...new Set((dates ?? []).map((day) => String(day ?? '').slice(0, 10)).filter(Boolean))].sort();
+  if (days.length < 2) return '';
+  return `${days[0].slice(5)}~${days[days.length - 1].slice(5)}`;
+}
+
 function matchesFilter(event: WorkbenchStockEvent, filter: Filter): boolean {
   switch (filter) {
     case 'critical':
@@ -236,6 +242,11 @@ export function StockEventNews({
                   : `规则分析已生成；AI 只补充 critical 与近期利好催化（${eligible} 条）`}
             </span>
           </div>
+          {events.some((event) => event.polarity === '待验证') ? (
+            <p className="mt-1 text-[11px] text-muted-foreground">
+              「待验证」= 已确认公告/快讯里的事件本身（发生什么事），但金额占营收、毛利率、生效与回款/审批进展尚未核对，系统不会自动改成「已验证」；已签署 / 落地只是进展阶段，不等于业绩已确认。
+            </p>
+          ) : null}
           {error ? <p role="alert" className="mt-1 text-xs text-danger">{error}</p> : null}
 
           {filtered.length === 0 ? (
@@ -244,10 +255,20 @@ export function StockEventNews({
             <ul className="mt-2 space-y-2">
               {visible.map((event) => {
                 const url = safeUrl(event.url || null);
+                const mergedRange = mergedDateRange(event.merged_dates);
                 return (
                   <li key={event.event_id} className={`rounded border px-2.5 py-2 text-xs ${eventTone(event)}`}>
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                      <Badge variant={polarityVariant(event)}>{event.polarity}</Badge>
+                      <Badge
+                        variant={polarityVariant(event)}
+                        title={
+                          event.polarity === '待验证'
+                            ? '待验证：事件本身已确认（公告/快讯标题），但金额占营收、毛利率、生效与回款/审批进展尚未核对；系统不会自动改成「已验证」，已签署 / 落地只是进展阶段。'
+                            : undefined
+                        }
+                      >
+                        {event.polarity}
+                      </Badge>
                       <Badge
                         variant={
                           event.event_type === 'risk_critical'
@@ -267,7 +288,9 @@ export function StockEventNews({
                         </Badge>
                       ) : null}
                       {(event.merged_count ?? 0) > 1 ? (
-                        <span className="text-muted-foreground">合并 {event.merged_count} 条</span>
+                        <span className="text-muted-foreground">
+                          合并 {event.merged_count} 条{mergedRange ? `（${mergedRange}）` : ''}
+                        </span>
                       ) : null}
                       {(event.merged_market_count ?? 0) > 0 ? (
                         <span

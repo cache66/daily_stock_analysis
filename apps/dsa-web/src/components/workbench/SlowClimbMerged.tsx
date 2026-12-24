@@ -6,13 +6,14 @@ import { CandleSparkline, Sparkline } from './Sparklines';
 import { ListPager } from './ListPager';
 import { StockRiskBadge } from './StockRiskBadge';
 
-type SortKey = 'performance' | 'profit_yoy' | 'roe' | 'chg20' | 'drawdown' | 'win_rate';
+type SortKey = 'performance' | 'day_chg' | 'profit_yoy' | 'roe' | 'chg20' | 'drawdown' | 'win_rate';
 type ScopeKey = 'all' | 'qualified' | 'both' | 'slow_climb' | 'moat';
 
 const PREVIEW_ROWS = 20;
 const GRADE_ORDER: Record<string, number> = { A: 0, B: 1, 'B?': 1.5, C: 2, D: 3 };
 const SORT_OPTIONS: Array<{ key: SortKey; label: string }> = [
   { key: 'performance', label: '业绩优先（有业绩在前）' },
+  { key: 'day_chg', label: '当天收盘涨跌（高→低）' },
   { key: 'profit_yoy', label: '净利同比（高→低）' },
   { key: 'roe', label: 'ROE（高→低）' },
   { key: 'chg20', label: '20 日涨幅（高→低）' },
@@ -60,6 +61,17 @@ function numberOrNull(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
+function dayChangePct(row: WorkbenchSlowClimbRow): number | null {
+  const direct = numberOrNull(row.price?.day_chg_pct);
+  if (direct !== null) return direct;
+  const bars = row.slow?.spark_bars?.length ? row.slow.spark_bars : row.spark_bars;
+  if (!bars || bars.length < 2) return null;
+  const last = numberOrNull(bars[bars.length - 1]?.[3]);
+  const prev = numberOrNull(bars[bars.length - 2]?.[3]);
+  if (last === null || prev === null || prev <= 0) return null;
+  return Math.round((last / prev - 1) * 10000) / 100;
+}
+
 function sortRows(rows: WorkbenchSlowClimbRow[], key: SortKey): WorkbenchSlowClimbRow[] {
   const prepared = rows.map((row, index) => ({ row, index }));
   const compareNullableDesc = (a: number | null, b: number | null): number => {
@@ -88,6 +100,8 @@ function sortRows(rows: WorkbenchSlowClimbRow[], key: SortKey): WorkbenchSlowCli
       if (result === 0) {
         result = compareNullableDesc(numberOrNull(a.slow?.chg20_pct), numberOrNull(b.slow?.chg20_pct));
       }
+    } else if (key === 'day_chg') {
+      result = compareNullableDesc(dayChangePct(a), dayChangePct(b));
     } else if (key === 'profit_yoy') {
       result = compareNullableDesc(
         numberOrNull(a.financial?.net_profit_yoy_pct),
@@ -334,6 +348,7 @@ export function SlowClimbMerged({
         <ul className="rounded-md border border-border/60">
           {shownRows.map((row, index) => {
             const hasSparkBars = Boolean(row.slow?.spark_bars?.length || row.spark_bars?.length);
+            const dayChange = dayChangePct(row);
             return (
               <li key={row.code} className={`border-t border-border/60 px-3 py-3 first:border-t-0 ${risks?.[row.code] ? 'bg-danger/5' : ''}`}>
                 <div className="flex items-start gap-3">
@@ -349,6 +364,11 @@ export function SlowClimbMerged({
                       <span className="text-sm font-medium text-foreground">{row.name}</span>
                       <StockRiskBadge risk={risks?.[row.code]} />
                       {row.industry ? <span className="text-[11px] text-muted-foreground">{row.industry}</span> : null}
+                      {dayChange !== null ? (
+                        <span className="text-[11px] text-muted-foreground">
+                          今日 <span className="font-medium tabular-nums text-foreground">{signed(dayChange)}%</span>
+                        </span>
+                      ) : null}
                       {row.is_slow_climb && row.is_moat ? (
                         <Badge variant="info">双重重合</Badge>
                       ) : row.is_slow_climb ? (

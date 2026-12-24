@@ -242,6 +242,78 @@ def test_home_reads_shortlist_without_generating_and_reuses_after_hot_refresh(co
     assert _home(context)['sections']['review_shortlist'] == selected
     generate.assert_called_once()
 
+def test_client_home_payload_hides_low_price_stocks_except_hot_board(monkeypatch):
+    payload = {
+        "schema": wb.HOME_CACHE_SCHEMA,
+        "as_of": "2026-12-23",
+        "sections": {
+            "hot_board": {"rows": [{"code": "600567", "name": "山鹰国际"}]},
+            "trigger_scan": {
+                "counts": {"sharp_drop": 3, "stall": 5},
+                "items": {
+                    "sharp_drop": [
+                        {"code": "600567"}, {"code": "600001"}, {"code": "002146"},
+                    ],
+                    "stall": [{"code": "300370"}],
+                    "wave_up": [{"code": "600567"}],
+                },
+            },
+            "focus_pool": {"rows": [{"code": "600567"}, {"code": "600001"}]},
+            "slow_climb": {
+                "counts": {
+                    "total": 2, "slow_climb": 2, "moat": 1, "both": 1,
+                    "qualified": 1, "grade_a": 1,
+                },
+                "rows": [
+                    {
+                        "code": "600567", "is_slow_climb": True, "is_moat": True,
+                        "grade": "A", "business": {"qualified": True},
+                    },
+                    {
+                        "code": "600001", "is_slow_climb": True, "is_moat": False,
+                        "grade": "D", "business": {"qualified": False},
+                    },
+                ],
+            },
+            "stock_news": {
+                "items": [
+                    {"title": "单票低价", "codes": ["600606"]},
+                    {"title": "混合", "codes": ["600606", "600001"]},
+                ],
+                "collected_events": [
+                    {"code": "600567", "title": "低价事件"},
+                    {"code": "600001", "title": "正常事件"},
+                ],
+            },
+        },
+        "limitations": [],
+    }
+    monkeypatch.setattr(wb, "_low_price_codes", lambda as_of: {"600567", "002146", "300370", "600606"})
+
+    slim = wb._client_home_payload(payload)
+
+    assert slim["sections"]["hot_board"]["rows"] == [{"code": "600567", "name": "山鹰国际"}]
+    trigger = slim["sections"]["trigger_scan"]
+    assert [row["code"] for row in trigger["items"]["sharp_drop"]] == ["600001"]
+    assert trigger["items"]["stall"] == []
+    assert "wave_up" not in trigger["items"]
+    assert trigger["counts"] == {"sharp_drop": 1, "stall": 4}
+    assert [row["code"] for row in slim["sections"]["focus_pool"]["rows"]] == ["600001"]
+    slow = slim["sections"]["slow_climb"]
+    assert [row["code"] for row in slow["rows"]] == ["600001"]
+    assert slow["counts"] == {
+        "total": 1, "slow_climb": 1, "moat": 0, "both": 0,
+        "qualified": 0, "grade_a": 0, "grade_b": 0, "grade_c": 0, "grade_d": 1,
+    }
+    assert [item["title"] for item in slim["sections"]["stock_news"]["items"]] == ["混合"]
+    assert [row["code"] for row in slim["sections"]["stock_news"]["collected_events"]] == ["600001"]
+    assert any("低于 2 元" in line for line in slim["limitations"])
+    # 原载荷不被修改：磁盘缓存/导出仍保留完整数据
+    assert len(payload["sections"]["trigger_scan"]["items"]["sharp_drop"]) == 3
+    assert payload["sections"]["focus_pool"]["rows"][0]["code"] == "600567"
+    assert payload["limitations"] == []
+
+
 def test_client_home_payload_drops_hidden_sections_and_unused_trigger_groups():
     payload = {
         "schema": wb.HOME_CACHE_SCHEMA,

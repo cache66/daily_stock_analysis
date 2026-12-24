@@ -2,6 +2,29 @@
 
 本文件保留已有工作台变更记录；个人策略的详细变更记在 `个人策略文档/个人策略修改记录.md`，不再复述旧规划的阅读顺序与施工状态。
 
+## 2026-12-23 展示层统一隐藏低于 2 元股票
+
+- 需求：用户反馈今日触发扫描里 0.5~1.9 元的低价股可能是退市风险票，不需要看；除热板外其他模块展示时同样不显示低于 2 元的股票。
+- 实现：`api/v1/endpoints/workbench.py` 新增 `_low_price_codes(as_of)`（`stock_daily` 当日收盘价 < 2.0）和 `_drop_low_price_stocks` 递归过滤，在 `_client_home_payload` 统一应用并跳过 `hot_board`（覆盖缓存、历史与重算载荷，不改磁盘缓存/导出）；同时隐藏 `codes` 全为低价股的市场快讯条目；触发扫描 `counts` 按隐藏条数扣减、`slow_climb.counts` 重算；`/stock-news/refresh`、`/stock-events/refresh`、`/stock-news/ai` 返回的 `stock_news` 也过滤；`payload.limitations` 追加隐藏条数说明。过滤按当日收盘价，查不到价格或查询失败时不隐藏、不阻断首页。
+- 验证：`tests/test_workbench_hot_board_refresh.py` 13 passed（新增低价过滤用例：热榜保留、触发扫描计数 3→1 / 5→4、小涨计数重算、单票低价市场快讯隐藏、混合快讯保留、原载荷不变）；`tests/test_workbench_contracts.py`、`tests/test_workbench_regressions.py`、`tests/test_workbench_trigger_scan.py`、`tests/test_workbench_slow_climb_merged.py` 共 66 passed；12-23 真实载荷隐藏 14 条（触发扫描 9、上涨线索 1、个股快讯 3、待办 1），热榜 15 条不动。
+- 限制 / 回滚：仅展示层；不改扫描快照、导出、风险码、策略阈值，市场统计（涨停家数/封板率等）不重算；独立页（炸板后跟踪）与个股页未加此过滤。回滚 = 移除低价 helper、`_client_home_payload`/刷新接口调用与该用例。
+
+## 2026-12-23 小涨连绵 · 逆势慢牛按当天收盘涨跌排序
+
+- 背景：用户要求在「小涨连绵 · 逆势慢牛」增加按当天收盘涨跌幅排序，并提到 20日涨幅 / 抗跌率 / 60日回撤 也可排序。
+- 核查：20日涨幅、60日回撤、抗跌率三个排序选项在 12-21 已加入合并列表的「排序」下拉（`SlowClimbMerged.tsx` 的 `SORT_OPTIONS`）；缺的是当天收盘涨跌幅字段与排序。
+- 改动：`src/services/defensive_moat_service.py::compute_price_metrics` 新增 `day_chg_pct`（最后一个交易日收益 ×100）；前端 `WorkbenchDefensiveMoatRow['price']` 补类型；`SlowClimbMerged.tsx` 增加 `day_chg` 排序选项「当天收盘涨跌（高→低）」及 `dayChangePct`（缺 `day_chg_pct` 时从 `spark_bars` 最后两根收盘价兜底），行内新增「今日 +x.xx%」显示（不红绿着色）。
+- 验证：`pytest tests/test_defensive_moat_service.py -q` 15 passed；`npx vitest run src/pages/__tests__/WorkbenchInteractions.test.tsx` 52 passed（新增 day_chg/win_rate/drawdown 排序断言与今日涨跌断言）；`npm run lint` 0 error、`npm run build` 通过；重建 12-23 首页缓存后 139 行均有 `day_chg_pct`。
+- 限制 / 回滚：只影响展示与前端排序，不改小涨连绵/逆势慢牛资格、业绩分级、扫描参数或快照结构；旧快照没有 `day_chg_pct` 时前端从迷你日 K 计算兜底。回滚 = 移除 `day_chg_pct` 字段、排序选项与今日涨跌显示。
+
+## 2026-12-23 个股快讯跨日重复合并与待验证说明
+
+- 背景：用户反馈个股快讯里 002005 德豪润达出现 2 次（12-22、12-23 各一条），并询问「待验证」是什么意思、有没有验证过的。
+- 原因：`build_events` 的合并只覆盖 `risk_critical`（同票）与 `risk/order_big/order`（同类型同金额），`catalyst` 完全没参与合并，导致同一并购/授权/要约收购被多家媒体跨日复述时重复展示；「待验证」是 `polarity` 规则标签——只确认公告/快讯里的事件本身，金额占营收、毛利率、生效/回款、审批进展未核对，系统没有自动「已验证」状态（`catalyst_stage=已签署/落地` 只是公告进展）。
+- 改动：`src/services/stock_event_service.py` 合并规则扩展为「同票 + 同类型 + 同标签」跨日合并（`catalyst`、`risk`；订单仍按同金额），保留最新日期条目并写 `merged_count`、`merged_dates`；催化剂阶段取合并组里最高进展并同步分析文案与 `confidence`。前端 `api/workbench.ts` 补 `merged_dates` 类型，`StockEventNews.tsx` 显示「合并 N 条（12-22~12-23）」，给「待验证」徽标加悬停解释并新增一行可见说明。
+- 验证：`pytest tests/test_stock_event_service.py tests/test_workbench_stock_news.py -q` 26 passed；`npx vitest run src/pages/__tests__/WorkbenchInteractions.test.tsx` 52 passed；真实 12-23 缓存：002005 合并为 1 条（12-23，合并 2 条，12-22~12-23）、002317 合并 1 条（12-22，阶段 已签署）、002857 三晖电气 3 条合并为 1 条；603668/002031 风险跨日重复也合并为 1 条。
+- 限制 / 回滚：同股票不同事件类型（如重大风险 vs 普通风险）仍分开显示；合并只影响展示聚合，不改事件识别、风险码和其它策略标红；回滚 = 还原 `stock_event_service.py` 合并分支与前端提示。
+
 ## 2026-12-23 每日复盘移除 ② 板块卡
 
 - 背景：用户反馈 ② 板块「感觉没有什么用，只是展示板块、没有排序、什么信息都获取不到」，并问是否要展示今日热点板块。

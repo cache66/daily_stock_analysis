@@ -420,3 +420,82 @@ def test_build_events_includes_license_deal_from_company_news(tmp_path, monkeypa
     assert rows[0]["event_label"] == "授权/许可"
     assert rows[0]["catalyst_stage"] == "已签署"
 
+
+def test_build_events_merges_repeated_catalysts_and_risks_across_days(tmp_path, monkeypatch):
+    stock_root = tmp_path / "stock_news"
+    company_root = tmp_path / "company_news"
+    ai_root = tmp_path / "ai"
+    monkeypatch.setattr(events, "STOCK_NEWS_DIR", stock_root)
+    monkeypatch.setattr(events, "COMPANY_NEWS_DIR", company_root)
+    monkeypatch.setattr(events, "AI_CACHE_DIR", ai_root)
+    monkeypatch.setattr(events, "OVERRIDES_PATH", tmp_path / "overrides.json")
+    import src.services.stock_name_index as index
+
+    names = {"002005": "德豪润达", "002317": "众生药业", "603668": "天马科技"}
+    monkeypatch.setattr(index, "name_of", lambda code: names.get(str(code), ""))
+    company_root.mkdir()
+    (company_root / "002005.json").write_text(json.dumps({
+        "code": "002005", "items": [
+            {
+                "title": "德豪润达：拟收购临港元企51%股权 新增算力服务业务",
+                "date": "2026-12-22", "published_at": "2026-12-22 17:49:00",
+            },
+            {
+                "title": "强势涨停！德豪润达拟跨界收购临港元企51%股权，标的算力业务依赖商汤科技",
+                "date": "2026-12-23", "published_at": "2026-12-23 13:12:03",
+            },
+        ],
+    }, ensure_ascii=False), encoding="utf-8")
+    (company_root / "002317.json").write_text(json.dumps({
+        "code": "002317", "items": [
+            {
+                "title": "众生药业：控股子公司授予AbbVie多肽类GLP-1/GIP双受体激动剂在除大中华区外的全球范围内独家开发、生产及商业化销售权利",
+                "date": "2026-12-21", "published_at": "2026-12-21 20:42:27",
+            },
+            {
+                "title": "众生药业控股子公司将RAY1225海外权益授权AbbVie，获1.5亿美元首付款",
+                "date": "2026-12-22", "published_at": "2026-12-22 11:26:00",
+            },
+        ],
+    }, ensure_ascii=False), encoding="utf-8")
+    _write_stock_news(stock_root, "20261218", "603668", [
+        {
+            "code": "603668",
+            "title": "天马科技：新增诉讼、仲裁涉案约1.71亿元、逾期借款及票据本金约3.53亿元",
+            "time": "2026-12-18 19:53:00",
+        },
+    ])
+    _write_stock_news(stock_root, "20261223", "603668", [
+        {
+            "code": "603668",
+            "title": "天马科技实控人全部持股又遭轮候冻结",
+            "time": "2026-12-23 19:39:00",
+        },
+    ])
+
+    feed = events.build_events("2026-12-23")
+    by_code = {}
+    for item in feed["items"]:
+        by_code.setdefault(item["code"], []).append(item)
+
+    cats_002005 = [item for item in by_code["002005"] if item["event_type"] == "catalyst"]
+    assert len(cats_002005) == 1
+    assert cats_002005[0]["date"] == "2026-12-23"
+    assert cats_002005[0]["merged_count"] == 2
+    assert cats_002005[0]["merged_dates"] == ["2026-12-22", "2026-12-23"]
+
+    cats_002317 = [item for item in by_code["002317"] if item["event_type"] == "catalyst"]
+    assert len(cats_002317) == 1
+    assert cats_002317[0]["date"] == "2026-12-22"
+    assert cats_002317[0]["merged_count"] == 2
+    assert cats_002317[0]["merged_dates"] == ["2026-12-21", "2026-12-22"]
+    assert cats_002317[0]["catalyst_stage"] == "已签署"
+    assert "（已签署）" in cats_002317[0]["analysis"]
+    assert cats_002317[0]["confidence"] == "medium"
+
+    risks_603668 = [item for item in by_code["603668"] if item["event_type"] == "risk"]
+    assert len(risks_603668) == 1
+    assert risks_603668[0]["date"] == "2026-12-23"
+    assert risks_603668[0]["merged_count"] == 2
+    assert risks_603668[0]["merged_dates"] == ["2026-12-18", "2026-12-23"]
+

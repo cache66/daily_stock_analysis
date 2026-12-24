@@ -827,8 +827,10 @@ export type WorkbenchStockEvent = {
   analysis?: string;
   ai_analysis?: string | null;
   ai_generated_at?: string | null;
-  /** 同一股票同类型重复报道合并后的条数（保留最新一条） */
+  /** 同一股票同类别重复报道合并后的条数（保留最新一条） */
   merged_count?: number;
+  /** 被合并条目覆盖的自然日（升序），如 12-22~12-23 的跨日复述 */
+  merged_dates?: string[];
   /** 同股同日被并入本事件的市场快讯条数（市场快讯列表不再重复展示） */
   merged_market_count?: number;
   market_refs?: Array<{
@@ -1288,6 +1290,8 @@ export type WorkbenchDefensiveMoatRow = {
     yield_outlier?: boolean;
   };
   price: {
+    /** 当天收盘涨跌幅（最新交易日收盘 ÷ 前收 - 1，%） */
+    day_chg_pct?: number | null;
     ret20_pct?: number | null;
     excess20_pp?: number | null;
     ret5_pct?: number | null;
